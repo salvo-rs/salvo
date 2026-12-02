@@ -42,7 +42,10 @@ async fn private() -> &'static str {
 
 #[handler]
 async fn public(req: &mut Request) -> String {
-    format!("public:{}", req.uri().path())
+    format!(
+        "public:{}",
+        req.uri().path_and_query().expect("origin request target")
+    )
 }
 
 async fn request(address: SocketAddr, path: &str, status: u16, body: Option<&str>) {
@@ -89,6 +92,8 @@ async fn path_matrix<C: Client + Clone>(client: C) {
         request(strict, path, 403, None).await;
     }
     for path in [
+        "/catalog/item;edition=2",
+        "/catalog/item%3bedition=2",
         "/%2572eport_note/secret.txt",
         "/report%255fnote/secret.txt",
         "/files/a%2541.txt",
@@ -138,6 +143,14 @@ async fn path_matrix<C: Client + Clone>(client: C) {
         request(custom, path, 200, Some(&format!("public:{path}"))).await;
     }
     request(custom, "/files/a%41.txt", 400, None).await;
+    request(custom, "/catalog/item%3Bedition=2", 400, None).await;
+    request(
+        strict,
+        "/catalog?q=a;b%3Bc",
+        200,
+        Some("public:/catalog?q=a;b%3Bc"),
+    )
+    .await;
     let (custom_lenient, _custom_lenient) = spawn_server(
         Router::with_path("{**rest}").goal(
             Proxy::new(target, client)
@@ -158,12 +171,16 @@ async fn path_matrix<C: Client + Clone>(client: C) {
 #[cfg(feature = "hyper-client")]
 #[tokio::test]
 async fn hyper_preserves_routed_percent_signs_and_blocks_double_decode() {
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     path_matrix(salvo_proxy::HyperClient::default()).await;
 }
 
 #[cfg(feature = "reqwest-client")]
 #[tokio::test]
 async fn reqwest_preserves_routed_percent_signs_and_blocks_double_decode() {
+    #[cfg(feature = "ring")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     path_matrix(salvo_proxy::ReqwestClient::new(client)).await;
 }

@@ -78,6 +78,25 @@ cfg_feature! {
 type HyperRequest = hyper::Request<ReqBody>;
 type HyperResponse = hyper::Response<ResBody>;
 
+/// Inspect the final forwarded headers before a shared transport can acquire a connection.
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+fn reject_connection_bound_auth(headers: &HeaderMap) -> Option<HyperResponse> {
+    for value in headers.get_all(AUTHORIZATION) {
+        let scheme = value
+            .as_bytes()
+            .trim_ascii_start()
+            .split(|byte| byte.is_ascii_whitespace())
+            .next()
+            .unwrap_or_default();
+        if scheme.eq_ignore_ascii_case(b"NTLM") || scheme.eq_ignore_ascii_case(b"Negotiate") {
+            let mut response = HyperResponse::new(ResBody::None);
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            return Some(response);
+        }
+    }
+    None
+}
+
 const X_FORWARDED_FOR_HEADER_NAME: &str = "x-forwarded-for";
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -137,6 +156,8 @@ pub(crate) fn encode_url_path(path: &str) -> String {
 ///
 /// Implement this trait to create custom proxy clients with different
 /// backends or configurations.
+/// Clients forwarding connection-bound credentials (NTLM or Negotiate) must isolate the
+/// authenticated upstream connection from other downstream clients.
 pub trait Client: Send + Sync + 'static {
     /// Error type returned by the client.
     type Error: StdError + Send + Sync + 'static;
@@ -232,36 +253,39 @@ pub fn default_url_path_getter(req: &Request, _depot: &Depot) -> Option<String> 
     Some(path)
 }
 
-fn contains_ambiguous_path_escape(path: &str) -> bool {
+fn contains_ambiguous_path(path: &str, allow_path_parameters: bool) -> bool {
     let bytes = path.as_bytes();
-    let mut index = 0;
-    while index + 2 < bytes.len() {
-        if bytes[index] == b'%'
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            let decoded = high << 4 | low;
-            // An escaped percent sign is only ambiguous when a second decode
-            // would read it as the start of another escape.
-            if decoded == b'%' {
-                if index + 4 < bytes.len()
-                    && hex_value(bytes[index + 3]).is_some()
-                    && hex_value(bytes[index + 4]).is_some()
-                {
-                    return true;
-                }
-            // An escaped unreserved character is equivalent to the character
-            // itself (RFC 3986 section 2.3), so an upstream that decodes again
-            // sees a different path than the one Salvo routed.
-            } else if matches!(decoded, 0 | b'.' | b'/' | b'\\' | b'-' | b'_' | b'~')
-                || decoded.is_ascii_alphanumeric()
-            {
-                return true;
+    let mut segment_start = 0;
+    for (index, byte) in path.bytes().enumerate() {
+        let decoded = match byte {
+            b'/' => {
+                segment_start = index + 1;
+                continue;
             }
-            index += 3;
-            continue;
+            b';' => b';',
+            b'%' if index + 2 < bytes.len() => {
+                let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+                else {
+                    continue;
+                };
+                high << 4 | low
+            }
+            _ => continue,
+        };
+        let ambiguous = match decoded {
+            // Servlet upstreams can drop the parameter before resolving dot segments.
+            b';' => !allow_path_parameters || matches!(&path[segment_start..index], "" | "." | ".."),
+            // An escaped percent sign followed by two hex digits can start another escape.
+            b'%' => bytes
+                .get(index + 3..index + 5)
+                .is_some_and(|next| next.iter().all(u8::is_ascii_hexdigit)),
+            0 | b'.' | b'/' | b'\\' | b'-' | b'_' | b'~' => true,
+            _ => decoded.is_ascii_alphanumeric(),
+        };
+        if ambiguous {
+            return true;
         }
-        index += 1;
     }
     false
 }
@@ -367,6 +391,8 @@ where
     pub client_ip_forwarding_enabled: bool,
     /// Flag to reject ambiguous percent-encoded path characters before proxying.
     pub strict_path_normalization_enabled: bool,
+    /// Allow parameters on ordinary path segments during strict normalization.
+    pub path_parameters_allowed: bool,
     /// Flag to drop the inbound `Authorization` header before forwarding.
     pub strip_authorization_header_enabled: bool,
 }
@@ -386,6 +412,7 @@ where
                 "strict_path_normalization_enabled",
                 &self.strict_path_normalization_enabled,
             )
+            .field("path_parameters_allowed", &self.path_parameters_allowed)
             .field(
                 "strip_authorization_header_enabled",
                 &self.strip_authorization_header_enabled,
@@ -416,6 +443,7 @@ where
             host_header_getter: Box::new(standard_host_header_getter),
             client_ip_forwarding_enabled: false,
             strict_path_normalization_enabled: true,
+            path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
         }
     }
@@ -433,6 +461,7 @@ where
             host_header_getter: Box::new(standard_host_header_getter),
             client_ip_forwarding_enabled: true,
             strict_path_normalization_enabled: true,
+            path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
         }
     }
@@ -476,7 +505,8 @@ where
 
     /// Enable or disable strict path normalization.
     ///
-    /// When enabled, the proxy rejects literal parent-directory (`..`) path components and paths
+    /// When enabled, the proxy rejects path parameters by default (see
+    /// [`Self::allow_path_parameters`]), literal parent-directory (`..`) path components and paths
     /// that still contain percent-encoded `.`, `/`, `\`, or unreserved characters (letters,
     /// digits, `-`, `_`, `~`), or a percent sign followed by two hex digits, after Salvo routing
     /// has extracted the path tail. This is useful when
@@ -486,6 +516,18 @@ where
     #[must_use]
     pub fn strict_path_normalization(mut self, enable: bool) -> Self {
         self.strict_path_normalization_enabled = enable;
+        self
+    }
+
+    /// Allow literal or encoded semicolons on ordinary forwarded path segments in strict mode.
+    ///
+    /// Enable only when the upstream authorizes the resource after interpreting path parameters.
+    /// Strict mode still rejects parameters on empty, current-directory and parent-directory
+    /// segments and continues checking other ambiguous escapes. The query string is independent.
+    #[inline]
+    #[must_use]
+    pub fn allow_path_parameters(mut self, allow: bool) -> Self {
+        self.path_parameters_allowed = allow;
         self
     }
 
@@ -567,8 +609,8 @@ where
             return Err(Error::other("NUL in proxy path"));
         }
         if self.strict_path_normalization_enabled {
-            if path.contains('\\') || contains_ambiguous_path_escape(&path) {
-                return Err(Error::other("ambiguous percent-encoded path"));
+            if path.contains('\\') || contains_ambiguous_path(&path, self.path_parameters_allowed) {
+                return Err(Error::other("ambiguous proxy path"));
             }
             if contains_parent_dir_component(&path) {
                 return Err(Error::other("parent directory path segment"));
@@ -1081,6 +1123,7 @@ mod tests {
 
     #[test]
     fn test_contains_ambiguous_path_escape() {
+        let contains_ambiguous_path_escape = |path: &str| contains_ambiguous_path(path, false);
         assert!(contains_ambiguous_path_escape("%2e%2e/admin"));
         assert!(contains_ambiguous_path_escape("api%2Fadmin"));
         assert!(contains_ambiguous_path_escape("api%5cadmin"));

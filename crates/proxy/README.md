@@ -98,6 +98,13 @@ rejected: `/files/a%2541.txt`, `/%2572eport_note/secret.txt`, and `/files/x%2500
 return `400`. Literal percent signs without two following hex digits remain
 usable, as in `/files/50%25off.txt` and `/files/100%25`.
 
+Strict mode also rejects semicolons in the forwarded path, including `%3B` and
+`%3b`. Some upstreams strip semicolon parameters before selecting a resource.
+For matrix parameters or URL-based session IDs, `allow_path_parameters(true)`
+allows them on ordinary named segments when the upstream authorizes the final
+resource. Strict mode still rejects parameters on empty or dot segments and
+checks all other ambiguous escapes. Semicolons in the query string are allowed.
+
 A custom `url_path_getter` still supplies the path with any intended escapes
 already present; the proxy leaves its `%` characters unchanged. Return a literal
 percent sign as `%25`. The same strict checks apply to custom getters, and
@@ -113,6 +120,16 @@ URL normalization is independent of Windows filesystem naming rules; backends
 must perform their own resource authorization and filesystem validation.
 
 ### Forwarded headers
+
+The pooled Hyper and Reqwest transports return `400 Bad Request` before sending
+an upstream request carrying NTLM or Negotiate credentials, including upgrade
+requests. These schemes can authenticate the connection across requests from
+different users. Applications requiring Windows authentication pass-through need
+a transport that dedicates an upstream connection to each downstream connection.
+Other authorization schemes follow the usual forwarding rules.
+`strip_authorization_header(true)` removes inbound credentials before the
+transport sees them. A caller-supplied Reqwest client must also avoid installing
+connection-bound credentials in its own default headers.
 
 The default host header getter (`standard_host_header_getter`) forwards the
 upstream host and includes a non-default port, for example `example.com:8080`
