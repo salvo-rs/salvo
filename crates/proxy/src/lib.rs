@@ -78,6 +78,25 @@ cfg_feature! {
 type HyperRequest = hyper::Request<ReqBody>;
 type HyperResponse = hyper::Response<ResBody>;
 
+/// Inspect the final forwarded headers before a shared transport can acquire a connection.
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+fn reject_connection_bound_auth(headers: &HeaderMap) -> Option<HyperResponse> {
+    for value in headers.get_all(AUTHORIZATION) {
+        let scheme = value
+            .as_bytes()
+            .trim_ascii_start()
+            .split(|byte| byte.is_ascii_whitespace())
+            .next()
+            .unwrap_or_default();
+        if scheme.eq_ignore_ascii_case(b"NTLM") || scheme.eq_ignore_ascii_case(b"Negotiate") {
+            let mut response = HyperResponse::new(ResBody::None);
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            return Some(response);
+        }
+    }
+    None
+}
+
 const X_FORWARDED_FOR_HEADER_NAME: &str = "x-forwarded-for";
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -137,6 +156,8 @@ pub(crate) fn encode_url_path(path: &str) -> String {
 ///
 /// Implement this trait to create custom proxy clients with different
 /// backends or configurations.
+/// Clients forwarding connection-bound credentials (NTLM or Negotiate) must isolate the
+/// authenticated upstream connection from other downstream clients.
 pub trait Client: Send + Sync + 'static {
     /// Error type returned by the client.
     type Error: StdError + Send + Sync + 'static;

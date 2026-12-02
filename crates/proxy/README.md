@@ -121,6 +121,16 @@ must perform their own resource authorization and filesystem validation.
 
 ### Forwarded headers
 
+The pooled Hyper and Reqwest transports return `400 Bad Request` before sending
+an upstream request carrying NTLM or Negotiate credentials, including upgrade
+requests. These schemes can authenticate the connection across requests from
+different users. Applications requiring Windows authentication pass-through need
+a transport that dedicates an upstream connection to each downstream connection.
+Other authorization schemes follow the usual forwarding rules.
+`strip_authorization_header(true)` removes inbound credentials before the
+transport sees them. A caller-supplied Reqwest client must also avoid installing
+connection-bound credentials in its own default headers.
+
 The default host header getter (`standard_host_header_getter`) forwards the
 upstream host and includes a non-default port, for example `example.com:8080`
 (per RFC 7230 / RFC 9110). Configure `default_host_header_getter` if you want to

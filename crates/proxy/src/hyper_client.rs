@@ -109,6 +109,8 @@ where
     /// Create a new `Proxy` using the default Hyper client.
     ///
     /// This is a convenient way to create a proxy with standard configuration.
+    /// Requests forwarding NTLM or Negotiate credentials receive `400 Bad Request`
+    /// because upstream connections are shared across clients.
     pub fn use_hyper_client(upstreams: U) -> Self {
         Self::new(upstreams, Default::default())
     }
@@ -133,6 +135,9 @@ where
         proxied_request: HyperRequest,
         request_upgraded: Option<OnUpgrade>,
     ) -> Result<HyperResponse, Self::Error> {
+        if let Some(response) = crate::reject_connection_bound_auth(proxied_request.headers()) {
+            return Ok(response);
+        }
         let request_upgrade_type = crate::get_upgrade_type(proxied_request.headers());
         let conn_ctrl = proxied_request.extensions().get::<salvo_core::conn::ConnCtrl>().cloned();
 
