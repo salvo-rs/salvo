@@ -122,6 +122,8 @@ async fn hyper_auth_policy() {
 #[cfg(feature = "reqwest-client")]
 #[tokio::test]
 async fn reqwest_auth_policy() {
+    #[cfg(feature = "ring")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
