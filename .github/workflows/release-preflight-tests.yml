@@ -3,10 +3,18 @@ permissions:
   contents: read
 on:
   pull_request:
-    paths: ['.github/scripts/*release_preflight.py', '.github/workflows/release*.yml']
+    paths:
+      - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
+      - '.github/scripts/*release_preflight.py'
+      - '.github/workflows/release*.yml'
   push:
     branches: [main]
-    paths: ['.github/scripts/*release_preflight.py', '.github/workflows/release*.yml']
+    paths:
+      - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
+      - '.github/scripts/*release_preflight.py'
+      - '.github/workflows/release*.yml'
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
