@@ -1438,6 +1438,12 @@ mod tests {
             ),
             (vec!["application/*"], "application/json"),
             (vec!["text/*;q=0.8, text/html;q=0"], "text/plain"),
+            (vec!["application/*+json, text/plain;q=0.5"], "text/plain"),
+            (
+                vec!["text/plain;q=1;charset=iso-8859-1, text/html;q=0.5"],
+                "text/html",
+            ),
+            (vec!["application/xml"], "application/xml"),
             (vec!["text/xml"], "text/xml"),
         ] {
             let mut request = TestClient::get("http://localhost/");
