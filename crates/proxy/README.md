@@ -98,6 +98,13 @@ rejected: `/files/a%2541.txt`, `/%2572eport_note/secret.txt`, and `/files/x%2500
 return `400`. Literal percent signs without two following hex digits remain
 usable, as in `/files/50%25off.txt` and `/files/100%25`.
 
+Strict mode also rejects semicolons in the forwarded path, including `%3B` and
+`%3b`. Some upstreams strip semicolon parameters before selecting a resource.
+For matrix parameters or URL-based session IDs, `allow_path_parameters(true)`
+allows them on ordinary named segments when the upstream authorizes the final
+resource. Strict mode still rejects parameters on empty or dot segments and
+checks all other ambiguous escapes. Semicolons in the query string are allowed.
+
 A custom `url_path_getter` still supplies the path with any intended escapes
 already present; the proxy leaves its `%` characters unchanged. Return a literal
 percent sign as `%25`. The same strict checks apply to custom getters, and

@@ -34,7 +34,7 @@ impl Client for EchoUpstream {
         _: Option<hyper::upgrade::OnUpgrade>,
     ) -> Result<hyper::Response<ResBody>, Self::Error> {
         Ok(hyper::Response::new(ResBody::from(
-            req.uri().path().to_owned(),
+            req.uri().path_and_query().unwrap().as_str().to_owned(),
         )))
     }
 }
@@ -273,6 +273,10 @@ async fn default_proxy_never_contacts_upstream_for_encoded_separators_or_nested_
         CountUpstream(calls.clone()),
     )));
     for path in [
+        "/items;version=2",
+        "/items%3Bversion=2",
+        "/items%3bversion=2",
+        "/items%253Bversion=2",
         "/%2freport_note/secret.txt",
         "/%2Freport_note/secret.txt",
         "/%5creport_note/secret.txt",
@@ -304,4 +308,47 @@ async fn default_proxy_never_contacts_upstream_for_encoded_separators_or_nested_
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn path_parameter_policy_applies_to_the_forwarded_path_only() {
+    let service = |allow, strict, raw| {
+        let mut proxy = Proxy::with_client_ip_forwarding("http://upstream.invalid", EchoUpstream)
+            .strict_path_normalization(strict)
+            .allow_path_parameters(allow);
+        if raw {
+            proxy = proxy.url_path_getter(|req, _| Some(req.uri().path().to_owned()));
+        }
+        Service::new(Router::with_path("{**rest}").goal(proxy))
+    };
+    for raw in [false, true] {
+        let strict = service(false, true, raw);
+        let allowed = service(true, true, raw);
+        let lenient = service(false, false, raw);
+        for path in ["/item;v=2", "/item%3bv=2", "/item%3Bv=2"] {
+            assert_eq!(
+                forwarded_path(&strict, path).await.0,
+                Some(StatusCode::BAD_REQUEST)
+            );
+            let expected = if raw { path } else { "/item;v=2" };
+            for svc in [&allowed, &lenient] {
+                assert_eq!(
+                    forwarded_path(svc, path).await,
+                    (Some(StatusCode::OK), expected.to_owned())
+                );
+            }
+        }
+        for path in ["/dir/.;x", "/dir/..%3Bx", "/dir/;x", "/a%2Fb", "/a%253b"] {
+            assert_eq!(
+                forwarded_path(&allowed, path).await.0,
+                Some(StatusCode::BAD_REQUEST),
+                "{path}"
+            );
+        }
+        let query = "/items?filter=a;b%3Bc";
+        assert_eq!(
+            forwarded_path(&strict, query).await,
+            (Some(StatusCode::OK), query.to_owned())
+        );
+    }
 }
