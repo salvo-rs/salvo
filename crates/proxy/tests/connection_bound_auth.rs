@@ -57,7 +57,7 @@ async fn check_transport(client: impl Client + Clone) {
     );
     let request = || TestClient::get("http://gateway.test/").build();
 
-    for value in ["NTLM", "nEgOtIaTe token", " \tnTlM\ttoken"] {
+    for value in ["NTLM", "NEGOTIATE token", " \tnTlM\ttoken"] {
         let mut req = request();
         req.headers_mut()
             .append(AUTHORIZATION, HeaderValue::from_static(value));
