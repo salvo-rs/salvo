@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use salvo::prelude::*;
 use salvo::proto::webtransport;
+use salvo_http3::ConnectionState;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::pin;
 
@@ -44,8 +45,12 @@ async fn send_chunked(mut send: impl AsyncWrite + Unpin, data: Bytes) -> anyhow:
 }
 
 #[handler]
-async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
-    let session = req.web_transport_mut().await.unwrap();
+async fn connect(req: &mut Request, res: &mut Response) -> Result<(), salvo::Error> {
+    if req.method() != salvo::http::Method::CONNECT {
+        res.add_header(salvo::http::header::ALLOW, "CONNECT", true)?;
+        return Err(StatusError::method_not_allowed().into());
+    }
+    let session = req.web_transport_mut().await?;
     let session_id = session.session_id();
 
     // This will open a bidirectional stream and send a message to the client right after
@@ -61,6 +66,7 @@ async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
     // Other events must not drop that accept or start reading from a different stream.
     let accepting_bi = session.accept_bi();
     pin!(accepting_bi);
+    let mut listen_for_bi = true;
     loop {
         tokio::select! {
             datagram = datagram_reader.read_datagram() => {
@@ -81,11 +87,20 @@ async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
                 let send = session.open_uni(id).await?;
                 tokio::spawn( async move { log_result!(echo_stream(send, stream).await); });
             }
-            stream = &mut accepting_bi => {
-                let Some(stream) = stream? else { break };
-                if let webtransport::server::AcceptedBi::BidiStream(_, stream) = stream {
-                    let (send, recv) = salvo::proto::quic::BidiStream::split(stream);
-                    tokio::spawn( async move { log_result!(echo_stream(send, recv).await); });
+            stream = &mut accepting_bi, if listen_for_bi => {
+                match stream? {
+                    Some(webtransport::server::AcceptedBi::BidiStream(_, stream)) => {
+                        let (send, recv) = salvo::proto::quic::BidiStream::split(stream);
+                        tokio::spawn( async move { log_result!(echo_stream(send, recv).await); });
+                    }
+                    // GOAWAY drains the HTTP/3 listener. The other session traffic
+                    // can continue until the transport itself closes.
+                    None if session.is_closing() => {
+                        listen_for_bi = false;
+                        continue;
+                    }
+                    // An individual stream can finish before sending its type.
+                    None | Some(webtransport::server::AcceptedBi::Request(_, _)) => {}
                 }
                 accepting_bi.set(session.accept_bi());
             }

@@ -18,7 +18,22 @@ const CHAIN: &[u8] = include_bytes!("../../../crates/core/certs/chain.pem");
 const KEY: &[u8] = include_bytes!("../../../crates/core/certs/key.pem");
 
 #[tokio::test]
-async fn datagrams_can_arrive_before_the_first_bidi_frame_is_complete() -> Result<()> {
+async fn an_ordinary_request_reports_a_handshake_error() {
+    let mut response = Response::new();
+    super::connect
+        .handle(
+            &mut Request::new(),
+            &mut Depot::new(),
+            &mut response,
+            &mut FlowCtrl::new(Vec::new()),
+        )
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
+    assert_eq!(response.headers()[salvo::http::header::ALLOW], "CONNECT");
+}
+
+#[tokio::test]
+async fn other_streams_and_datagrams_preserve_the_pending_bidi_accept() -> Result<()> {
     let server_config =
         RustlsConfig::new(Keycert::new().cert(CERT).key(KEY)).build_quinn_config()?;
     let server_endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
@@ -29,7 +44,7 @@ async fn datagrams_can_arrive_before_the_first_bidi_frame_is_complete() -> Resul
         Default::default(),
     ));
     let handle = server.handle();
-    let task = tokio::spawn(server.try_serve(Router::new().goal(super::connect)));
+    let mut task = tokio::spawn(server.try_serve(Router::new().goal(super::connect)));
 
     let result = timeout(WAIT, async {
         let mut roots = rustls::RootCertStore::empty();
@@ -65,17 +80,52 @@ async fn datagrams_can_arrive_before_the_first_bidi_frame_is_complete() -> Resul
             connection.send_datagram(Bytes::from_static(payload))?;
             assert_eq!(connection.read_datagram().await?.as_ref(), payload);
         }
+        let mut uni = connection.open_uni().await?;
+        uni.write_all(b"\x40\x54\0uni").await?;
+        uni.finish()?;
+        // Keep the HTTP/3 control and QPACK streams open for the whole session.
+        let mut protocol_streams = Vec::new();
+        let mut uni_echo = loop {
+            let mut incoming = connection.accept_uni().await?;
+            if incoming.read_u8().await? == 0x40 && incoming.read_u8().await? == 0x54 {
+                break incoming;
+            }
+            protocol_streams.push(incoming);
+        };
+        assert_eq!(uni_echo.read_u8().await?, 0); // session ID
+        assert_eq!(uni_echo.read_to_end(16).await?, b"uni");
+
         stream.write_all(&[0x41, 0, b'p', b'i', b'n', b'g']).await?;
         stream.finish()?;
         assert_eq!(echoed.read_to_end(16).await?, b"ping");
+
+        // Finishing one unused stream does not close the WebTransport session.
+        let (mut unused, _unused_recv) = connection.open_bi().await?;
+        unused.finish()?;
+        let (mut next, mut next_echo) = connection.open_bi().await?;
+        next.write_all(b"\x40\x41\0next").await?;
+        next.finish()?;
+        assert_eq!(next_echo.read_to_end(16).await?, b"next");
+
+        // Draining HTTP/3 requests leaves the established datagram session usable.
+        control.write_all(&[7, 1, 0]).await?; // GOAWAY, push ID zero
+        let (mut unused, _unused_recv) = connection.open_bi().await?;
+        unused.finish()?;
+        connection.send_datagram(Bytes::from_static(b"\0drain"))?;
+        assert_eq!(connection.read_datagram().await?.as_ref(), b"\0drain");
         connection.close(0u32.into(), b"done");
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    handle.stop_forceful();
-    let stopped = timeout(WAIT, task)
-        .await
-        .context("server shutdown timed out")?;
+    handle.stop_graceful(None);
+    let stopped = match timeout(WAIT, &mut task).await {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            handle.stop_forceful();
+            let _ = task.await;
+            return Err(error).context("graceful server shutdown timed out");
+        }
+    };
     stopped.context("server task failed")??;
     result.context("timed out waiting for the datagrams and stream echo")??;
     Ok(())
