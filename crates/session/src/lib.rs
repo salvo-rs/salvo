@@ -269,11 +269,9 @@ where
     ///
     /// When `save_unchanged` is enabled, a session cookie will always be set.
     ///
-    /// With `save_unchanged` disabled, the session data must be modified
-    /// from the `Default` value in order for it to save. If a session
-    /// already exists and its data unmodified in the course of a
-    /// request, the session will only be persisted if
-    /// `save_unchanged` is enabled.
+    /// When disabled, a new session is saved only after the application changes
+    /// its data or metadata. Existing sessions still renew their configured TTL.
+    /// With no TTL, an unchanged existing session skips storage as well.
     #[inline]
     #[must_use]
     pub fn save_unchanged(mut self, value: bool) -> Self {
@@ -425,7 +423,7 @@ where
         let cookie = req.cookies().get(&self.cookie_name);
         let cookie_value = cookie.and_then(|cookie| self.verify_signature(cookie.value()).ok());
 
-        let mut session = match self.load_or_create(cookie_value).await {
+        let loaded = match self.load(cookie_value).await {
             Ok(session) => session,
             Err(error) => {
                 tracing::error!(error = ?error, "load session error");
@@ -433,12 +431,18 @@ where
                     Self::store_unavailable(res, ctrl);
                     return;
                 }
-                Session::new()
+                None
             }
         };
-
+        let is_new = loaded.is_none();
+        let mut session = loaded.unwrap_or_default();
         if let Some(ttl) = self.session_ttl {
             session.expire_in(ttl);
+            if is_new {
+                // The default expiry is the initial state of this fresh, unshared session.
+                // Downstream data or expiry changes must still trigger a save.
+                session.reset_data_changed();
+            }
         }
 
         depot.set_session(session);
@@ -490,15 +494,13 @@ where
         HandlerBuilder::new(store, secret)
     }
     #[inline]
-    async fn load_or_create(&self, cookie_value: Option<String>) -> saysion::Result<Session> {
+    async fn load(&self, cookie_value: Option<String>) -> saysion::Result<Option<Session>> {
         let session = match cookie_value {
             Some(cookie_value) => self.store.load_session(cookie_value).await?,
             None => None,
         };
 
-        Ok(session
-            .and_then(|session| session.validate())
-            .unwrap_or_default())
+        Ok(session.and_then(Session::validate))
     }
 
     fn store_unavailable(res: &mut Response, ctrl: &mut FlowCtrl) {
@@ -1241,35 +1243,60 @@ mod tests {
         assert!(cookie.contains("Secure"));
     }
 
-    // Tests for session with save_unchanged = false
     #[tokio::test]
-    async fn test_session_save_unchanged_false() {
+    async fn save_unchanged_false_skips_new_readers_and_renews_existing_sessions() {
         #[handler]
-        pub async fn no_change(depot: &mut Depot, res: &mut Response) {
-            // Access session but don't modify it
-            let _ = depot.session();
-            res.render("no change");
+        async fn visit(req: &mut Request, depot: &mut Depot) -> &'static str {
+            let session = depot.session_mut().unwrap();
+            assert!(session.expiry().is_some());
+            match req.uri().path() {
+                "/write" => session.insert("value", 1).unwrap(),
+                "/expiry" => session.expire_in(Duration::from_secs(60)),
+                _ => {}
+            }
+            "ok"
         }
+        let store = MemoryStore::new();
+        let handler = SessionHandler::builder(store.clone(), &[7; 64])
+            .save_unchanged(false)
+            .build()
+            .unwrap();
+        let mut existing = Session::new();
+        existing.expire_in(Duration::from_secs(60));
+        let old_expiry = existing.expiry().copied();
+        let id = store.store_session(existing).await.unwrap().unwrap();
+        let signed = handler.build_cookie(false, id.clone());
+        let service = Service::new(Router::with_path("{*path}").hoop(handler).get(visit));
 
-        let session_handler = SessionHandler::builder(
-            MemoryStore::new(),
-            b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab",
-        )
-        .save_unchanged(false)
-        .build()
-        .unwrap();
-
-        let router = Router::new()
-            .hoop(session_handler)
-            .push(Router::with_path("nochange").get(no_change));
-        let service = Service::new(router);
-
-        let response = TestClient::get("http://127.0.0.1:8698/nochange")
+        let read = TestClient::get("http://localhost/read")
             .send(&service)
             .await;
-        assert_eq!(response.status_code, Some(StatusCode::OK));
-        // When save_unchanged is false and no data is modified, no cookie should be set
-        // for a new session (unless there's existing session data)
+        assert_eq!(read.status_code, Some(StatusCode::OK));
+        assert!(!read.headers().contains_key(SET_COOKIE));
+        assert_eq!(store.count().await, 1);
+
+        for (path, count) in [("write", 2), ("expiry", 3)] {
+            let res = TestClient::get(format!("http://localhost/{path}"))
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert!(res.headers().contains_key(SET_COOKIE));
+            assert_eq!(store.count().await, count);
+        }
+
+        let res = TestClient::get("http://localhost/read")
+            .add_header(
+                COOKIE,
+                format!("{}={}", signed.name(), signed.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert!(!res.headers().contains_key(SET_COOKIE));
+        assert_eq!(store.count().await, 3);
+        let renewed = store.load_session(id).await.unwrap().unwrap();
+        assert!(renewed.expiry().copied() > old_expiry);
     }
 
     // Tests for session data persistence
