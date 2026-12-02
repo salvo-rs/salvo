@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-02
+
+### Fixed
+
+- Reject ambiguous path parameters during strict proxy forwarding. The built-in
+  pooled proxy clients also reject NTLM and Negotiate credentials before forwarding.
+- Preserve form parsing errors in `Request::try_form_or_query`. File and seekable
+  responses handle modification times outside the HTTP date range without panicking.
+- Skip the session cookie and store write for new, unchanged sessions when
+  `save_unchanged(false)` is set. Existing sessions still renew their configured TTL.
+- Honor `Accept` when serving directory listings, include `Vary: Accept`, and
+  report directory read errors. Return HTTP 406 when no listing format is acceptable.
+- Keep pending stream accepts alive in both WebTransport examples while handling
+  other events, and continue serving the session after an empty stream.
+
 ## [1.2.1] - 2026-11-17
 
 ### Added
