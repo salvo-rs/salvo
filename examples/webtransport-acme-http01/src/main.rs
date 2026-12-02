@@ -57,6 +57,10 @@ async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
     tokio::spawn(async move {
         log_result!(open_bidi_test(stream).await);
     });
+    // A pending accept may already own a stream while it waits for its first frame.
+    // Other events must not drop that accept or start reading from a different stream.
+    let accepting_bi = session.accept_bi();
+    pin!(accepting_bi);
     loop {
         tokio::select! {
             datagram = datagram_reader.read_datagram() => {
@@ -72,19 +76,18 @@ async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
                 datagram_sender.send_datagram(datagram)?;
             }
             uni_stream = session.accept_uni() => {
-                let (id, stream) = uni_stream?.unwrap();
+                let Some((id, stream)) = uni_stream? else { break };
 
                 let send = session.open_uni(id).await?;
                 tokio::spawn( async move { log_result!(echo_stream(send, stream).await); });
             }
-            stream = session.accept_bi() => {
-                if let Some(webtransport::server::AcceptedBi::BidiStream(_, stream)) = stream? {
+            stream = &mut accepting_bi => {
+                let Some(stream) = stream? else { break };
+                if let webtransport::server::AcceptedBi::BidiStream(_, stream) = stream {
                     let (send, recv) = salvo::proto::quic::BidiStream::split(stream);
                     tokio::spawn( async move { log_result!(echo_stream(send, recv).await); });
                 }
-            }
-            else => {
-                break
+                accepting_bi.set(session.accept_bi());
             }
         }
     }
@@ -138,3 +141,7 @@ async fn main() {
     Server::new(acceptor).serve(router).await;
     http_task.abort();
 }
+
+#[cfg(test)]
+#[path = "../../webtransport/src/interleaving_test.rs"]
+mod interleaving_test;
