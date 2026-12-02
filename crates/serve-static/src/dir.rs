@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::{self, Debug, Display, Formatter, Write};
 use std::fs::Metadata;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use salvo_core::fs::{NamedFile, extension_content_encoding};
 use salvo_core::handler::Handler;
-use salvo_core::http::header::ACCEPT_ENCODING;
+use salvo_core::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
 use salvo_core::http::{
     self, HeaderValue, Method, Request, Response, StatusCode, StatusError, append_vary_header, mime,
 };
@@ -22,6 +24,7 @@ use salvo_core::{Depot, FlowCtrl, IntoVecString, async_trait};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::macros::format_description;
+use tokio::fs::DirEntry;
 
 use super::path_policy::{self, Resolution};
 use super::{StaticResource, StaticResourceAuthorizer, SymlinkPolicy};
@@ -448,6 +451,25 @@ impl StaticDir {
     }
 }
 
+static LISTING_FORMATS: LazyLock<[mime::Mime; 5]> = LazyLock::new(|| {
+    [
+        mime::TEXT_HTML_UTF_8,
+        "application/json; charset=utf-8"
+            .parse()
+            .expect("valid MIME"),
+        "application/xml; charset=utf-8"
+            .parse()
+            .expect("valid MIME"),
+        mime::TEXT_PLAIN_UTF_8,
+        "text/xml; charset=utf-8".parse().expect("valid MIME"),
+    ]
+});
+
+fn listing_read_error(error: std::io::Error) -> StatusError {
+    tracing::warn!(?error, "unable to read directory listing");
+    StatusError::internal_server_error().brief("Unable to read directory listing")
+}
+
 struct CanonicalRoot {
     path: PathBuf,
     canonical_path: PathBuf,
@@ -463,6 +485,83 @@ struct ResolvedPath {
 }
 
 impl StaticDir {
+    async fn collect_listing(
+        &self,
+        req: &Request,
+        depot: &Depot,
+        directory: &ResolvedPath,
+        mut poll_entry: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Option<DirEntry>>> + Send,
+    ) -> Result<CurrentInfo, StatusError> {
+        let mut files = HashMap::new();
+        let mut dirs = HashMap::new();
+        let mut budget = path_policy::EntryBudget::new(self.listing_max_entries);
+        while let Some(entry) = std::future::poll_fn(&mut poll_entry)
+            .await
+            .map_err(listing_read_error)?
+        {
+            if !budget.visit() {
+                return Err(StatusError::service_unavailable()
+                    .brief("Directory listing entry limit exceeded"));
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if self.include_dot_files || !file_name.starts_with('.') {
+                let logical_entry_path = directory.logical_path.join(entry.file_name());
+                let raw_path = path_slash::PathBufExt::to_slash_lossy(&logical_entry_path);
+                if self.exclude_filters.iter().any(|filter| filter(&raw_path)) {
+                    continue;
+                }
+                let resolved = path_policy::resolve_entry(
+                    &directory.canonical_root,
+                    &entry,
+                    self.strict_path_check,
+                    self.symlink_policy,
+                    &mut budget,
+                )
+                .await;
+                if budget.exceeded() {
+                    return Err(StatusError::service_unavailable()
+                        .brief("Directory listing entry limit exceeded"));
+                }
+                let Resolution::Found { path, metadata } = resolved else {
+                    continue;
+                };
+                let Ok(Some(path)) = self.filter_resolved_path(
+                    &directory.configured_root,
+                    &directory.canonical_root,
+                    logical_entry_path,
+                    path,
+                    metadata,
+                    true,
+                ) else {
+                    continue;
+                };
+                if !self.authorize_resource(req, depot, &path).await {
+                    continue;
+                }
+                if path.metadata.is_dir() {
+                    dirs.entry(file_name).or_insert(path.metadata);
+                } else if path.metadata.is_file() {
+                    files.entry(file_name).or_insert(path.metadata);
+                }
+            }
+        }
+        let mut files: Vec<FileInfo> = files
+            .into_iter()
+            .map(|(name, metadata)| FileInfo::new(name, &metadata))
+            .collect();
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut dirs: Vec<DirInfo> = dirs
+            .into_iter()
+            .map(|(name, metadata)| DirInfo::new(name, &metadata))
+            .collect();
+        dirs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(CurrentInfo::new(
+            decode_url_path(req.uri().path()).into_owned(),
+            files,
+            dirs,
+        ))
+    }
+
     async fn canonical_roots(&self) -> Vec<CanonicalRoot> {
         // `roots` is public, so derive canonical roots from the current value.
         let mut roots = Vec::with_capacity(self.roots.len());
@@ -677,8 +776,6 @@ impl Handler for StaticDir {
             res.render(StatusError::bad_request().brief("invalid static resource path"));
             return;
         };
-        let mut files: HashMap<String, Metadata> = HashMap::new();
-        let mut dirs: HashMap<String, Metadata> = HashMap::new();
         let has_dot_segment = rel_path.split('/').any(|part| part.starts_with('.'));
         let mut abs_path = None;
         let mut roots = Vec::new();
@@ -777,14 +874,11 @@ impl Handler for StaticDir {
             return;
         };
 
-        let is_file = abs_path.metadata.is_file();
-        let canonical_root = abs_path.canonical_root;
-        let configured_root = abs_path.configured_root;
-        let mut opened_file = abs_path.file;
-        let logical_path = abs_path.logical_path;
-        let abs_path = abs_path.path;
-
-        if is_file {
+        if abs_path.metadata.is_file() {
+            let canonical_root = abs_path.canonical_root;
+            let configured_root = abs_path.configured_root;
+            let mut opened_file = abs_path.file;
+            let logical_path = abs_path.logical_path;
             let ext = logical_path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -973,77 +1067,35 @@ impl Handler for StaticDir {
             } else {
                 res.render(StatusError::internal_server_error().brief("read file failed"));
             }
-        } else if !is_file {
-            // list the dir
-            if let Ok(mut entries) = tokio::fs::read_dir(&abs_path).await {
-                let mut budget = path_policy::EntryBudget::new(self.listing_max_entries);
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    if !budget.visit() {
-                        res.render(
-                            StatusError::service_unavailable()
-                                .brief("Directory listing entry limit exceeded"),
-                        );
-                        return;
-                    }
-                    let file_name = entry.file_name().to_string_lossy().into_owned();
-                    if self.include_dot_files || !file_name.starts_with('.') {
-                        let logical_entry_path = logical_path.join(entry.file_name());
-                        let raw_path = path_slash::PathBufExt::to_slash_lossy(&logical_entry_path);
-                        if self.exclude_filters.iter().any(|filter| filter(&raw_path)) {
-                            continue;
-                        }
-                        let resolved = path_policy::resolve_entry(
-                            &canonical_root,
-                            &entry,
-                            self.strict_path_check,
-                            self.symlink_policy,
-                            &mut budget,
-                        )
-                        .await;
-                        if budget.exceeded() {
-                            res.render(
-                                StatusError::service_unavailable()
-                                    .brief("Directory listing entry limit exceeded"),
-                            );
-                            return;
-                        }
-                        let Resolution::Found { path, metadata } = resolved else {
-                            continue;
-                        };
-                        let Ok(Some(path)) = self.filter_resolved_path(
-                            &configured_root,
-                            &canonical_root,
-                            logical_entry_path,
-                            path,
-                            metadata,
-                            true,
-                        ) else {
-                            continue;
-                        };
-                        if !self.authorize_resource(req, depot, &path).await {
-                            continue;
-                        }
-                        if path.metadata.is_dir() {
-                            dirs.entry(file_name).or_insert(path.metadata);
-                        } else if path.metadata.is_file() {
-                            files.entry(file_name).or_insert(path.metadata);
-                        }
-                    }
+        } else {
+            append_vary_header(res.headers_mut(), "accept");
+            let format = if req.headers().contains_key(ACCEPT) {
+                let Some(format) = mime::negotiate_accept_mime(req, LISTING_FORMATS.as_slice())
+                else {
+                    res.render(StatusError::not_acceptable());
+                    return;
+                };
+                format
+            } else {
+                mime::TEXT_HTML_UTF_8
+            };
+            let mut entries = match tokio::fs::read_dir(&abs_path.path).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    res.render(listing_read_error(error));
+                    return;
                 }
-            }
-
-            let format = req.first_accept().unwrap_or(mime::TEXT_HTML);
-            let mut files: Vec<FileInfo> = files
-                .into_iter()
-                .map(|(name, metadata)| FileInfo::new(name, &metadata))
-                .collect();
-            files.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut dirs: Vec<DirInfo> = dirs
-                .into_iter()
-                .map(|(name, metadata)| DirInfo::new(name, &metadata))
-                .collect();
-            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-            let root = CurrentInfo::new(decode_url_path(req_path).into_owned(), files, dirs);
+            };
+            let root = match self
+                .collect_listing(req, depot, &abs_path, |cx| entries.poll_next_entry(cx))
+                .await
+            {
+                Ok(root) => root,
+                Err(error) => {
+                    res.render(error);
+                    return;
+                }
+            };
             let limit = self.listing_max_bytes;
             let listing = match format.subtype().as_ref() {
                 "plain" => list_text(&root, limit).map(Text::Plain),
@@ -1053,6 +1105,10 @@ impl Handler for StaticDir {
             };
             if let Some(listing) = listing {
                 res.status_code(StatusCode::OK);
+                res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_str(format.as_ref()).expect("valid listing MIME"),
+                );
                 res.render(listing);
             } else {
                 res.render(
@@ -1356,6 +1412,113 @@ mod tests {
     use crate::dir::{
         CurrentInfo, DirInfo, FileInfo, human_size, is_safe_relative_path, list_html, xml_escape,
     };
+
+    #[tokio::test]
+    async fn listing_selects_an_acceptable_representation_and_merges_vary() {
+        use salvo_core::http::{Response, StatusCode};
+        use salvo_core::test::TestClient;
+        use salvo_core::{Router, Service, handler};
+
+        #[handler]
+        async fn vary_language(res: &mut Response) {
+            res.add_header("vary", "accept-language", false).unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            Router::with_path("{*path}")
+                .hoop(vary_language)
+                .get(super::StaticDir::new(root.path().to_owned()).auto_list(true)),
+        );
+        for (fields, expected) in [
+            (vec![], "text/html"),
+            (vec!["text/html;q=0, application/json"], "application/json"),
+            (
+                vec!["text/html;q=0", "application/json"],
+                "application/json",
+            ),
+            (vec!["application/*"], "application/json"),
+            (vec!["text/*;q=0.8, text/html;q=0"], "text/plain"),
+            (vec!["application/*+json, text/plain;q=0.5"], "text/plain"),
+            (
+                vec!["text/plain;q=1;charset=iso-8859-1, text/html;q=0.5"],
+                "text/html",
+            ),
+            (vec!["application/xml"], "application/xml"),
+            (vec!["text/xml"], "text/xml"),
+        ] {
+            let mut request = TestClient::get("http://localhost/");
+            for field in fields {
+                request = request.add_header("accept", field, false);
+            }
+            let res = request.send(&service).await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(
+                res.headers()["content-type"],
+                format!("{expected}; charset=utf-8")
+            );
+            let varies: Vec<_> = res
+                .headers()
+                .get_all("vary")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert!(varies.contains(&"accept") && varies.contains(&"accept-language"));
+        }
+        let res = TestClient::get("http://localhost/")
+            .add_header("accept", "*/*;q=0", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::NOT_ACCEPTABLE));
+    }
+
+    #[tokio::test]
+    async fn directory_open_failure_does_not_render_an_empty_listing() {
+        use salvo_core::http::StatusCode;
+        use salvo_core::test::TestClient;
+        use salvo_core::{Depot, Request, Router};
+
+        use crate::StaticResource;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("gone")).unwrap();
+        let dir = super::StaticDir::new(root.path().to_owned())
+            .auto_list(true)
+            .authorize(|_: &Request, _: &Depot, resource: &StaticResource| {
+                if resource.relative_path() == std::path::Path::new("gone") {
+                    std::fs::remove_dir(resource.path()).unwrap();
+                }
+                true
+            });
+        let res = TestClient::get("http://localhost/gone/")
+            .send(Router::with_path("{*path}").get(dir))
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[tokio::test]
+    async fn directory_iteration_failure_discards_visited_entries() {
+        use salvo_core::http::StatusCode;
+        use salvo_core::{Depot, Request};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("visited"), b"x").unwrap();
+        let dir = super::StaticDir::new(root.path().to_owned()).auto_list(true);
+        let roots = dir.canonical_roots().await;
+        let directory = dir
+            .resolve_relative_path(&roots[0], "")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut entries = tokio::fs::read_dir(root.path()).await.unwrap();
+        let mut first = Some(entries.next_entry().await.unwrap().unwrap());
+        let result = dir
+            .collect_listing(&Request::new(), &Depot::new(), &directory, |_| {
+                std::task::Poll::Ready(match first.take() {
+                    Some(entry) => Ok(Some(entry)),
+                    None => Err(std::io::Error::other("directory unavailable")),
+                })
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[tokio::test]
     async fn listing_budgets_apply_to_every_format_and_hidden_entries() {

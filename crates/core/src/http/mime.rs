@@ -18,43 +18,37 @@ pub fn guess_accept_mime(req: &Request, default_type: Option<Mime>) -> Mime {
         .unwrap_or_else(|| default_type.unwrap_or(mime::TEXT_HTML))
 }
 
-// Prefer the quality of the most specific matching range, rather than the
-// highest quality wildcard. An explicit q=0 therefore excludes that format.
-pub(crate) fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
+/// Selects an offered representation using Accept field lines, quality weights
+/// and media-range specificity. Returns None if no offered format matches or if
+/// the header is absent. Equal preferences follow the order of the offered formats.
+pub fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
     let ranges = accepted_ranges(req);
     supported
         .iter()
         .enumerate()
         .filter_map(|(order, candidate)| {
-            let best =
-                ranges
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (range, quality))| {
-                        if range.type_() != STAR && range.type_() != candidate.type_()
-                            || range.subtype() != STAR && range.subtype() != candidate.subtype()
-                        {
+            let best = ranges
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (range, quality))| {
+                    let subtype_wildcard = range.subtype() == STAR && range.suffix().is_none();
+                    let media_specificity = match range.essence_str() {
+                        "*/*" => 0,
+                        essence if essence == candidate.essence_str() => 2,
+                        _ if subtype_wildcard && range.type_() == candidate.type_() => 1,
+                        _ => return None,
+                    };
+                    let mut parameter_count = 0;
+                    for (name, value) in range.params().filter(|(name, _)| *name != "q") {
+                        if candidate.get_param(name) != Some(value) {
                             return None;
                         }
-                        let parameter_count =
-                            range.params().take_while(|(name, _)| *name != "q").count();
-                        if !range.params().take_while(|(name, _)| *name != "q").all(
-                            |(name, value)| {
-                                candidate
-                                    .get_param(name)
-                                    .is_some_and(|actual| actual == value)
-                            },
-                        ) {
-                            return None;
-                        }
-                        let specificity = (
-                            u8::from(range.type_() != STAR),
-                            u8::from(range.subtype() != STAR),
-                            parameter_count,
-                        );
-                        Some((specificity, std::cmp::Reverse(index), *quality))
-                    })
-                    .max_by_key(|(specificity, order, _)| (*specificity, *order));
+                        parameter_count += 1;
+                    }
+                    let specificity = (media_specificity, parameter_count);
+                    Some((specificity, std::cmp::Reverse(index), *quality))
+                })
+                .max_by_key(|(specificity, order, _)| (*specificity, *order));
             best.filter(|(_, _, quality)| *quality > 0)
                 .map(|(_, _, quality)| (quality, std::cmp::Reverse(order), candidate))
         })
@@ -179,6 +173,28 @@ pub fn fill_mime_charset_if_need(mime: &mut Mime, buffer: &[u8]) {
 mod tests {
     use super::*;
     use crate::http::header::*;
+
+    #[test]
+    fn negotiation_matches_complete_media_types() {
+        let xml: Mime = "application/problem+xml".parse().unwrap();
+        let json: Mime = "application/problem+json".parse().unwrap();
+        let offered = [xml.clone(), json.clone()];
+        for (accept, expected) in [
+            ("application/problem+json", Some(&json)),
+            ("application/problem", None),
+            ("application/*", Some(&xml)),
+            ("*/*", Some(&xml)),
+        ] {
+            let mut req = Request::default();
+            req.headers_mut()
+                .insert(ACCEPT, HeaderValue::from_static(accept));
+            assert_eq!(
+                negotiate_accept_mime(&req, &offered).as_ref(),
+                expected,
+                "{accept}"
+            );
+        }
+    }
 
     #[test]
     fn test_guess_accept_mime() {
