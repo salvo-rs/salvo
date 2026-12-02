@@ -18,9 +18,10 @@ pub fn guess_accept_mime(req: &Request, default_type: Option<Mime>) -> Mime {
         .unwrap_or_else(|| default_type.unwrap_or(mime::TEXT_HTML))
 }
 
-// Prefer the quality of the most specific matching range, rather than the
-// highest quality wildcard. An explicit q=0 therefore excludes that format.
-pub(crate) fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
+/// Selects an offered representation using Accept field lines, quality weights
+/// and media-range specificity. Returns None if no offered format matches or if
+/// the header is absent. Equal preferences follow the order of the offered formats.
+pub fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
     let ranges = accepted_ranges(req);
     supported
         .iter()
