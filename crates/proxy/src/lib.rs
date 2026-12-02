@@ -275,7 +275,9 @@ fn contains_ambiguous_path(path: &str, allow_path_parameters: bool) -> bool {
         };
         let ambiguous = match decoded {
             // Servlet upstreams can drop the parameter before resolving dot segments.
-            b';' => !allow_path_parameters || matches!(&path[segment_start..index], "" | "." | ".."),
+            b';' => {
+                !allow_path_parameters || matches!(&path[segment_start..index], "" | "." | "..")
+            }
             // An escaped percent sign followed by two hex digits can start another escape.
             b'%' => bytes
                 .get(index + 3..index + 5)
