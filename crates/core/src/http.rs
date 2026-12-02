@@ -51,6 +51,8 @@
 //! - [`Method`], [`StatusCode`], [`HeaderMap`], [`HeaderName`], [`HeaderValue`]
 //! - [`Version`], [`Mime`], and various header-related types
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 pub mod errors;
 pub mod form;
 pub mod mime;
@@ -81,6 +83,25 @@ pub use body::{Body, ReqBody, ResBody};
 pub use http::version::Version;
 pub use mime::Mime;
 pub use response::Response;
+
+// httpdate can format timestamps from 1970 through the last second of 9999.
+pub(crate) fn http_date_encodable(time: &SystemTime) -> bool {
+    time.duration_since(UNIX_EPOCH)
+        .is_ok_and(|elapsed| elapsed.as_secs() < 253_402_300_800)
+}
+
+pub(crate) fn http_date_precision(time: SystemTime) -> SystemTime {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => UNIX_EPOCH + Duration::from_secs(dur.as_secs()),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = dur.as_secs() + u64::from(dur.subsec_nanos() > 0);
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap_or(time)
+        }
+    }
+}
 
 #[cfg(feature = "cookie")]
 pub(crate) fn parse_cookie_with_raw_name(value: &str) -> Option<cookie::Cookie<'static>> {

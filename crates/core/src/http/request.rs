@@ -1242,12 +1242,10 @@ impl Request {
     where
         T: Deserialize<'de>,
     {
-        if let Ok(form_data) = self.form_data().await
-            && form_data.fields.contains_key(key)
-        {
-            self.try_form(key).await
-        } else {
-            self.try_query(key)
+        match self.form_data().await {
+            Ok(form) if form.fields.contains_key(key) => self.try_form(key).await,
+            Ok(_) | Err(ParseError::NotFormData) => self.try_query(key),
+            Err(error) => Err(error),
         }
     }
 

@@ -6,7 +6,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::http::header::{IF_NONE_MATCH, IF_RANGE, RANGE};
-use crate::http::{HttpRange, Method, Request, Response, StatusCode, StatusError};
+use crate::http::{
+    HttpRange, Method, Request, Response, StatusCode, StatusError, http_date_encodable,
+    http_date_precision,
+};
 use crate::{Depot, Writer, async_trait};
 
 /// `ReadSeeker` is used to write data to [`Response`] from a reader which implements [`AsyncRead`]
@@ -91,7 +94,7 @@ where
             &self.last_modified,
             req_headers.typed_get::<IfUnmodifiedSince>(),
         ) {
-            !since.precondition_passes(*last_modified)
+            SystemTime::from(since) < http_date_precision(*last_modified)
         } else {
             false
         };
@@ -105,22 +108,22 @@ where
             &self.last_modified,
             req_headers.typed_get::<IfModifiedSince>(),
         ) {
-            !since.is_modified(*last_modified)
+            SystemTime::from(since) >= http_date_precision(*last_modified)
         } else {
             false
         };
 
         // If-Range requires a strong tag or an exact date match. A failed or
         // invalid validator ignores Range, including an unsatisfiable range.
+        let encodable_modified = self.last_modified.filter(http_date_encodable);
         let range_allowed = !req_headers.contains_key(IF_RANGE)
             || req_headers.typed_get::<IfRange>().is_some_and(|if_range| {
                 !if_range.is_modified(self.etag.as_ref(), None)
-                    || self
-                        .last_modified
+                    || encodable_modified
                         .is_some_and(|modified| if_range == IfRange::date(modified))
             });
 
-        if let Some(lm) = self.last_modified {
+        if let Some(lm) = encodable_modified {
             res.headers_mut().typed_insert(LastModified::from(lm));
         }
         if let Some(etag) = self.etag {

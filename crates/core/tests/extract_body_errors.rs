@@ -171,3 +171,33 @@ async fn earlier_transport_failure_still_prevents_handler_execution() {
         assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
     }
 }
+
+#[tokio::test]
+async fn form_or_query_only_falls_back_when_the_form_field_is_absent() {
+    for url in ["http://localhost/", "http://localhost/?name=query"] {
+        let mut req = TestClient::post(url)
+            .add_header("content-type", "application/x-www-form-urlencoded", true)
+            .body("name=form")
+            .build();
+        req.set_secure_max_size(4);
+        assert!(matches!(
+            req.try_form_or_query::<String>("name").await,
+            Err(salvo_core::http::ParseError::PayloadTooLarge)
+        ));
+    }
+
+    for (content_type, body, expected) in [
+        ("text/plain", "text", "query"),
+        ("application/x-www-form-urlencoded", "other=value", "query"),
+        ("application/x-www-form-urlencoded", "name=form", "form"),
+    ] {
+        let mut req = TestClient::post("http://localhost/?name=query")
+            .add_header("content-type", content_type, true)
+            .body(body)
+            .build();
+        assert_eq!(
+            req.try_form_or_query::<String>("name").await.unwrap(),
+            expected
+        );
+    }
+}

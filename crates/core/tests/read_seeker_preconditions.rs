@@ -87,3 +87,42 @@ async fn if_match_wildcard_takes_precedence_without_an_etag() {
         b"content"
     );
 }
+
+#[tokio::test]
+async fn historical_modification_dates_omit_the_header_and_preserve_preconditions() {
+    let modified = UNIX_EPOCH - Duration::from_secs(1);
+    for head in [false, true] {
+        for (conditions, status) in [
+            (None, StatusCode::OK),
+            (Some("if-modified-since"), StatusCode::NOT_MODIFIED),
+            (Some("if-unmodified-since"), StatusCode::OK),
+            (Some("if-range"), StatusCode::OK),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(header) = conditions {
+                headers.insert(header, "Thu, 01 Jan 1970 00:00:00 GMT".parse().unwrap());
+                if header == "if-range" {
+                    headers.insert("range", "bytes=0-1".parse().unwrap());
+                }
+            }
+            let reader = ReadSeeker::new(Cursor::new(b"archive"), 7).last_modified(modified);
+            let mut res = Response::new();
+            if head {
+                reader.send_head(&headers, &mut res).await;
+            } else {
+                reader.send(&headers, &mut res).await;
+            }
+            assert_eq!(res.status_code, Some(status));
+            assert!(!res.headers().contains_key("last-modified"));
+            let body = res.take_bytes(None).await.unwrap();
+            assert_eq!(
+                body.as_ref(),
+                if head || status == StatusCode::NOT_MODIFIED {
+                    &b""[..]
+                } else {
+                    &b"archive"[..]
+                }
+            );
+        }
+    }
+}
