@@ -1,0 +1,35 @@
+name: WebTransport examples
+permissions:
+  contents: read
+on:
+  pull_request:
+    paths: &webtransport_paths
+      - 'examples/webtransport*/**'
+      - 'examples/Cargo.toml'
+      - 'Cargo.toml'
+      - 'crates/core/Cargo.toml'
+      - 'crates/salvo/Cargo.toml'
+      - 'crates/core/certs/**'
+      - 'crates/core/src/conn/**'
+      - 'crates/core/src/http/request.rs'
+      - 'crates/core/src/proto.rs'
+      - 'crates/core/src/server.rs'
+      - 'crates/core/src/service.rs'
+      - '.github/workflows/webtransport-examples.yml'
+  push:
+    branches: [main]
+    paths: *webtransport_paths
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - run: cargo test -p example-webtransport -p example-webtransport-acme-http01
+        working-directory: ./examples
