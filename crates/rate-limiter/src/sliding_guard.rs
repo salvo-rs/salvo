@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use time::{Duration, OffsetDateTime};
 
@@ -18,8 +19,8 @@ use super::{CelledQuota, RateGuard};
 /// sliding window would require storing a timestamp per request.
 #[derive(Clone, Debug)]
 pub struct SlidingGuard {
-    cell_start: OffsetDateTime,
-    cell_span: Duration,
+    cell_start: Instant,
+    cell_span: StdDuration,
     counts: Arc<Vec<usize>>,
     head: usize,
     total: usize,
@@ -37,8 +38,8 @@ impl SlidingGuard {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cell_start: OffsetDateTime::now_utc(),
-            cell_span: Duration::default(),
+            cell_start: Instant::now(),
+            cell_span: StdDuration::ZERO,
             counts: Arc::new(Vec::new()),
             head: 0,
             total: 0,
@@ -46,7 +47,7 @@ impl SlidingGuard {
         }
     }
 
-    fn reset_window(&mut self, quota: &CelledQuota, now: OffsetDateTime) {
+    fn reset_window(&mut self, quota: &CelledQuota, now: Instant) {
         self.cell_start = now;
         self.cell_span = Self::cell_span(quota);
         self.counts = Arc::new(vec![0; quota.cells]);
@@ -59,47 +60,58 @@ impl SlidingGuard {
     /// `quota.period`. With truncating division `cells * cell_span` can be
     /// shorter than `period`, which would let the head wrap around and evict a
     /// still-valid request before `period` elapsed.
-    fn cell_span(quota: &CelledQuota) -> Duration {
+    fn cell_span(quota: &CelledQuota) -> StdDuration {
         let cells = quota.cells.max(1) as u32;
-        let span = quota.period / cells;
-        if span * cells < quota.period {
-            span + Duration::nanoseconds(1)
+        let period = quota.period.unsigned_abs();
+        let span = period / cells;
+        if span.saturating_mul(cells) < period {
+            span + StdDuration::from_nanos(1)
         } else {
             span
         }
     }
-}
 
-impl RateGuard for SlidingGuard {
-    type Quota = CelledQuota;
-    async fn verify(&mut self, quota: &Self::Quota) -> bool {
-        let now = OffsetDateTime::now_utc();
+    fn verify_at(&mut self, quota: &CelledQuota, now: Instant) -> bool {
         let quota = quota.normalized();
         if self.quota.as_ref() != Some(&quota) {
             self.reset_window(&quota, now);
             self.quota = Some(quota);
             return true;
         }
-        let mut delta = now - self.cell_start;
-        if delta >= quota.period {
+        let period = quota.period.unsigned_abs();
+        let mut delta = now.saturating_duration_since(self.cell_start);
+        if delta >= period {
             self.reset_window(&quota, now);
             return true;
         }
         // Advance the head over every whole cell span that has elapsed since the
         // current cell started, evicting the counts of the cells that slide out
-        // of the window. Cell boundaries are anchored in absolute time, so
+        // of the window. Cell boundaries are anchored in monotonic time, so
         // `cell_start` is moved forward by whole cell spans instead of being
         // reset to `now` on every request (which would freeze the window).
         while delta >= self.cell_span {
             delta -= self.cell_span;
             self.head = (self.head + 1) % self.counts.len();
-            self.total = self.total.saturating_sub(self.counts[self.head]);
-            Arc::make_mut(&mut self.counts)[self.head] = 0;
+            let evicted = self.counts[self.head];
+            if evicted != 0 {
+                self.total = self.total.saturating_sub(evicted);
+                Arc::make_mut(&mut self.counts)[self.head] = 0;
+            }
+        }
+        self.cell_start = now - delta;
+        if self.total >= quota.limit {
+            return false;
         }
         Arc::make_mut(&mut self.counts)[self.head] += 1;
         self.total += 1;
-        self.cell_start = now - delta;
-        self.total <= quota.limit
+        true
+    }
+}
+
+impl RateGuard for SlidingGuard {
+    type Quota = CelledQuota;
+    async fn verify(&mut self, quota: &Self::Quota) -> bool {
+        self.verify_at(quota, Instant::now())
     }
 
     async fn remaining(&self, quota: &Self::Quota) -> usize {
@@ -109,7 +121,9 @@ impl RateGuard for SlidingGuard {
 
     async fn reset(&self, quota: &Self::Quota) -> i64 {
         let quota = quota.normalized();
-        (self.cell_start + quota.period).unix_timestamp()
+        let elapsed = Instant::now().saturating_duration_since(self.cell_start);
+        let elapsed = Duration::try_from(elapsed).unwrap_or(quota.period);
+        (OffsetDateTime::now_utc() - elapsed + quota.period).unix_timestamp()
     }
 
     async fn limit(&self, quota: &Self::Quota) -> usize {
@@ -231,7 +245,7 @@ mod tests {
 
         assert!(guard.verify(&quota).await);
         assert_eq!(guard.counts.len(), 1);
-        assert!(guard.cell_span > Duration::ZERO);
+        assert!(guard.cell_span > StdDuration::ZERO);
     }
 
     #[tokio::test]
@@ -355,7 +369,7 @@ mod tests {
         let normalized = quota.normalized();
         let ring = guard.cell_span * (normalized.cells as u32);
         assert!(
-            ring >= normalized.period,
+            ring >= normalized.period.unsigned_abs(),
             "ring span {ring:?} shorter than period {:?}",
             normalized.period
         );
@@ -406,18 +420,45 @@ mod tests {
     async fn test_sliding_guard_fixed_interval_should_not_reject() {
         let mut guard = SlidingGuard::new();
         let quota = CelledQuota::new(4, 4, Duration::seconds(10));
+        let mut now = Instant::now();
 
-        assert!(guard.verify(&quota).await);
+        assert!(guard.verify_at(&quota, now));
 
         for request_index in 2..=12 {
-            guard.cell_start = OffsetDateTime::now_utc() - Duration::seconds(3);
+            now += StdDuration::from_secs(3);
             assert!(
-                guard.verify(&quota).await,
+                guard.verify_at(&quota, now),
                 "request {request_index} rejected, head={}, counts={:?}",
                 guard.head,
                 guard.counts
             );
             assert_eq!(guard.total, guard.counts.iter().sum::<usize>());
         }
+    }
+
+    #[test]
+    fn rejected_retries_do_not_extend_lockout() {
+        let mut guard = SlidingGuard::new();
+        let quota = CelledQuota::new(2, 2, Duration::seconds(10));
+        let start = Instant::now();
+
+        // Fill the quota of 2 requests in cell 0 (t = 0s).
+        assert!(guard.verify_at(&quota, start));
+        assert!(guard.verify_at(&quota, start + StdDuration::from_secs(1)));
+        assert_eq!(guard.total, 2);
+
+        // Retrying while rate-limited in both cell 0 (t = 2s) and cell 1 (t = 6s)
+        // must be rejected without consuming future bucket capacity.
+        assert!(!guard.verify_at(&quota, start + StdDuration::from_secs(2)));
+        assert_eq!(guard.total, 2);
+        assert!(!guard.verify_at(&quota, start + StdDuration::from_secs(6)));
+        assert_eq!(guard.total, 2);
+        assert_eq!(guard.counts[guard.head], 0);
+
+        // Once the initial 10s window slides past cell 0 (t = 11s), the client
+        // immediately regains its full quota despite having retried at t = 6s.
+        assert!(guard.verify_at(&quota, start + StdDuration::from_secs(11)));
+        assert!(guard.verify_at(&quota, start + StdDuration::from_secs(11)));
+        assert!(!guard.verify_at(&quota, start + StdDuration::from_secs(11)));
     }
 }
