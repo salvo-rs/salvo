@@ -34,7 +34,10 @@ impl RateGuard for FixedGuard {
     async fn verify(&mut self, quota: &Self::Quota) -> bool {
         let now = OffsetDateTime::now_utc();
         let quota = quota.normalized();
-        if self.quota.as_ref() != Some(&quota) || now > self.reset {
+        if self.quota.as_ref() != Some(&quota)
+            || now > self.reset
+            || self.reset - now > quota.period
+        {
             self.quota = Some(quota.clone());
             self.reset = now + quota.period;
             self.count = 1;
@@ -177,6 +180,21 @@ mod tests {
         assert!(guard.verify(&quota).await);
         assert!(!guard.verify(&quota).await);
         assert_eq!(guard.quota.as_ref().unwrap().period, Duration::seconds(1));
+    }
+
+    #[tokio::test]
+    async fn backward_wall_clock_jump_resets_window_instead_of_freezing_quota() {
+        let mut guard = FixedGuard::new();
+        let quota = BasicQuota::per_second(1);
+
+        assert!(guard.verify(&quota).await);
+        assert!(!guard.verify(&quota).await);
+
+        // Simulate NTP stepping the system clock backward by an hour, leaving
+        // `guard.reset` far further in the future than `quota.period`.
+        guard.reset = OffsetDateTime::now_utc() + Duration::hours(1);
+        assert!(guard.verify(&quota).await);
+        assert_eq!(guard.count, 1);
     }
 
     #[tokio::test]
