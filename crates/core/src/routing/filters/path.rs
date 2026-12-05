@@ -425,11 +425,7 @@ impl CombWisp {
                         wild_start = Some(star_mark.to_owned());
                         names.push(name.to_owned());
                     } else {
-                        let regex = wisp
-                            .regex
-                            .as_str()
-                            .trim_start_matches('^')
-                            .trim_end_matches('$');
+                        let regex = strip_unescaped_outer_anchors(wisp.regex.as_str());
                         comb_regex.push_str(&format!("(?<{}>{})", wisp.name, regex));
                         names.push(wisp.name);
                     }
@@ -604,6 +600,26 @@ pub struct RegexWisp {
     pub regex: Regex,
 }
 #[cfg(feature = "routing-regex")]
+fn has_unescaped_trailing_dollar(pattern: &str) -> bool {
+    let Some(prefix) = pattern.strip_suffix('$') else {
+        return false;
+    };
+    let trailing_backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing_backslashes.is_multiple_of(2)
+}
+
+#[cfg(feature = "routing-regex")]
+fn strip_unescaped_outer_anchors(mut pattern: &str) -> &str {
+    while let Some(rest) = pattern.strip_prefix('^') {
+        pattern = rest;
+    }
+    while has_unescaped_trailing_dollar(pattern) {
+        pattern = &pattern[..pattern.len() - 1];
+    }
+    pattern
+}
+
+#[cfg(feature = "routing-regex")]
 impl RegexWisp {
     #[inline]
     fn new(name: String, regex: &str) -> Result<Self, String> {
@@ -620,7 +636,7 @@ impl RegexWisp {
         } else {
             regex
         };
-        let regex = if !regex.ends_with('$') {
+        let regex = if !has_unescaped_trailing_dollar(regex) {
             &*format!("{regex}$")
         } else {
             regex
@@ -968,7 +984,10 @@ impl PathParser {
                         self.next(false);
                     }
                 } else {
-                    break;
+                    return Err(format!(
+                        "except '}}' to end parameter part, but reached end of path at offset: {}",
+                        self.offset
+                    ));
                 }
             } else {
                 let part = self.scan_const().unwrap_or_default();
@@ -1034,30 +1053,34 @@ impl PathParser {
         // wildcard-position and duplicate-name validation happens below, after
         // `all_names` is populated from `wisps`.
         for (index, wisp) in wisps.iter().enumerate() {
-            let name = match wisp {
-                WispKind::Named(wisp) => Some(&wisp.0),
-                WispKind::Chars(wisp) => Some(&wisp.name),
+            match wisp {
+                WispKind::Named(wisp) => {
+                    self.validate_param_name(&wisp.0, index, wisps.len(), all_names)?;
+                }
+                WispKind::Chars(wisp) => {
+                    self.validate_param_name(&wisp.name, index, wisps.len(), all_names)?;
+                }
                 #[cfg(feature = "routing-regex")]
-                WispKind::Regex(wisp) => Some(&wisp.name),
-                _ => None,
-            };
-
-            if let Some(name) = name {
-                if name.starts_with('*') && index != wisps.len() - 1 {
-                    return Err(format!(
-                        "wildcard name `{}` must added at the last in url: `{}`",
-                        name,
-                        self.path.iter().collect::<String>()
-                    ));
+                WispKind::Regex(wisp) => {
+                    self.validate_param_name(&wisp.name, index, wisps.len(), all_names)?;
                 }
-                if all_names.contains(name) {
-                    return Err(format!(
-                        "name `{}` is duplicated with previous one in url: `{}`",
-                        name,
-                        self.path.iter().collect::<String>()
-                    ));
+                #[cfg(feature = "routing-regex")]
+                WispKind::Comb(comb) => {
+                    let names_len = comb.names.len();
+                    for (name_idx, raw_name) in comb.names.iter().enumerate() {
+                        let reconstructed;
+                        let effective_name = if name_idx + 1 == names_len
+                            && let Some(star) = &comb.wild_start
+                        {
+                            reconstructed = format!("{star}{raw_name}");
+                            &reconstructed
+                        } else {
+                            raw_name
+                        };
+                        self.validate_param_name(effective_name, index, wisps.len(), all_names)?;
+                    }
                 }
-                all_names.insert(name.clone());
+                WispKind::Const(_) => {}
             }
         }
         let wild_names = all_names
@@ -1083,6 +1106,31 @@ impl PathParser {
             Ok(())
         }
     }
+
+    fn validate_param_name(
+        &self,
+        name: &str,
+        index: usize,
+        wisps_len: usize,
+        all_names: &mut IndexSet<String>,
+    ) -> Result<(), String> {
+        if name.starts_with('*') && index != wisps_len - 1 {
+            return Err(format!(
+                "wildcard name `{}` must added at the last in url: `{}`",
+                name,
+                self.path.iter().collect::<String>()
+            ));
+        }
+        if all_names.contains(name) {
+            return Err(format!(
+                "name `{}` is duplicated with previous one in url: `{}`",
+                name,
+                self.path.iter().collect::<String>()
+            ));
+        }
+        all_names.insert(name.to_owned());
+        Ok(())
+    }
 }
 
 /// Filter requests by their path information.
@@ -1103,6 +1151,28 @@ impl Debug for PathFilter {
 }
 #[async_trait]
 impl Filter for PathFilter {
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        if self
+            .path_wisps
+            .iter()
+            .any(|wisp| matches!(wisp, WispKind::Chars(chars) if !chars.method_probe_safe))
+        {
+            return Some(None);
+        }
+        Some(Some(self.detect(state)))
+    }
+
     async fn filter_for_method(
         &self,
         _req: &mut Request,
@@ -1118,6 +1188,16 @@ impl Filter for PathFilter {
         {
             return None;
         }
+        Some(self.detect(state))
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_sync(&self, _req: &mut Request, state: &mut PathState<'_>) -> Option<bool> {
         Some(self.detect(state))
     }
 
@@ -1688,5 +1768,44 @@ mod tests {
 
         let mut state = PathState::from_borrowed_path("/users/29/emails");
         assert!(!filter.detect(&mut state));
+    }
+
+    #[test]
+    fn unclosed_braces_are_rejected() {
+        for malformed in ["/{id", "/users/{id", "/{id:num", "/{id:num[1..3]"] {
+            assert!(
+                PathFilter::try_new(malformed).is_err(),
+                "expected error for unclosed pattern `{malformed}`"
+            );
+        }
+        #[cfg(feature = "routing-regex")]
+        for malformed in [r"/{id|\d+", r"/prefix-{id|\d+"] {
+            assert!(
+                PathFilter::try_new(malformed).is_err(),
+                "expected error for unclosed regex pattern `{malformed}`"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "routing-regex")]
+    fn escaped_trailing_dollar_and_comb_validation_work() {
+        let single = PathFilter::try_new(r"/price/{amount|\d+\$}").unwrap();
+        let mut state = PathState::from_borrowed_path("/price/42$");
+        assert!(single.detect(&mut state));
+        assert_eq!(state.params.get("amount").map(String::as_str), Some("42$"));
+
+        let mut trailing_garbage = PathState::from_borrowed_path("/price/42$extra");
+        assert!(!single.detect(&mut trailing_garbage));
+
+        let combined = PathFilter::try_new(r"/item-{amount|\d+\$}-ok").unwrap();
+        let mut state = PathState::from_borrowed_path("/item-99$-ok");
+        assert!(combined.detect(&mut state));
+        assert_eq!(state.params.get("amount").map(String::as_str), Some("99$"));
+
+        // Duplicate parameter names and non-terminal wildcards inside CombWisp must fail.
+        assert!(PathFilter::try_new("/{id}/prefix-{id}.txt").is_err());
+        assert!(PathFilter::try_new("/a-{id}-b-{id}").is_err());
+        assert!(PathFilter::try_new("/prefix-{**rest}/trailing").is_err());
     }
 }
