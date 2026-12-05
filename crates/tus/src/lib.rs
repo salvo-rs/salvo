@@ -420,6 +420,12 @@ impl Tus {
         self
     }
 
+    /// Deletes expired unfinished uploads from the configured [`DataStore`] and
+    /// returns the number of removed uploads.
+    pub async fn delete_expired(&self) -> TusResult<u32> {
+        self.store.delete_expired().await
+    }
+
     /// Builds the Salvo router that serves the configured tus endpoints.
     ///
     /// `X-HTTP-Method-Override` is resolved when a tus endpoint is selected,
