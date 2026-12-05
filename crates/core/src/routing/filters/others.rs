@@ -32,6 +32,25 @@ impl Filter for MethodFilter {
     async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
         req.method() == self.0
     }
+
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+    ) -> Option<bool> {
+        Some(self.0 == Method::GET)
+    }
+
+    #[inline]
+    async fn filter_head_fallback(&self, _req: &mut Request, _state: &mut PathState<'_>) -> bool {
+        self.0 == Method::GET
+    }
     #[inline]
     fn info(&self) -> FilterInfo {
         FilterInfo::Method(self.0.clone())

@@ -131,6 +131,35 @@ pub trait Filter: Debug + Send + Sync + 'static {
     fn filter_sync(&self, _req: &mut Request, _path: &mut PathState<'_>) -> Option<bool> {
         None
     }
+
+    /// Whether [`Self::filter_head_fallback_sync`] is guaranteed to return `Some(bool)`
+    /// without falling back to [`Self::filter_head_fallback`].
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.can_filter_sync()
+    }
+
+    /// Synchronously evaluate this filter during HTTP `HEAD` -> `GET` fallback routing.
+    #[doc(hidden)]
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        path: &mut PathState<'_>,
+    ) -> Option<bool> {
+        self.filter_sync(req, path)
+    }
+
+    /// Asynchronously evaluate this filter during HTTP `HEAD` -> `GET` fallback routing.
+    #[doc(hidden)]
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, path: &mut PathState<'_>) -> bool {
+        match self.filter_sync(req, path) {
+            Some(matched) => matched,
+            None => self.filter(req, path).await,
+        }
+    }
     /// Create a new filter use `And` filter.
     ///
     /// Restores path matching state if either filter fails. Mutations to the

@@ -36,6 +36,7 @@ pub struct Service {
     pub hoops: Vec<Arc<dyn Handler>>,
     /// The allowed media types of this service.
     pub allowed_media_types: Arc<Vec<Mime>>,
+    reject_dot_segments: bool,
 }
 
 impl Debug for Service {
@@ -45,6 +46,7 @@ impl Debug for Service {
             .field("catcher", &self.catcher)
             .field("hoops", &self.hoops.len())
             .field("allowed_media_types", &self.allowed_media_types.len())
+            .field("reject_dot_segments", &self.reject_dot_segments)
             .finish()
     }
 }
@@ -61,6 +63,7 @@ impl Service {
             catcher: None,
             hoops: vec![],
             allowed_media_types: Arc::new(vec![]),
+            reject_dot_segments: false,
         }
     }
 
@@ -155,6 +158,19 @@ impl Service {
         self
     }
 
+    /// Rejects requests whose URI path contains raw or percent-encoded `.` or `..`
+    /// dot-segments with `400 Bad Request` before route matching.
+    ///
+    /// Disabled (`false`) by default so dot-segments continue to normalize per RFC 3986.
+    /// Enable this behind reverse proxies that evaluate path ACLs on the unnormalized
+    /// request URI to prevent `/public/%2e%2e/admin` path-confusion bypasses.
+    #[inline]
+    #[must_use]
+    pub fn reject_dot_segments(mut self, reject: bool) -> Self {
+        self.reject_dot_segments = reject;
+        self
+    }
+
     #[doc(hidden)]
     #[inline]
     #[must_use]
@@ -176,6 +192,7 @@ impl Service {
                 catcher: self.catcher.clone(),
                 hoops: self.hoops.clone(),
                 allowed_media_types: self.allowed_media_types.clone(),
+                reject_dot_segments: self.reject_dot_segments,
             }),
             fuse_config,
             conn_ctrl,
@@ -237,6 +254,25 @@ pub(crate) struct HyperHandlerState {
     pub(crate) catcher: Option<Arc<Catcher>>,
     pub(crate) hoops: Vec<Arc<dyn Handler>>,
     pub(crate) allowed_media_types: Arc<Vec<Mime>>,
+    pub(crate) reject_dot_segments: bool,
+}
+
+fn path_has_dot_segments(path: &str) -> bool {
+    for raw in path.split('/') {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw == "." || raw == ".." {
+            return true;
+        }
+        if raw.as_bytes().contains(&b'%')
+            && let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8()
+            && matches!(decoded.as_ref(), "." | "..")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[doc(hidden)]
@@ -296,7 +332,9 @@ impl HyperHandler {
             let mut path_state = PathState::from_borrowed_path(&path);
             let mut allowed = Vec::new();
             let mut method_not_allowed = false;
-            if !path_state.is_valid_path() {
+            if !path_state.is_valid_path()
+                || (state.reject_dot_segments && path_has_dot_segments(&path))
+            {
                 res.status_code = Some(StatusCode::BAD_REQUEST);
                 if !state.hoops.is_empty() {
                     let mut ctrl = FlowCtrl::with_baseline_status(
@@ -313,7 +351,14 @@ impl HyperHandler {
                     res.render(StatusError::bad_request().brief("invalid request path"));
                 }
             } else {
-                let matched = state.router.detect(&mut req, &mut path_state).await;
+                let mut matched = state.router.detect(&mut req, &mut path_state).await;
+                if matched.is_none() && req.method() == Method::HEAD {
+                    path_state = PathState::from_borrowed_path(&path);
+                    matched = state
+                        .router
+                        .detect_head_fallback(&mut req, &mut path_state)
+                        .await;
+                }
                 allowed = if matched.is_none() {
                     state.router.allowed_methods(&mut req, &path).await
                 } else {
@@ -725,7 +770,7 @@ mod tests {
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
         assert_eq!(
             response.headers().get("allow").unwrap(),
-            "GET, POST, PROPFIND"
+            "GET, HEAD, POST, PROPFIND"
         );
         let response = TestClient::get("http://localhost/items")
             .send(&service)
@@ -745,7 +790,7 @@ mod tests {
                 "items",
                 "missing",
                 StatusCode::METHOD_NOT_ALLOWED,
-                Some("GET"),
+                Some("GET, HEAD"),
             ),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -797,7 +842,7 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD");
         let response = TestClient::put("https://other.example:8080/files/12")
             .send(&service)
             .await;
@@ -822,7 +867,7 @@ mod tests {
             .send(Router::with_filter(filter).goal(method_probe_goal))
             .await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET, POST");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD, POST");
     }
 
     #[tokio::test]
@@ -907,7 +952,7 @@ mod tests {
             );
         let response = TestClient::delete("http://localhost/a").send(router).await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD");
     }
 
     #[tokio::test]
@@ -1144,5 +1189,167 @@ mod tests {
         let response = handler.call(req).await.unwrap();
         let mut response: Response = response.into();
         assert_eq!(response.take_string().await.unwrap(), "*");
+    }
+
+    #[tokio::test]
+    async fn head_falls_back_to_get_route_when_no_explicit_head_exists() {
+        #[handler]
+        async fn get_only(req: &mut Request, res: &mut Response) {
+            res.headers_mut()
+                .insert("x-seen-method", req.method().as_str().parse().unwrap());
+            res.render("full get body");
+        }
+        #[handler]
+        async fn explicit_head(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-head-route", http::HeaderValue::from_static("explicit"));
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_path("implicit/{id}").get(get_only))
+                .push(
+                    Router::with_path("explicit")
+                        .get(get_only)
+                        .head(explicit_head),
+                )
+                .push(Router::with_path("post-only").post(get_only)),
+        );
+
+        let mut head_res = TestClient::head("http://localhost/implicit/42")
+            .send(&service)
+            .await;
+        assert_eq!(head_res.status_code, Some(StatusCode::OK));
+        assert_eq!(head_res.headers().get("x-seen-method").unwrap(), "HEAD");
+        assert!(head_res.body.is_none());
+        assert_eq!(head_res.take_string().await.unwrap(), "");
+
+        let explicit_res = TestClient::head("http://localhost/explicit")
+            .send(&service)
+            .await;
+        assert_eq!(explicit_res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            explicit_res.headers().get("x-head-route").unwrap(),
+            "explicit"
+        );
+        assert!(explicit_res.headers().get("x-seen-method").is_none());
+
+        let post_only_head = TestClient::head("http://localhost/post-only")
+            .send(&service)
+            .await;
+        assert_eq!(
+            post_only_head.status_code,
+            Some(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(post_only_head.headers().get("allow").unwrap(), "POST");
+
+        let post_to_get_only = TestClient::post("http://localhost/implicit/42")
+            .send(&service)
+            .await;
+        assert_eq!(
+            post_to_get_only.status_code,
+            Some(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(
+            post_to_get_only.headers().get("allow").unwrap(),
+            "GET, HEAD"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_fallback_evaluates_fn_custom_and_composite_filters() {
+        use crate::http::Method;
+        use crate::routing::{Filter, PathState, filters};
+
+        #[derive(Debug)]
+        struct CustomAsyncHeaderFilter(&'static str);
+
+        #[crate::async_trait]
+        impl Filter for CustomAsyncHeaderFilter {
+            async fn filter(&self, req: &mut Request, _path: &mut PathState<'_>) -> bool {
+                req.method() == Method::HEAD && req.headers().contains_key(self.0)
+            }
+        }
+
+        #[handler]
+        async fn get_only(req: &mut Request, res: &mut Response) {
+            res.headers_mut()
+                .insert("x-seen-method", req.method().as_str().parse().unwrap());
+            res.render("body");
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(
+                    Router::with_path("fn-filter")
+                        .filter_fn(|req, _| {
+                            req.method() == Method::HEAD && req.headers().contains_key("x-allow")
+                        })
+                        .get(get_only),
+                )
+                .push(
+                    Router::with_filter(filters::path("composite").and(filters::get()).and_then(
+                        |req, _| {
+                            req.method() == Method::HEAD && req.headers().contains_key("x-allow")
+                        },
+                    ))
+                    .goal(get_only),
+                )
+                .push(
+                    Router::with_path("custom-async")
+                        .filter(CustomAsyncHeaderFilter("x-allow"))
+                        .get(get_only),
+                ),
+        );
+
+        for path in ["fn-filter", "composite", "custom-async"] {
+            let mut ok_res = TestClient::head(format!("http://localhost/{path}"))
+                .add_header("x-allow", "1", true)
+                .send(&service)
+                .await;
+            assert_eq!(ok_res.status_code, Some(StatusCode::OK), "path={path}");
+            assert_eq!(ok_res.headers().get("x-seen-method").unwrap(), "HEAD");
+            assert_eq!(ok_res.take_string().await.unwrap(), "");
+
+            let rejected = TestClient::head(format!("http://localhost/{path}"))
+                .send(&service)
+                .await;
+            assert_eq!(
+                rejected.status_code,
+                Some(StatusCode::NOT_FOUND),
+                "path={path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_dot_segments_blocks_raw_and_encoded_dot_segments() {
+        #[handler]
+        async fn admin() -> &'static str {
+            "secret"
+        }
+
+        let service = Service::new(Router::with_path("admin").get(admin)).reject_dot_segments(true);
+        for raw_target in [
+            "/public/../admin",
+            "/public/%2e%2e/admin",
+            "/public/%2E./admin",
+            "/./admin",
+            "/%2e/admin",
+        ] {
+            let mut req = TestClient::get("http://localhost/").build();
+            *req.uri_mut() = format!("http://localhost{raw_target}").parse().unwrap();
+            let res = service.handle(req).await;
+            assert_eq!(
+                res.status_code,
+                Some(StatusCode::BAD_REQUEST),
+                "expected 400 for {raw_target}"
+            );
+        }
+
+        let ok_res = TestClient::get("http://localhost/admin")
+            .send(&service)
+            .await;
+        assert_eq!(ok_res.status_code, Some(StatusCode::OK));
     }
 }

@@ -146,6 +146,68 @@ where
             }
         }
     }
+
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.first.can_filter_head_fallback_sync() && self.second.can_filter_head_fallback_sync()
+    }
+
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+    ) -> Option<bool> {
+        if !self.can_filter_head_fallback_sync() {
+            return None;
+        }
+        let checkpoint = state.checkpoint();
+        match self.first.filter_head_fallback_sync(req, state) {
+            Some(true) => Some(true),
+            Some(false) => {
+                state.rollback(checkpoint);
+                match self.second.filter_head_fallback_sync(req, state) {
+                    Some(true) => Some(true),
+                    Some(false) => {
+                        state.rollback(checkpoint);
+                        Some(false)
+                    }
+                    None => {
+                        state.rollback(checkpoint);
+                        None
+                    }
+                }
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
+        let checkpoint = state.checkpoint();
+        let first = match self.first.filter_head_fallback_sync(req, state) {
+            Some(matched) => matched,
+            None => self.first.filter_head_fallback(req, state).await,
+        };
+        if first {
+            true
+        } else {
+            state.rollback(checkpoint);
+            let second = match self.second.filter_head_fallback_sync(req, state) {
+                Some(matched) => matched,
+                None => self.second.filter_head_fallback(req, state).await,
+            };
+            if second {
+                true
+            } else {
+                state.rollback(checkpoint);
+                false
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +271,59 @@ where
         let first = match self.filter.filter_sync(req, state) {
             Some(matched) => matched,
             None => self.filter.filter(req, state).await,
+        };
+        if first {
+            true
+        } else {
+            state.rollback(checkpoint);
+            if (self.callback)(req, state) {
+                true
+            } else {
+                state.rollback(checkpoint);
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.filter.can_filter_head_fallback_sync()
+    }
+
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+    ) -> Option<bool> {
+        if !self.can_filter_head_fallback_sync() {
+            return None;
+        }
+        let checkpoint = state.checkpoint();
+        match self.filter.filter_head_fallback_sync(req, state) {
+            Some(true) => Some(true),
+            Some(false) => {
+                state.rollback(checkpoint);
+                if (self.callback)(req, state) {
+                    Some(true)
+                } else {
+                    state.rollback(checkpoint);
+                    Some(false)
+                }
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
+        let checkpoint = state.checkpoint();
+        let first = match self.filter.filter_head_fallback_sync(req, state) {
+            Some(matched) => matched,
+            None => self.filter.filter_head_fallback(req, state).await,
         };
         if first {
             true
@@ -339,6 +454,54 @@ where
             false
         }
     }
+
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.first.can_filter_head_fallback_sync() && self.second.can_filter_head_fallback_sync()
+    }
+
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+    ) -> Option<bool> {
+        if !self.can_filter_head_fallback_sync() {
+            return None;
+        }
+        let checkpoint = state.checkpoint();
+        let matched = match self.first.filter_head_fallback_sync(req, state) {
+            Some(true) => self.second.filter_head_fallback_sync(req, state),
+            other => other,
+        };
+        if matched != Some(true) {
+            state.rollback(checkpoint);
+        }
+        matched
+    }
+
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
+        let checkpoint = state.checkpoint();
+        let first = match self.first.filter_head_fallback_sync(req, state) {
+            Some(matched) => matched,
+            None => self.first.filter_head_fallback(req, state).await,
+        };
+        let matched = if first {
+            match self.second.filter_head_fallback_sync(req, state) {
+                Some(matched) => matched,
+                None => self.second.filter_head_fallback(req, state).await,
+            }
+        } else {
+            false
+        };
+        if matched {
+            true
+        } else {
+            state.rollback(checkpoint);
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -405,6 +568,56 @@ where
         let first = match self.filter.filter_sync(req, state) {
             Some(matched) => matched,
             None => self.filter.filter(req, state).await,
+        };
+        if first && (self.callback)(req, state) {
+            true
+        } else {
+            state.rollback(checkpoint);
+            false
+        }
+    }
+
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.filter.can_filter_head_fallback_sync()
+    }
+
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+    ) -> Option<bool> {
+        if !self.can_filter_head_fallback_sync() {
+            return None;
+        }
+        let checkpoint = state.checkpoint();
+        match self.filter.filter_head_fallback_sync(req, state) {
+            Some(true) => {
+                if (self.callback)(req, state) {
+                    Some(true)
+                } else {
+                    state.rollback(checkpoint);
+                    Some(false)
+                }
+            }
+            Some(false) => {
+                state.rollback(checkpoint);
+                Some(false)
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
+        let checkpoint = state.checkpoint();
+        let first = match self.filter.filter_head_fallback_sync(req, state) {
+            Some(matched) => matched,
+            None => self.filter.filter_head_fallback(req, state).await,
         };
         if first && (self.callback)(req, state) {
             true
