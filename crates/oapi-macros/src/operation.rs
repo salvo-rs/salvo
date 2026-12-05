@@ -191,7 +191,7 @@ impl<'a> Operation<'a> {
             match response {
                 Response::ToResponses(path) => {
                     modifiers.push(quote! {
-                        operation.responses.append(&mut <#path as #oapi::oapi::ToResponses>::to_responses(components));
+                        operation.append_explicit_responses(<#path as #oapi::oapi::ToResponses>::to_responses(components));
                     });
                 }
                 Response::Tuple(tuple) => {
@@ -210,7 +210,7 @@ impl<'a> Operation<'a> {
                     }
                     let tuple = tuple.try_to_token_stream()?;
                     modifiers.push(quote! {
-                        operation.responses.insert(#code, #tuple);
+                        operation.insert_explicit_response(#code, #tuple);
                     });
                 }
             }

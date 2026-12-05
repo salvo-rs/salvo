@@ -95,6 +95,24 @@ async fn file_or_json() -> Result<NamedFile, Json<ItemPayload>> {
     unreachable!("schema registration check only")
 }
 
+#[endpoint(status_codes(200))]
+async fn tuple_or_plain() -> Result<(StatusCode, Json<ItemPayload>), String> {
+    Ok((StatusCode::OK, Json(ItemPayload { title: "ok".into() })))
+}
+
+#[endpoint(
+    responses((status_code = 200, description = "Custom plain", body = String)),
+    status_codes(200)
+)]
+async fn explicit_override_tuple() -> (StatusCode, Json<ItemPayload>) {
+    (
+        StatusCode::OK,
+        Json(ItemPayload {
+            title: "ignored-in-doc".into(),
+        }),
+    )
+}
+
 #[handler]
 async fn handler_destructure(
     PathParam(id): PathParam<u32>,
@@ -117,6 +135,8 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/download").get(download))
         .push(Router::with_path("/json-or-file").get(json_or_file))
         .push(Router::with_path("/file-or-json").get(file_or_json))
+        .push(Router::with_path("/tuple-or-plain").get(tuple_or_plain))
+        .push(Router::with_path("/explicit-override-tuple").get(explicit_override_tuple))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
     let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
@@ -244,6 +264,37 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         );
         assert!(mixed_op["responses"]["404"].is_object(), "path={path}");
     }
+
+    // `Result<(StatusCode, Json<ItemPayload>), String>` with `status_codes(200)` merges
+    // the tuple JSON schema into the inferred `200` `text/plain` response and drops `default`.
+    let tuple_plain_op = &spec["paths"]["/tuple-or-plain"]["get"];
+    assert_eq!(
+        tuple_plain_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
+    assert_eq!(
+        tuple_plain_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/endpoint_handler_parity.ItemPayload"
+    );
+    assert!(tuple_plain_op["responses"].get("default").is_none());
+
+    // Explicit `#[endpoint(responses((status_code = 200, ...)))]` overrides inferred tuple
+    // payloads for that status code rather than merging them in.
+    let override_op = &spec["paths"]["/explicit-override-tuple"]["get"];
+    assert_eq!(
+        override_op["responses"]["200"]["description"],
+        "Custom plain"
+    );
+    assert_eq!(
+        override_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
+    assert!(
+        override_op["responses"]["200"]["content"]
+            .get("application/json")
+            .is_none()
+    );
+    assert!(override_op["responses"].get("default").is_none());
 
     // Verify runtime behavior of destructured #[endpoint] and #[handler].
     let service = Service::new(router);

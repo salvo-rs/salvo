@@ -30,6 +30,7 @@ pub(crate) struct StatusTupleResponse {
     pub(crate) problem: Option<RefOr<Response>>,
     pub(crate) redirect: Option<RefOr<Response>>,
     pub(crate) auto_default: Option<RefOr<Response>>,
+    pub(crate) explicit_codes: std::collections::HashSet<String>,
 }
 impl PartialEq for StatusTupleResponse {
     fn eq(&self, _: &Self) -> bool {
@@ -398,6 +399,7 @@ impl Operation {
         let tuple_template = self.status_tuple_response.tuple.take();
         let problem_template = self.status_tuple_response.problem.take();
         let redirect_template = self.status_tuple_response.redirect.take();
+        let explicit_codes = std::mem::take(&mut self.status_tuple_response.explicit_codes);
         self.status_tuple_response.auto_default = None;
 
         if tuple_template.is_some() || problem_template.is_some() || redirect_template.is_some() {
@@ -407,6 +409,20 @@ impl Operation {
                 let is_err = code.is_client_error() || code.is_server_error();
                 let is_redir = code.is_redirection();
                 if let Some(existing) = self.responses.get_mut(code.as_str()) {
+                    if explicit_codes.contains(code.as_str()) {
+                        tuple_materialized = true;
+                        if is_err {
+                            problem_materialized = true;
+                        }
+                        continue;
+                    }
+                    if let Some(template) = &tuple_template {
+                        merge_into_response(existing, template.clone());
+                        tuple_materialized = true;
+                    }
+                    if is_redir && let Some(redir) = &redirect_template {
+                        merge_into_response(existing, redir.clone());
+                    }
                     if is_err && let Some(prob) = &problem_template {
                         merge_into_response(existing, prob.clone());
                         problem_materialized = true;
@@ -455,6 +471,29 @@ impl Operation {
                 }
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn insert_explicit_response<S: Into<String>, R: Into<RefOr<Response>>>(
+        &mut self,
+        code: S,
+        response: R,
+    ) {
+        let code = code.into();
+        self.status_tuple_response
+            .explicit_codes
+            .insert(code.clone());
+        self.responses.insert(code, response);
+    }
+
+    #[doc(hidden)]
+    pub fn append_explicit_responses(&mut self, mut responses: Responses) {
+        for code in responses.keys() {
+            self.status_tuple_response
+                .explicit_codes
+                .insert(code.clone());
+        }
+        self.responses.append(&mut responses);
     }
 
     /// Add or change parameters of the [`Operation`].
