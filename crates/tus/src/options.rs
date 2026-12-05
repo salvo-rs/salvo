@@ -475,11 +475,7 @@ fn select_forwarded_item<'a>(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .collect();
-            if items.is_empty() {
-                None
-            } else {
-                Some(items[items.len().saturating_sub(hops)])
-            }
+            items.len().checked_sub(hops).map(|idx| items[idx])
         }
     }
 }
@@ -758,6 +754,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -778,6 +775,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -798,6 +796,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -819,6 +818,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -840,6 +840,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -862,6 +863,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -881,6 +883,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -904,6 +907,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -927,6 +931,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -936,6 +941,27 @@ mod tests {
             },
         );
         assert_eq!(result.host, "forwarded.com");
+    }
+
+    #[test]
+    fn test_extract_host_and_proto_trusted_proxy_hops_rejects_short_chain() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "direct.internal".parse().unwrap());
+        headers.insert("x-forwarded-host", "spoofed.example".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+
+        // Fewer entries than `trusted_proxy_hops` must not clamp to index 0.
+        let short = TusOptions::extract_host_and_proto(
+            &headers,
+            true,
+            Some(2),
+            HostProto {
+                proto: "http",
+                host: "direct.internal",
+            },
+        );
+        assert_eq!(short.host, "direct.internal");
+        assert_eq!(short.proto, "http");
     }
 
     #[test]

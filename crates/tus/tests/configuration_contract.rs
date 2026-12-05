@@ -134,14 +134,22 @@ async fn configured_lock_deadline_returns_a_retryable_error() {
 
 #[tokio::test]
 async fn trusted_proxy_hops_selects_rightmost_proxy_entry_ignoring_client_spoof() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let directory = tempfile::tempdir().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_clone = Arc::clone(&seq);
     let tus = Tus::new()
         .path("/uploads")
         .relative_location(false)
         .respect_forwarded_headers(true)
         .trusted_proxy_hops(1)
         .storage_root(directory.path())
-        .upload_id_naming_function(|_, _| async { Ok("upload-1".into()) });
+        .upload_id_naming_function(move |_, _| {
+            let n = seq_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            async move { Ok(format!("upload-{n}")) }
+        });
     let service = Service::new(tus.into_router());
 
     let res = TestClient::post("http://internal.backend/uploads")
@@ -170,6 +178,30 @@ async fn trusted_proxy_hops_selects_rightmost_proxy_entry_ignoring_client_spoof(
     assert_eq!(res_xfh.status_code, Some(StatusCode::CREATED));
     assert_eq!(
         res_xfh.headers()["location"],
-        "https://cdn.example/uploads/upload-1"
+        "https://cdn.example/uploads/upload-2"
+    );
+
+    // When `trusted_proxy_hops` exceeds the number of entries in the forwarded
+    // header chain (e.g. a request bypassing the outer proxy), untrusted entries
+    // must be ignored rather than clamping to the first element.
+    let tus_two_hops = Tus::new()
+        .path("/uploads")
+        .relative_location(false)
+        .respect_forwarded_headers(true)
+        .trusted_proxy_hops(2)
+        .storage_root(directory.path())
+        .upload_id_naming_function(|_, _| async { Ok("upload-short".into()) });
+    let service_two_hops = Service::new(tus_two_hops.into_router());
+    let res_short = TestClient::post("http://internal.backend/uploads")
+        .add_header("tus-resumable", "1.0.0", true)
+        .add_header("upload-length", "0", true)
+        .add_header("x-forwarded-host", "spoofed.example", true)
+        .add_header("x-forwarded-proto", "https", true)
+        .send(&service_two_hops)
+        .await;
+    assert_eq!(res_short.status_code, Some(StatusCode::CREATED));
+    assert_eq!(
+        res_short.headers()["location"],
+        "http://internal.backend/uploads/upload-short"
     );
 }

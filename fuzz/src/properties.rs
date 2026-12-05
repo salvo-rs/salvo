@@ -406,32 +406,74 @@ pub fn http_range(data: &[u8]) {
 pub fn flat_parser(data: &[u8]) {
     use std::collections::HashMap;
 
+    use salvo_core::Depot;
+    use salvo_core::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser};
+
+    static FLAT_METADATA: OnceLock<Metadata> = OnceLock::new();
+
     if data.len() > 2048 {
         return;
     }
+    let metadata = FLAT_METADATA.get_or_init(|| {
+        Metadata::new("FlatFuzz")
+            .add_field(Field::with_sources(
+                "items",
+                vec![Source::new(SourceFrom::Query, SourceParser::Flat)],
+            ))
+            .add_field(Field::with_sources(
+                "bracketed",
+                vec![Source::new(SourceFrom::Query, SourceParser::Flat)],
+            ))
+            .add_field(Field::with_sources(
+                "smart",
+                vec![Source::new(SourceFrom::Query, SourceParser::Smart)],
+            ))
+            .add_field(Field::with_sources(
+                "hdr",
+                vec![Source::new(SourceFrom::Header, SourceParser::Flat)],
+            ))
+    });
+
     let text = String::from_utf8_lossy(data);
     let bracketed = format!("[{text}]");
-    let encoded: String = data
-        .iter()
-        .flat_map(|b| match *b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'[' | b']' | b',' | b'-' | b'_' => {
-                vec![*b as char]
-            }
-            other => format!("%{other:02X}").chars().collect(),
-        })
-        .collect();
-    let url = format!("http://localhost/?items={encoded}&nums={encoded}&raw={encoded}");
+    let encode = |raw: &str| -> String {
+        raw.as_bytes()
+            .iter()
+            .flat_map(|b| match *b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'[' | b']' | b',' | b'-' | b'_' => {
+                    vec![*b as char]
+                }
+                other => format!("%{other:02X}").chars().collect(),
+            })
+            .collect()
+    };
+    let raw_enc = encode(&text);
+    let bracketed_enc = encode(&bracketed);
+    let url =
+        format!("http://localhost/?items={raw_enc}&bracketed={bracketed_enc}&smart={raw_enc}");
     if let Ok(uri) = url.parse::<salvo_core::http::uri::Uri>() {
-        let mut req = Request::new();
-        req.set_uri(uri);
-        if let Ok(hv) = HeaderValue::from_str(&bracketed) {
-            req.headers_mut().insert("items", hv);
-        }
-        let _ = req.query::<Vec<String>>("items");
-        let _ = req.query::<Vec<i64>>("nums");
-        let _ = req.query::<(String, String)>("raw");
-        let _ = req.parse_queries::<HashMap<String, Vec<String>>>();
-        let _ = req.parse_headers::<HashMap<String, Vec<String>>>();
+        run(async {
+            let mut req = Request::new();
+            req.set_uri(uri);
+            if let Ok(hv) = HeaderValue::from_str(&bracketed) {
+                req.headers_mut().insert("hdr", hv);
+            }
+            let mut depot = Depot::new();
+            let _ = req
+                .extract_with_metadata::<HashMap<String, Vec<String>>>(&mut depot, metadata)
+                .await;
+            let _ = req
+                .extract_with_metadata::<HashMap<String, Vec<i64>>>(&mut depot, metadata)
+                .await;
+            let _ = req
+                .extract_with_metadata::<HashMap<String, Vec<bool>>>(&mut depot, metadata)
+                .await;
+            let _ = req
+                .extract_with_metadata::<HashMap<String, (String, String)>>(&mut depot, metadata)
+                .await;
+            let _ = req.parse_queries::<HashMap<String, Vec<String>>>();
+            let _ = req.parse_headers::<HashMap<String, Vec<String>>>();
+        });
     }
 }
 
@@ -460,6 +502,40 @@ mod tests {
             }
             check(&[]);
         }
+    }
+
+    #[test]
+    fn flat_parser_target_exercises_flat_value_backslash_unescaping() {
+        use std::collections::HashMap;
+
+        use salvo_core::Depot;
+        use salvo_core::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser};
+
+        let seed = std::fs::read(format!(
+            "{}/corpus/flat_parser/seed-0",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let seed_str = std::str::from_utf8(&seed).unwrap().trim();
+        let metadata = Metadata::new("VerifyFlat").add_field(Field::with_sources(
+            "items",
+            vec![Source::new(SourceFrom::Header, SourceParser::Flat)],
+        ));
+
+        run(async {
+            let mut req = Request::new();
+            req.headers_mut()
+                .insert("items", HeaderValue::from_str(seed_str).unwrap());
+            let mut depot = Depot::new();
+            let extracted = req
+                .extract_with_metadata::<HashMap<String, Vec<String>>>(&mut depot, &metadata)
+                .await
+                .unwrap();
+            assert_eq!(
+                extracted["items"],
+                vec!["alpha", "be\"ta", "item'three", "delta"]
+            );
+        });
     }
     #[test]
     fn deterministic_model_cases_cover_every_conditional_flag_and_upload_mode() {
