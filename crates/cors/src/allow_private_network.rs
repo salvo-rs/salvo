@@ -52,6 +52,10 @@ impl AllowPrivateNetwork {
         )))
     }
 
+    pub(super) fn is_enabled(&self) -> bool {
+        !matches!(self.0, BoolInner::No)
+    }
+
     pub(super) async fn to_header(
         &self,
         origin: Option<&HeaderValue>,

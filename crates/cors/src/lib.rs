@@ -493,16 +493,17 @@ impl Handler for CorsHandler {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        if self.call_next == CallNext::Before {
+        let is_preflight = req.method() == Method::OPTIONS
+            && req.headers().contains_key(&header::ORIGIN)
+            && req
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+
+        if self.call_next == CallNext::Before && !is_preflight {
             ctrl.call_next(req, depot, res).await;
         }
 
         let origin = req.headers().get(&header::ORIGIN);
-        let is_preflight = req.method() == Method::OPTIONS
-            && origin.is_some()
-            && req
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
         let mut headers = HeaderMap::new();
 
         // These headers are applied to both preflight and subsequent regular CORS requests:
@@ -523,7 +524,13 @@ impl Handler for CorsHandler {
 
         // Keep cache selectors set by other middleware or the endpoint. HeaderMap::extend
         // replaces all existing values, so Vary must be merged separately.
-        for value in self.cors.vary.values() {
+        let vary_values = self.cors.vary.values().chain(
+            self.cors
+                .allow_private_network
+                .is_enabled()
+                .then(|| HeaderValue::from_static("access-control-request-private-network")),
+        );
+        for value in vary_values {
             let already_varies = res.headers().get_all(header::VARY).iter().any(|existing| {
                 existing
                     .as_bytes()
@@ -541,11 +548,26 @@ impl Handler for CorsHandler {
         // Only a CORS preflight gets a generated response. Ordinary OPTIONS
         // requests must keep the status and body produced by their handlers.
         if is_preflight {
-            // These headers are applied only to preflight requests
-            headers.extend(self.cors.allow_methods.to_header(origin, req, depot).await);
-            headers.extend(self.cors.allow_headers.to_header(origin, req, depot).await);
-            headers.extend(self.cors.max_age.to_header(origin, req, depot).await);
+            let preflight_origin_allowed = headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_some_and(|allowed| allowed == WILDCARD || Some(allowed) == origin);
+            if preflight_origin_allowed {
+                // These headers are applied only to allowed preflight requests.
+                headers.extend(self.cors.allow_methods.to_header(origin, req, depot).await);
+                headers.extend(self.cors.allow_headers.to_header(origin, req, depot).await);
+                headers.extend(self.cors.max_age.to_header(origin, req, depot).await);
+            } else {
+                headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+                headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+                headers.remove(HeaderName::from_static(
+                    "access-control-allow-private-network",
+                ));
+            }
+            res.take_body();
             res.status_code = Some(StatusCode::NO_CONTENT);
+            if self.call_next == CallNext::Before {
+                ctrl.skip_rest();
+            }
         } else {
             // This header is applied only to non-preflight requests
             headers.extend(self.cors.expose_headers.to_header(origin, req, depot).await);
@@ -1140,5 +1162,95 @@ mod tests {
 
         let joined = super::separated_by_commas(values.into_iter()).expect("non-empty");
         assert_eq!(joined, "content-type,authorization,x-requested-with");
+    }
+
+    #[tokio::test]
+    async fn preflight_short_circuits_downstream_auth_omits_disallowed_origin_grants_and_varies_on_pna()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let downstream_calls = Arc::new(AtomicUsize::new(0));
+        struct RequireAuth(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Handler for RequireAuth {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                ctrl: &mut FlowCtrl,
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                res.status_code(StatusCode::UNAUTHORIZED);
+                res.render("unauthorized");
+                ctrl.skip_rest();
+            }
+        }
+
+        #[handler]
+        async fn create() -> &'static str {
+            "created"
+        }
+
+        let cors = Cors::new()
+            .allow_origin("https://app.example.com")
+            .allow_methods([Method::POST])
+            .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+            .allow_private_network(true)
+            .max_age(120)
+            .into_handler();
+
+        let service = Service::new(Router::new().post(create))
+            .hoop(cors)
+            .hoop(RequireAuth(downstream_calls.clone()));
+
+        // Allowed preflight short-circuits before RequireAuth, emits PNA Vary, and returns empty
+        // 204.
+        let mut allowed = TestClient::options("http://localhost/")
+            .add_header(ORIGIN, "https://app.example.com", true)
+            .add_header(ACCESS_CONTROL_REQUEST_METHOD, "POST", true)
+            .send(&service)
+            .await;
+        assert_eq!(allowed.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(downstream_calls.load(Ordering::SeqCst), 0);
+        assert!(allowed.take_string().await.unwrap().is_empty());
+        assert_eq!(
+            allowed.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://app.example.com"
+        );
+        assert_eq!(allowed.headers()[ACCESS_CONTROL_ALLOW_METHODS], "POST");
+        assert!(
+            allowed
+                .headers()
+                .get_all(VARY)
+                .iter()
+                .any(|v| v == "access-control-request-private-network")
+        );
+
+        // Disallowed origin preflight must not emit Allow-Methods, Allow-Headers, or Max-Age.
+        let disallowed = TestClient::options("http://localhost/")
+            .add_header(ORIGIN, "https://evil.example.com", true)
+            .add_header(ACCESS_CONTROL_REQUEST_METHOD, "POST", true)
+            .send(&service)
+            .await;
+        assert_eq!(disallowed.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(downstream_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !disallowed
+                .headers()
+                .contains_key(ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            !disallowed
+                .headers()
+                .contains_key(ACCESS_CONTROL_ALLOW_METHODS)
+        );
+        assert!(
+            !disallowed
+                .headers()
+                .contains_key(ACCESS_CONTROL_ALLOW_HEADERS)
+        );
+        assert!(!disallowed.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
     }
 }
