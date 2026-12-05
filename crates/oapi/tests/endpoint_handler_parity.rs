@@ -85,6 +85,16 @@ async fn download() -> Result<NamedFile, Infallible> {
     unreachable!("schema registration check only")
 }
 
+#[endpoint(status_codes(206))]
+async fn download_range() -> NamedFile {
+    unreachable!("schema registration check only")
+}
+
+#[endpoint]
+async fn fallible_download() -> salvo_core::Result<NamedFile> {
+    NamedFile::open("nonexistent.bin").await
+}
+
 #[endpoint]
 async fn json_or_file() -> Result<Json<ItemPayload>, NamedFile> {
     unreachable!("schema registration check only")
@@ -98,6 +108,16 @@ async fn file_or_json() -> Result<NamedFile, Json<ItemPayload>> {
 #[endpoint(status_codes(200))]
 async fn tuple_or_plain() -> Result<(StatusCode, Json<ItemPayload>), String> {
     Ok((StatusCode::OK, Json(ItemPayload { title: "ok".into() })))
+}
+
+#[endpoint]
+async fn tuple_or_plain_unfiltered() -> Result<(StatusCode, Json<ItemPayload>), String> {
+    Ok((StatusCode::OK, Json(ItemPayload { title: "ok".into() })))
+}
+
+#[endpoint]
+async fn tuple_or_file_unfiltered() -> Result<(StatusCode, Json<ItemPayload>), NamedFile> {
+    unreachable!("schema registration check only")
 }
 
 #[endpoint(
@@ -133,9 +153,13 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/bounce").get(bounce))
         .push(Router::with_path("/bounce-permanent").get(bounce_permanent))
         .push(Router::with_path("/download").get(download))
+        .push(Router::with_path("/download-range").get(download_range))
+        .push(Router::with_path("/maybe-download").get(fallible_download))
         .push(Router::with_path("/json-or-file").get(json_or_file))
         .push(Router::with_path("/file-or-json").get(file_or_json))
         .push(Router::with_path("/tuple-or-plain").get(tuple_or_plain))
+        .push(Router::with_path("/tuple-or-plain-unfiltered").get(tuple_or_plain_unfiltered))
+        .push(Router::with_path("/tuple-or-file-unfiltered").get(tuple_or_file_unfiltered))
         .push(Router::with_path("/explicit-override-tuple").get(explicit_override_tuple))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
@@ -247,7 +271,29 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         download_op["responses"]["200"]["content"]["*/*"]["schema"]["format"],
         "binary"
     );
-    assert!(download_op["responses"]["404"].is_object());
+    assert_eq!(
+        download_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
+        "binary"
+    );
+    assert!(download_op["responses"]["206"]["headers"]["Content-Range"].is_object());
+    assert!(download_op["responses"]["304"].is_object());
+    assert!(download_op["responses"]["304"].get("content").is_none());
+    assert!(download_op["responses"]["412"].is_object());
+    assert!(download_op["responses"]["416"]["headers"]["Content-Range"].is_object());
+    assert!(download_op["responses"].get("404").is_none());
+
+    let range_op = &spec["paths"]["/download-range"]["get"];
+    assert_eq!(
+        range_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
+        "binary"
+    );
+    assert!(range_op["responses"].get("200").is_none());
+    assert!(range_op["responses"].get("default").is_none());
+
+    let maybe_dl_op = &spec["paths"]["/maybe-download"]["get"];
+    assert!(maybe_dl_op["responses"]["200"].is_object());
+    assert!(maybe_dl_op["responses"]["206"].is_object());
+    assert!(maybe_dl_op["responses"]["404"].is_object());
 
     // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
     // preserve both `application/json` and `*/*` on `200` regardless of branch order.
@@ -262,7 +308,10 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
             mixed_op["responses"]["200"]["content"]["*/*"]["schema"]["format"], "binary",
             "path={path}"
         );
-        assert!(mixed_op["responses"]["404"].is_object(), "path={path}");
+        assert_eq!(
+            mixed_op["responses"]["206"]["content"]["*/*"]["schema"]["format"], "binary",
+            "path={path}"
+        );
     }
 
     // `Result<(StatusCode, Json<ItemPayload>), String>` with `status_codes(200)` merges
@@ -277,6 +326,28 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         "#/components/schemas/endpoint_handler_parity.ItemPayload"
     );
     assert!(tuple_plain_op["responses"].get("default").is_none());
+
+    // Without `status_codes`, `Result<(StatusCode, Json<ItemPayload>), String>` still merges
+    // JSON into the overlapping `200` entry while keeping `default` for other status codes.
+    let unfiltered_op = &spec["paths"]["/tuple-or-plain-unfiltered"]["get"];
+    assert_eq!(
+        unfiltered_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
+    assert_eq!(
+        unfiltered_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/endpoint_handler_parity.ItemPayload"
+    );
+    assert_eq!(
+        unfiltered_op["responses"]["default"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/endpoint_handler_parity.ItemPayload"
+    );
+
+    // Bodyless statuses such as `304 Not Modified` stay bodyless when merging tuple templates.
+    let tuple_file_op = &spec["paths"]["/tuple-or-file-unfiltered"]["get"];
+    assert!(tuple_file_op["responses"]["200"]["content"]["application/json"].is_object());
+    assert!(tuple_file_op["responses"]["200"]["content"]["*/*"].is_object());
+    assert!(tuple_file_op["responses"]["304"].get("content").is_none());
 
     // Explicit `#[endpoint(responses((status_code = 200, ...)))]` overrides inferred tuple
     // payloads for that status code rather than merging them in.

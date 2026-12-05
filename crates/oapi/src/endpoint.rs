@@ -267,10 +267,10 @@ impl EndpointOutRegister for writing::Redirect {
 }
 
 impl EndpointOutRegister for salvo_core::fs::NamedFile {
-    fn register(_components: &mut Components, operation: &mut Operation) {
-        // `NamedFile` infers `Content-Type` from the file path at runtime (or uses an
-        // explicit builder MIME type), so advertise a wildcard `*/*` binary payload and
-        // merge into any existing `200` / `404` responses instead of overwriting them.
+    fn register(components: &mut Components, operation: &mut Operation) {
+        // `NamedFile::send_with_method` infers `Content-Type` dynamically at runtime and
+        // serves `200 OK`, `206 Partial Content`, `304 Not Modified`, `400 Bad Request`,
+        // `412 Precondition Failed`, `416 Range Not Satisfiable`, or `500 Internal Server Error`.
         let binary_schema = crate::Schema::from(
             crate::Object::with_type(crate::BasicType::String)
                 .format(crate::SchemaFormat::KnownFormat(crate::KnownFormat::Binary)),
@@ -278,9 +278,39 @@ impl EndpointOutRegister for salvo_core::fs::NamedFile {
         merge_response(
             operation,
             "200",
-            Response::new("Ok").add_content("*/*", crate::Content::new(binary_schema)),
+            Response::new("OK").add_content("*/*", crate::Content::new(binary_schema.clone())),
         );
-        merge_response(operation, "404", Response::new("Not Found"));
+        merge_response(
+            operation,
+            "206",
+            Response::new("Partial Content")
+                .add_content("*/*", crate::Content::new(binary_schema))
+                .add_header(
+                    "Content-Range",
+                    crate::Header::default()
+                        .description("Byte range of the returned partial representation."),
+                ),
+        );
+        merge_response(operation, "304", Response::new("Not Modified"));
+        merge_response(operation, "400", Response::new("Bad Request"));
+        merge_response(operation, "412", Response::new("Precondition Failed"));
+        merge_response(
+            operation,
+            "416",
+            Response::new("Range Not Satisfiable").add_header(
+                "Content-Range",
+                crate::Header::default()
+                    .description("Unsatisfied byte range and current representation length."),
+            ),
+        );
+        merge_response(
+            operation,
+            "500",
+            Response::new("Internal Server Error").add_content(
+                "application/json",
+                crate::Content::new(StatusError::to_schema(components)),
+            ),
+        );
     }
 }
 

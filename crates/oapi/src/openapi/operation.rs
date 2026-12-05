@@ -100,6 +100,28 @@ fn merge_response_slot(slot: &mut Option<RefOr<Response>>, incoming: RefOr<Respo
     }
 }
 
+fn is_bodyless_status(code: salvo_core::http::StatusCode) -> bool {
+    use salvo_core::http::StatusCode;
+    code.is_informational()
+        || matches!(
+            code,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+}
+
+fn template_for_status(
+    code: salvo_core::http::StatusCode,
+    template: &RefOr<Response>,
+) -> RefOr<Response> {
+    let mut cloned = template.clone();
+    if is_bodyless_status(code)
+        && let RefOr::Type(res) = &mut cloned
+    {
+        res.contents.clear();
+    }
+    cloned
+}
+
 /// Collection for save [`Operation`]s.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct Operations(pub PropMap<PathItemType, Operation>);
@@ -417,28 +439,28 @@ impl Operation {
                         continue;
                     }
                     if let Some(template) = &tuple_template {
-                        merge_into_response(existing, template.clone());
+                        merge_into_response(existing, template_for_status(*code, template));
                         tuple_materialized = true;
                     }
                     if is_redir && let Some(redir) = &redirect_template {
-                        merge_into_response(existing, redir.clone());
+                        merge_into_response(existing, template_for_status(*code, redir));
                     }
                     if is_err && let Some(prob) = &problem_template {
-                        merge_into_response(existing, prob.clone());
+                        merge_into_response(existing, template_for_status(*code, prob));
                         problem_materialized = true;
                     }
                     continue;
                 }
                 let mut entry: Option<RefOr<Response>> = None;
                 if let Some(template) = &tuple_template {
-                    merge_response_slot(&mut entry, template.clone());
+                    merge_response_slot(&mut entry, template_for_status(*code, template));
                     tuple_materialized = true;
                 }
                 if is_redir && let Some(redir) = &redirect_template {
-                    merge_response_slot(&mut entry, redir.clone());
+                    merge_response_slot(&mut entry, template_for_status(*code, redir));
                 }
                 if is_err && let Some(prob) = &problem_template {
-                    merge_response_slot(&mut entry, prob.clone());
+                    merge_response_slot(&mut entry, template_for_status(*code, prob));
                     problem_materialized = true;
                 }
                 if let Some(mut entry) = entry {
@@ -468,6 +490,42 @@ impl Operation {
                     None => {
                         self.responses.remove("default");
                     }
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finalize_status_templates(&mut self) {
+        let tuple_template = self.status_tuple_response.tuple.take();
+        let problem_template = self.status_tuple_response.problem.take();
+        let redirect_template = self.status_tuple_response.redirect.take();
+        let explicit_codes = std::mem::take(&mut self.status_tuple_response.explicit_codes);
+        self.status_tuple_response.auto_default = None;
+
+        if tuple_template.is_none() && problem_template.is_none() && redirect_template.is_none() {
+            return;
+        }
+
+        let keys: Vec<String> = self.responses.keys().cloned().collect();
+        for key in keys {
+            if key == "default" || explicit_codes.contains(&key) {
+                continue;
+            }
+            let Ok(code) = key.parse::<salvo_core::http::StatusCode>() else {
+                continue;
+            };
+            let is_err = code.is_client_error() || code.is_server_error();
+            let is_redir = code.is_redirection();
+            if let Some(existing) = self.responses.get_mut(&key) {
+                if let Some(template) = &tuple_template {
+                    merge_into_response(existing, template_for_status(code, template));
+                }
+                if is_redir && let Some(redir) = &redirect_template {
+                    merge_into_response(existing, template_for_status(code, redir));
+                }
+                if is_err && let Some(prob) = &problem_template {
+                    merge_into_response(existing, template_for_status(code, prob));
                 }
             }
         }
