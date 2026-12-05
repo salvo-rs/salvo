@@ -86,6 +86,14 @@ pub trait Filter: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Whether [`Self::filter_for_method_sync`] is guaranteed to return `Some(...)`
+    /// without needing async fallback.
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        false
+    }
+
     /// Synchronous fast path for [`Self::filter_for_method`].
     ///
     /// Returns `Some(probe_result)` when probing can complete without allocating
@@ -101,12 +109,24 @@ pub trait Filter: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Whether [`Self::filter_sync`] is guaranteed to return `Some(bool)` without
+    /// falling back to [`Self::filter`].
+    ///
+    /// Composite filters (`And`, `Or`, `AndThen`, `OrElse`) check this before
+    /// running synchronous children so side-effectful synchronous filters are
+    /// never executed twice when a sibling requires async evaluation.
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        false
+    }
+
     /// Synchronously evaluate this filter when possible.
     ///
-    /// Built-in filters override this method so [`Router`](crate::routing::Router)
-    /// can match requests without allocating per-filter futures. Custom
-    /// asynchronous filters keep the default `None`, causing the router to fall
-    /// back to [`Self::filter`].
+    /// Built-in filters override this method (and [`Self::can_filter_sync`]) so
+    /// [`Router`](crate::routing::Router) can match requests without allocating
+    /// per-filter futures. Custom asynchronous filters keep the default `None`,
+    /// causing the router to fall back to [`Self::filter`].
     #[inline]
     fn filter_sync(&self, _req: &mut Request, _path: &mut PathState<'_>) -> Option<bool> {
         None
@@ -188,6 +208,26 @@ impl<F> Filter for FnFilter<F>
 where
     F: for<'a> Fn(&mut Request, &mut PathState<'a>) -> bool + Send + Sync + 'static,
 {
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(None)
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn filter_sync(&self, req: &mut Request, path: &mut PathState<'_>) -> Option<bool> {
         Some(self.0(req, path))

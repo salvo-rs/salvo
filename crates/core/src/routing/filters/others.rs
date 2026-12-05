@@ -19,6 +19,11 @@ impl MethodFilter {
 #[async_trait]
 impl Filter for MethodFilter {
     #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn filter_sync(&self, req: &mut Request, _state: &mut PathState<'_>) -> Option<bool> {
         Some(req.method() == self.0)
     }
@@ -34,6 +39,11 @@ impl Filter for MethodFilter {
 
     fn collect_methods(&self, methods: &mut Vec<Method>) {
         methods.push(self.0.clone());
+    }
+
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -112,6 +122,11 @@ impl SchemeFilter {
 #[async_trait]
 impl Filter for SchemeFilter {
     #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn filter_for_method_sync(
         &self,
         req: &mut Request,
@@ -128,6 +143,11 @@ impl Filter for SchemeFilter {
         _method: &Method,
     ) -> Option<bool> {
         Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -225,6 +245,11 @@ impl HostFilter {
 #[async_trait]
 impl Filter for HostFilter {
     #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn filter_for_method_sync(
         &self,
         req: &mut Request,
@@ -241,6 +266,11 @@ impl Filter for HostFilter {
         _method: &Method,
     ) -> Option<bool> {
         Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -321,6 +351,11 @@ impl PortFilter {
 #[async_trait]
 impl Filter for PortFilter {
     #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn filter_for_method_sync(
         &self,
         req: &mut Request,
@@ -337,6 +372,11 @@ impl Filter for PortFilter {
         _method: &Method,
     ) -> Option<bool> {
         Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
     }
 
     #[inline]

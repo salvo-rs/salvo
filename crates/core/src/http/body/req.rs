@@ -663,8 +663,8 @@ mod tests {
             }
         }
 
-        let first = Bytes::from_static(b"hel").chain(Bytes::from_static(b"lo "));
-        assert_eq!(first.chunk(), b"hel");
+        let first = Bytes::from_static(b"abc").chain(Bytes::from_static(b"de "));
+        assert_eq!(first.chunk(), b"abc");
         assert_eq!(first.remaining(), 6);
         let second = Bytes::from_static(b"wor").chain(Bytes::from_static(b"ld"));
         let mut trailers = http::HeaderMap::new();
@@ -686,7 +686,7 @@ mod tests {
             .unwrap()
             .into_data()
             .unwrap();
-        assert_eq!(&frame1[..], b"hello ");
+        assert_eq!(&frame1[..], b"abcde ");
 
         let frame2 = poll_fn(|cx| state.poll_frame(cx))
             .await

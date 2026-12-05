@@ -1152,6 +1152,11 @@ impl Debug for PathFilter {
 #[async_trait]
 impl Filter for PathFilter {
     #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn filter_for_method_sync(
         &self,
         _req: &mut Request,
@@ -1184,6 +1189,11 @@ impl Filter for PathFilter {
             return None;
         }
         Some(self.detect(state))
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
     }
 
     #[inline]

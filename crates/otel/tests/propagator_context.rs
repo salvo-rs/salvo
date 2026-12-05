@@ -71,7 +71,7 @@ async fn downstream_handlers_observe_extracted_propagator_context_and_parent_spa
     let mut response = TestClient::get("http://127.0.0.1:8698/")
         .add_header(
             "traceparent",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0bc902b7-01",
             true,
         )
         .add_header("baggage", "tenant=acme,region=ap-east", true)
