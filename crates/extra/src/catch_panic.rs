@@ -26,6 +26,7 @@ use std::panic::AssertUnwindSafe;
 
 use futures_util::FutureExt;
 
+use salvo_core::http::header::{LOCATION, SET_COOKIE};
 use salvo_core::http::{Request, Response, StatusError};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -63,7 +64,20 @@ impl Handler for CatchPanic {
             // if the app renders `StatusError::cause`, that would leak internal
             // details (and possibly request data) to clients.
             tracing::error!(error = ?e, "panic occurred");
+            let version = res.version();
+            let mut headers = std::mem::take(res.headers_mut());
+            headers.remove(SET_COOKIE);
+            headers.remove(LOCATION);
+            let extensions = std::mem::take(&mut res.extensions);
+            *res = Response::new();
+            *res.version_mut() = version;
+            res.set_headers(headers);
+            res.extensions = extensions;
             res.render(StatusError::internal_server_error().brief("panic occurred on server"));
+            if ctrl.is_catching() {
+                salvo_core::catcher::write_error_default(req, res, None);
+            }
+            ctrl.skip_rest();
         }
     }
 }
@@ -102,6 +116,86 @@ mod tests {
                 .unwrap()
                 .contains("panic occurred")
         );
+    }
+
+    #[tokio::test]
+    async fn panic_discards_uncommitted_cookies_location_and_skips_remaining_catcher_hoops() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use salvo_core::catcher::Catcher;
+
+        #[handler]
+        async fn panicking_login(res: &mut Response) {
+            res.add_header("x-trace-id", "keep-me", true).unwrap();
+            res.add_header("set-cookie", "raw=uncommitted", false)
+                .unwrap();
+            res.add_header("location", "/dashboard", true).unwrap();
+            panic!("aborted after staging session cookie");
+        }
+
+        let service = Service::new(Router::new().hoop(CatchPanic::new()).get(panicking_login));
+        let response = service
+            .handle(TestClient::get("http://localhost/").build())
+            .await
+            .into_hyper();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()["x-trace-id"], "keep-me");
+        assert!(response.headers().get("set-cookie").is_none());
+        assert!(response.headers().get("location").is_none());
+
+        let trailing = Arc::new(AtomicUsize::new(0));
+        struct TrailingCatcher(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Handler for TrailingCatcher {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                _res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[handler]
+        async fn panic_in_catcher() {
+            panic!("catcher panic");
+        }
+
+        let service = Service::new(Router::new()).catcher(
+            Catcher::default()
+                .hoop(CatchPanic::new())
+                .hoop(panic_in_catcher)
+                .hoop(TrailingCatcher(trailing.clone())),
+        );
+        let mut res = TestClient::get("http://localhost/missing")
+            .add_header("accept", "text/plain", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(res.headers().get("content-type").is_some());
+        let body = res.take_string().await.unwrap();
+        assert!(body.contains("500"));
+        assert!(body.contains("panic occurred on server"));
+        assert_eq!(trailing.load(Ordering::SeqCst), 0);
+
+        let hyper_res = service
+            .handle(
+                TestClient::get("http://localhost/missing")
+                    .add_header("accept", "text/plain", true)
+                    .build(),
+            )
+            .await
+            .into_hyper();
+        assert_eq!(hyper_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let wire_bytes = http_body_util::BodyExt::collect(hyper_res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let wire_text = std::str::from_utf8(&wire_bytes).unwrap();
+        assert!(wire_text.contains("panic occurred on server"));
+        assert_eq!(trailing.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
