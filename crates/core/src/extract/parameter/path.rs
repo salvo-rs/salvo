@@ -70,7 +70,9 @@ where
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        unimplemented!("path parameter can not be extracted from request")
+        Err(ParseError::other(
+            "path parameter cannot be extracted without a parameter name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -135,11 +137,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn test_path_param_extract() {
         let mut req = Request::new();
         let mut depot = Depot::new();
-        let _ = PathParam::<String>::extract(&mut req, &mut depot).await;
+        assert!(
+            PathParam::<String>::extract(&mut req, &mut depot)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

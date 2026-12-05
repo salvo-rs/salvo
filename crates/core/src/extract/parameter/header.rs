@@ -107,7 +107,9 @@ where
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        unimplemented!("header parameter can not be extracted from request")
+        Err(ParseError::other(
+            "header parameter cannot be extracted without a parameter name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -139,7 +141,9 @@ where
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        unimplemented!("header parameter can not be extracted from request")
+        Err(ParseError::other(
+            "header parameter cannot be extracted without a parameter name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -223,11 +227,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn test_required_header_param_extract() {
         let mut req = Request::new();
         let mut depot = Depot::new();
-        let _ = HeaderParam::<String, true>::extract(&mut req, &mut depot).await;
+        assert!(
+            HeaderParam::<String, true>::extract(&mut req, &mut depot)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -261,11 +268,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn test_header_param_extract() {
         let mut req = Request::new();
         let mut depot = Depot::new();
-        let _ = HeaderParam::<String, false>::extract(&mut req, &mut depot).await;
+        assert!(
+            HeaderParam::<String, false>::extract(&mut req, &mut depot)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
