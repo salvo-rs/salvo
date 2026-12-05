@@ -297,10 +297,20 @@ impl HyperHandler {
             let mut allowed = Vec::new();
             let mut method_not_allowed = false;
             if !path_state.is_valid_path() {
-                res.render(StatusError::bad_request().brief("invalid request path"));
+                res.status_code = Some(StatusCode::BAD_REQUEST);
                 if !state.hoops.is_empty() {
-                    let mut ctrl = FlowCtrl::with_conn(state.hoops.clone(), conn_ctrl.clone());
+                    let mut ctrl = FlowCtrl::with_baseline_status(
+                        state.hoops.clone(),
+                        conn_ctrl.clone(),
+                        StatusCode::BAD_REQUEST,
+                    );
                     ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                    if res.status_code.is_none() {
+                        res.status_code = Some(StatusCode::BAD_REQUEST);
+                    }
+                }
+                if res.status_code == Some(StatusCode::BAD_REQUEST) && res.body.is_none() {
+                    res.render(StatusError::bad_request().brief("invalid request path"));
                 }
             } else {
                 let matched = state.router.detect(&mut req, &mut path_state).await;
@@ -335,16 +345,21 @@ impl HyperHandler {
                     req.params = path_state.params;
                     // Set default status code before service hoops executed.
                     // We hope all hoops in service can get the correct status code.
-                    if method_not_allowed {
-                        res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                    let fallback_status = if method_not_allowed {
+                        StatusCode::METHOD_NOT_ALLOWED
                     } else {
-                        res.status_code = Some(StatusCode::NOT_FOUND);
-                    }
-                    let mut ctrl = FlowCtrl::with_conn(state.hoops.clone(), conn_ctrl.clone());
+                        StatusCode::NOT_FOUND
+                    };
+                    res.status_code = Some(fallback_status);
+                    let mut ctrl = FlowCtrl::with_baseline_status(
+                        state.hoops.clone(),
+                        conn_ctrl.clone(),
+                        fallback_status,
+                    );
                     ctrl.call_next(&mut req, &mut depot, &mut res).await;
                     // Set it to default status code again if any hoop set status code to None.
-                    if res.status_code.is_none() && method_not_allowed {
-                        res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                    if res.status_code.is_none() {
+                        res.status_code = Some(fallback_status);
                     }
                 } else if method_not_allowed {
                     res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);

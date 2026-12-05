@@ -84,6 +84,7 @@ mod finalization_hook_tests {
 pub struct Response {
     /// The HTTP status code.
     pub status_code: Option<StatusCode>,
+    pub(crate) status_modified: bool,
     /// The HTTP headers.
     pub headers: HeaderMap,
     /// The HTTP version.
@@ -136,6 +137,7 @@ where
 
         Self {
             status_code: Some(status),
+            status_modified: false,
             body: body.into(),
             version,
             headers,
@@ -188,6 +190,7 @@ impl Response {
     pub fn new() -> Self {
         Self {
             status_code: None,
+            status_modified: false,
             body: ResBody::None,
             version: Version::default(),
             headers: HeaderMap::new(),
@@ -204,6 +207,7 @@ impl Response {
     pub fn with_cookies(cookies: CookieJar) -> Self {
         Self {
             status_code: None,
+            status_modified: false,
             body: ResBody::None,
             version: Version::default(),
             headers: HeaderMap::new(),
@@ -607,6 +611,7 @@ impl Response {
     #[inline]
     pub fn status_code(&mut self, code: StatusCode) -> &mut Self {
         self.status_code = Some(code);
+        self.status_modified = true;
         self
     }
 
@@ -650,6 +655,7 @@ impl Response {
         P: Scribe,
     {
         self.status_code = Some(code);
+        self.status_modified = true;
         scribe.render(self);
     }
 

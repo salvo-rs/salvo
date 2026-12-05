@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
-use crate::http::{Request, Response};
+use crate::http::{Request, Response, StatusCode};
 use crate::{ConnCtrl, Depot, Handler};
 
 /// Controls execution of a matched handler chain.
@@ -43,6 +43,7 @@ use crate::{ConnCtrl, Depot, Handler};
 #[derive(Default)]
 pub struct FlowCtrl {
     catching: Option<bool>,
+    baseline_status: Option<StatusCode>,
     is_ceased: bool,
     pub(crate) cursor: usize,
     pub(crate) handlers: Vec<Option<Arc<dyn Handler>>>,
@@ -66,6 +67,7 @@ impl FlowCtrl {
     pub fn new(handlers: Vec<Arc<dyn Handler>>) -> Self {
         Self {
             catching: None,
+            baseline_status: None,
             is_ceased: false,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
@@ -79,10 +81,57 @@ impl FlowCtrl {
     pub(crate) fn with_conn(handlers: Vec<Arc<dyn Handler>>, conn: ConnCtrl) -> Self {
         Self {
             catching: None,
+            baseline_status: None,
             is_ceased: false,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
+        }
+    }
+
+    /// Creates a handler flow for [`Catcher`](crate::catcher::Catcher) execution.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_catcher(handlers: Vec<Arc<dyn Handler>>, conn: ConnCtrl) -> Self {
+        Self {
+            catching: Some(true),
+            baseline_status: None,
+            is_ceased: false,
+            cursor: 0,
+            handlers: handlers.into_iter().map(Some).collect(),
+            conn,
+        }
+    }
+
+    /// Creates a service middleware flow when a fallback error status has already
+    /// been populated on the response before middleware runs.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_baseline_status(
+        handlers: Vec<Arc<dyn Handler>>,
+        conn: ConnCtrl,
+        baseline: StatusCode,
+    ) -> Self {
+        Self {
+            catching: Some(false),
+            baseline_status: Some(baseline),
+            is_ceased: false,
+            cursor: 0,
+            handlers: handlers.into_iter().map(Some).collect(),
+            conn,
+        }
+    }
+
+    #[inline]
+    fn should_skip_stamped(&self, res: &Response) -> bool {
+        if self.catching.unwrap_or_default() || !res.is_stamped() {
+            return false;
+        }
+        match self.baseline_status {
+            None => true,
+            Some(baseline) => {
+                res.status_modified || res.status_code != Some(baseline) || !res.body.is_none()
+            }
         }
     }
 
@@ -122,7 +171,7 @@ impl FlowCtrl {
         if self.catching.is_none() {
             self.catching = Some(res.is_stamped());
         }
-        if !self.catching.unwrap_or_default() && res.is_stamped() {
+        if self.should_skip_stamped(res) {
             self.skip_rest();
             return false;
         }
@@ -132,7 +181,7 @@ impl FlowCtrl {
             self.cursor += 1;
             if let Some(handler) = handler {
                 handler.handle(req, depot, res, self).await;
-                if !self.catching.unwrap_or_default() && res.is_stamped() {
+                if self.should_skip_stamped(res) {
                     self.skip_rest();
                     return true;
                 }

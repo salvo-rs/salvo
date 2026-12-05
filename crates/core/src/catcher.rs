@@ -243,7 +243,7 @@ impl Catcher {
         res: &mut Response,
         conn: crate::ConnCtrl,
     ) {
-        let mut ctrl = FlowCtrl::with_conn(
+        let mut ctrl = FlowCtrl::for_catcher(
             self.hoops.iter().chain([&self.goal]).cloned().collect(),
             conn,
         );
