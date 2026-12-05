@@ -471,11 +471,12 @@ where
             .unwrap_or_default();
         let Some(session) = depot.take_session() else {
             let _ = self
-                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), None, res, ctrl)
                 .await;
             return;
         };
         if session.is_destroyed() {
+            let destroyed_id = session.id().to_owned();
             if let Err(e) = self.store.destroy_session(session).await {
                 tracing::error!(error = ?e, "unable to destroy session");
                 if self.store_error_policy == StoreErrorPolicy::FailClosed {
@@ -484,7 +485,13 @@ where
                 }
             }
             if !self
-                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .destroy_replaced_loaded(
+                    replaced_sessions,
+                    loaded_id.as_deref(),
+                    Some(destroyed_id.as_str()),
+                    res,
+                    ctrl,
+                )
                 .await
             {
                 return;
@@ -493,10 +500,17 @@ where
                 self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
             res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
         } else if self.save_unchanged || session.data_changed() {
+            let active_id = session.id().to_owned();
             match self.store.store_session(session).await {
                 Ok(cookie_value) => {
                     if !self
-                        .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                        .destroy_replaced_loaded(
+                            replaced_sessions,
+                            loaded_id.as_deref(),
+                            Some(active_id.as_str()),
+                            res,
+                            ctrl,
+                        )
                         .await
                     {
                         return;
@@ -517,7 +531,13 @@ where
             }
         } else {
             let _ = self
-                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .destroy_replaced_loaded(
+                    replaced_sessions,
+                    loaded_id.as_deref(),
+                    Some(session.id()),
+                    res,
+                    ctrl,
+                )
                 .await;
         }
     }
@@ -607,12 +627,16 @@ where
         &self,
         replaced_sessions: Vec<Session>,
         loaded_id: Option<&str>,
+        exclude_id: Option<&str>,
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) -> bool {
         let Some(loaded_id) = loaded_id else {
             return true;
         };
+        if exclude_id == Some(loaded_id) {
+            return true;
+        }
         for replaced in replaced_sessions {
             if replaced.id() == loaded_id {
                 if let Err(e) = self.store.destroy_session(replaced).await {
@@ -1717,5 +1741,75 @@ mod tests {
             .send(&replace_service)
             .await;
         assert_eq!(res.take_string().await.unwrap(), "bob");
+    }
+
+    #[tokio::test]
+    async fn restoring_original_session_after_temporary_set_session_preserves_store_entry() {
+        #[handler]
+        async fn swap_and_restore(depot: &mut Depot) -> String {
+            let original = depot.session().unwrap().clone();
+            let mut temporary = Session::new();
+            temporary.insert("user", "temp").unwrap();
+            depot.set_session(temporary);
+            depot.set_session(original);
+            depot
+                .session()
+                .and_then(|s| s.get::<String>("user"))
+                .unwrap_or_default()
+        }
+
+        #[handler]
+        async fn whoami(depot: &mut Depot) -> String {
+            depot
+                .session()
+                .and_then(|s| s.get::<String>("user"))
+                .unwrap_or_else(|| "anonymous".to_owned())
+        }
+
+        for save_unchanged in [true, false] {
+            let store = MemoryStore::new();
+            let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+            let handler = SessionHandler::builder(store.clone(), secret)
+                .save_unchanged(save_unchanged)
+                .build()
+                .unwrap();
+
+            let mut alice = Session::new();
+            alice.insert("user", "alice").unwrap();
+            let alice_raw = store.store_session(alice).await.unwrap().unwrap();
+            let alice_cookie = handler.build_cookie(false, alice_raw);
+            let initial_cookie = format!("{}={}", alice_cookie.name(), alice_cookie.value());
+
+            let service = Service::new(
+                Router::new()
+                    .hoop(handler)
+                    .push(Router::with_path("swap").post(swap_and_restore))
+                    .push(Router::with_path("whoami").get(whoami)),
+            );
+
+            let mut swap_res = TestClient::post("http://localhost/swap")
+                .add_header(COOKIE, initial_cookie.clone(), true)
+                .send(&service)
+                .await;
+            assert_eq!(swap_res.take_string().await.unwrap(), "alice");
+
+            let next_cookie = swap_res
+                .headers()
+                .get(SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .map(str::to_owned)
+                .unwrap_or(initial_cookie);
+
+            let mut follow_up = TestClient::get("http://localhost/whoami")
+                .add_header(COOKIE, next_cookie, true)
+                .send(&service)
+                .await;
+            assert_eq!(
+                follow_up.take_string().await.unwrap(),
+                "alice",
+                "save_unchanged={save_unchanged}"
+            );
+        }
     }
 }
