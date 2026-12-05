@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 
-use opentelemetry::trace::{FutureExt, Span, SpanKind, Status, TraceContextExt, Tracer};
-use opentelemetry::{KeyValue, global};
+use opentelemetry::trace::{FutureExt, Link, Span, SpanKind, Status, TraceContextExt, Tracer};
+use opentelemetry::{Context, KeyValue, global};
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions::attribute;
 use salvo_core::prelude::*;
@@ -39,6 +39,7 @@ pub struct Tracing<T> {
     tracer: T,
     known_methods: Option<KnownMethods>,
     query_fields: HashSet<String>,
+    public_endpoint: bool,
 }
 
 impl<T> Tracing<T> {
@@ -48,7 +49,20 @@ impl<T> Tracing<T> {
             tracer,
             known_methods: None,
             query_fields: HashSet::new(),
+            public_endpoint: false,
         }
+    }
+
+    /// Configures whether this server faces untrusted public clients.
+    ///
+    /// When enabled (`true`), extracted remote `traceparent` contexts are attached as
+    /// span [`Link`]s on a fresh root server span instead of becoming its parent, so
+    /// untrusted callers cannot force `ParentBased` sampling (`sampled=1`) or inject spans
+    /// into internal traces. Disabled (`false`) by default.
+    #[must_use]
+    pub fn public_endpoint(mut self, public_endpoint: bool) -> Self {
+        self.public_endpoint = public_endpoint;
+        self
     }
 
     /// Records only these non-sensitive query fields in `url.query`.
@@ -188,12 +202,21 @@ where
             attributes.push(KeyValue::new(attribute::NETWORK_PROTOCOL_VERSION, version));
         }
 
-        let mut span = self
+        let mut builder = self
             .tracer
             .span_builder(span_name)
             .with_kind(SpanKind::Server)
-            .with_attributes(attributes)
-            .start_with_context(&self.tracer, &parent_cx);
+            .with_attributes(attributes);
+        let mut span = if self.public_endpoint {
+            let remote_span_cx = parent_cx.span().span_context().clone();
+            if remote_span_cx.is_valid() {
+                builder = builder.with_links(vec![Link::with_context(remote_span_cx)]);
+            }
+            let root_cx = Context::new();
+            builder.start_with_context(&self.tracer, &root_cx)
+        } else {
+            builder.start_with_context(&self.tracer, &parent_cx)
+        };
 
         span.add_event("request.started".to_owned(), vec![]);
 

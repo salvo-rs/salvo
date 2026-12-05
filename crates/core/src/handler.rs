@@ -494,7 +494,7 @@ macro_rules! handler_tuple_impls {
         {
             async fn handle(&self, req: &mut Request, depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
                 $(
-                    if !res.is_stamped() {
+                    if !ctrl.is_ceased() && (ctrl.is_catching() || !res.is_stamped()) {
                         self.$idx.handle(req, depot, res, ctrl).await;
                     }
                 )+
@@ -565,5 +565,43 @@ mod tests {
         }
 
         let _handler: HoopedHandler = hello.hooped();
+    }
+
+    #[tokio::test]
+    async fn tuple_handler_respects_cease_and_catcher_flows() {
+        #[handler]
+        async fn stop_early(res: &mut Response, ctrl: &mut FlowCtrl) {
+            res.render("stopped");
+            ctrl.cease();
+        }
+        #[handler]
+        async fn should_not_run(res: &mut Response) {
+            res.render("-unexpected");
+        }
+        #[handler]
+        async fn catcher_step_a(res: &mut Response) {
+            res.render("custom-404");
+        }
+        #[handler]
+        async fn catcher_step_b(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-caught", http::HeaderValue::from_static("1"));
+        }
+
+        let service =
+            crate::Service::new(crate::Router::with_path("stop").get((stop_early, should_not_run)))
+                .catcher(crate::catcher::Catcher::default().hoop((catcher_step_a, catcher_step_b)));
+
+        let mut res = TestClient::get("http://127.0.0.1:8698/stop")
+            .send(&service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "stopped");
+
+        let mut res404 = TestClient::get("http://127.0.0.1:8698/missing")
+            .send(&service)
+            .await;
+        assert_eq!(res404.status_code, Some(StatusCode::NOT_FOUND));
+        assert_eq!(res404.headers().get("x-caught").unwrap(), "1");
+        assert_eq!(res404.take_string().await.unwrap(), "custom-404");
     }
 }

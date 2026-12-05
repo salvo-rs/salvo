@@ -117,10 +117,11 @@ pub fn set_global_secure_max_size(size: usize) {
 /// records the limit on the request; it does not consume the body or reject a
 /// request based on its `Content-Length` by itself.
 ///
-/// Install it before any middleware or handler that reads the body. An already
-/// cached body is not checked again, and code that reads [`Request::body_mut`]
-/// directly bypasses this helper-level limit. Middleware that must also bound
-/// direct streaming reads can call [`Request::limit_body`].
+/// Install it before any middleware or handler that reads the body. Cached raw
+/// payloads are still checked against `max_size`, while already-parsed form data
+/// remains cached unless invalidated via [`Request::limit_body`]. Code that reads
+/// [`Request::body_mut`] directly bypasses this helper-level limit; middleware
+/// that must also bound direct streaming reads can call [`Request::limit_body`].
 ///
 /// Use this type when only part of an application needs a different limit,
 /// rather than changing the process-wide fallback with
@@ -915,6 +916,15 @@ impl Request {
     #[inline]
     pub fn limit_body(&mut self, max_size: usize) {
         self.set_secure_max_size(max_size);
+        if self
+            .payload
+            .get()
+            .is_some_and(|cached| cached.len() > max_size)
+        {
+            self.clear_body_cache();
+            self.body_failure = Some(BodyReadFailure::TooLarge);
+            return;
+        }
         if self.body.is_none() {
             return;
         }
@@ -1451,7 +1461,11 @@ impl Request {
     /// ```
     #[inline]
     pub async fn payload_with_max_size(&mut self, max_size: usize) -> ParseResult<&Bytes> {
-        if self.payload.get().is_none() {
+        if let Some(cached_len) = self.payload.get().map(Bytes::len) {
+            if cached_len > max_size {
+                return Err(ParseError::PayloadTooLarge);
+            }
+        } else {
             self.ensure_body_available()?;
             self.body_failure = Some(BodyReadFailure::Consumed);
             let body = std::mem::replace(&mut self.body, ReqBody::None);
@@ -2617,5 +2631,28 @@ Hello World\r\n\
             canonical.normalized_path(),
             Some(std::borrow::Cow::Borrowed("/api/items"))
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_payload_respects_stricter_downstream_limits() {
+        let mut req = TestClient::post("http://127.0.0.1:8698/json")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"message":"oversized cached payload"}"#)
+            .build();
+
+        assert_eq!(req.payload().await.unwrap().len(), 38);
+        assert!(matches!(
+            req.payload_with_max_size(16).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        // Larger callers still observe the intact cached payload until limit_body revokes it.
+        assert_eq!(req.payload_with_max_size(64).await.unwrap().len(), 38);
+
+        req.limit_body(16);
+        assert!(matches!(
+            req.payload().await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        assert!(req.take_body_for_forwarding().is_err());
     }
 }

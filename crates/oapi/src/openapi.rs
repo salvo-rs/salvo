@@ -28,7 +28,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 use salvo_core::hyper::body::Bytes;
-use salvo_core::{Depot, FlowCtrl, Handler, Router, async_trait, writing};
+use salvo_core::{Depot, FlowCtrl, Handler, Router, async_trait};
 use serde::de::{Error, Expected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -881,6 +881,10 @@ impl Handler for OpenApiHandler {
     }
 }
 
+/// Serves the OpenAPI document as JSON.
+///
+/// Prefer [`OpenApi::into_router`] or [`OpenApi::into_handler`] in production to freeze
+/// and cache serialized compact/pretty JSON bytes across requests.
 #[async_trait]
 impl Handler for OpenApi {
     async fn handle(
@@ -890,17 +894,17 @@ impl Handler for OpenApi {
         res: &mut salvo_core::Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        let pretty = req
-            .queries()
-            .get("pretty")
-            .map(|v| &**v != "false")
-            .unwrap_or(false);
+        let pretty = req.queries().get("pretty").is_some_and(|v| &**v != "false");
         let content = if pretty {
             self.to_pretty_json().unwrap_or_default()
         } else {
             self.to_json().unwrap_or_default()
         };
-        res.render(writing::Text::Json(&content));
+        res.headers_mut().insert(
+            salvo_core::http::header::CONTENT_TYPE,
+            salvo_core::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        res.body(salvo_core::http::ResBody::Once(Bytes::from(content)));
     }
 }
 /// Represents available [OpenAPI versions][version].
