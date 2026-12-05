@@ -6,7 +6,7 @@ mod options;
 mod patch;
 mod post;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use base64::Engine;
@@ -26,6 +26,8 @@ use crate::{H_TUS_RESUMABLE, TUS_VERSION};
 
 pub(crate) const EXPOSE_HEADERS: &str = "Location, Upload-Offset, Upload-Length, Upload-Metadata, Upload-Expires, Tus-Resumable, Tus-Version, Tus-Extension, Tus-Max-Size";
 pub(crate) const DEFAULT_ALLOW_HEADERS: &str = "Tus-Resumable, Upload-Length, Upload-Defer-Length, Upload-Offset, Upload-Metadata, Upload-Concat, Content-Type, Content-Length, X-HTTP-Method-Override";
+const MAX_UPLOAD_METADATA_HEADER_LEN: usize = 64 * 1024;
+const MAX_UPLOAD_METADATA_ENTRIES: usize = 128;
 
 // Upload expiration applies to unfinished uploads. Retention of completed
 // resources is a separate storage policy, not an upload timeout.
@@ -215,14 +217,16 @@ impl Metadata {
 
     /// Parses a tus `Upload-Metadata` header value.
     pub fn parse_metadata(raw: &str) -> Result<Self, ProtocolError> {
-        if raw.trim().is_empty() {
+        if raw.len() > MAX_UPLOAD_METADATA_HEADER_LEN || raw.trim().is_empty() {
             return Err(ProtocolError::InvalidMetadata);
         }
 
         let mut map = HashMap::new();
-        let mut seen = HashSet::new();
 
         for (index, item) in raw.split(',').enumerate() {
+            if index >= MAX_UPLOAD_METADATA_ENTRIES {
+                return Err(ProtocolError::InvalidMetadata);
+            }
             // Accept the separator spaces emitted by `stringify`, preserving
             // a trailing space that denotes an explicitly empty value.
             let item = if index == 0 {
@@ -230,30 +234,30 @@ impl Metadata {
             } else {
                 item.trim_start_matches(' ')
             };
-            let tokens: Vec<&str> = item.split(' ').collect();
-            if tokens.is_empty() || tokens.len() > 2 {
+
+            let (key, raw_value) = match item.split_once(' ') {
+                Some((key, rest)) => {
+                    if rest.contains(' ') {
+                        return Err(ProtocolError::InvalidMetadata);
+                    }
+                    (key, Some(rest))
+                }
+                None => (item, None),
+            };
+
+            if !validate_key(key) || map.contains_key(key) {
                 return Err(ProtocolError::InvalidMetadata);
             }
 
-            let key = tokens[0];
-            if !validate_key(key) || !seen.insert(key.to_owned()) {
-                return Err(ProtocolError::InvalidMetadata);
-            }
-
-            if tokens.len() == 1 {
-                map.insert(key.to_owned(), None);
-                continue;
-            }
-
-            let value = tokens[1];
-            if !validate_value(value) {
-                return Err(ProtocolError::InvalidMetadata);
-            }
-
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(value)
-                .map_err(|_| ProtocolError::InvalidMetadata)?;
-            map.insert(key.to_owned(), Some(decoded));
+            let decoded = match raw_value {
+                Some(value) => Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(value)
+                        .map_err(|_| ProtocolError::InvalidMetadata)?,
+                ),
+                None => None,
+            };
+            map.insert(key.to_owned(), decoded);
         }
 
         Ok(Self(map))
@@ -288,6 +292,7 @@ fn validate_key(key: &str) -> bool {
     key.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b',')
 }
 
+#[cfg(test)]
 fn validate_value(value: &str) -> bool {
     base64::engine::general_purpose::STANDARD
         .decode(value)
@@ -782,5 +787,35 @@ mod tests {
         };
         assert_eq!(hp.proto, "https");
         assert_eq!(hp.host, "example.com");
+    }
+
+    #[test]
+    fn test_metadata_parse_enforces_entry_and_length_bounds() {
+        let max_entries = (0..MAX_UPLOAD_METADATA_ENTRIES)
+            .map(|i| format!("k{i} YQ=="))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            Metadata::parse_metadata(&max_entries).unwrap().len(),
+            MAX_UPLOAD_METADATA_ENTRIES
+        );
+
+        let too_many_entries = (0..=MAX_UPLOAD_METADATA_ENTRIES)
+            .map(|i| format!("k{i} YQ=="))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            Metadata::parse_metadata(&too_many_entries),
+            Err(ProtocolError::InvalidMetadata)
+        ));
+
+        let oversized_value = base64::engine::general_purpose::STANDARD
+            .encode(vec![b'x'; MAX_UPLOAD_METADATA_HEADER_LEN]);
+        let oversized_header = format!("blob {oversized_value}");
+        assert!(oversized_header.len() > MAX_UPLOAD_METADATA_HEADER_LEN);
+        assert!(matches!(
+            Metadata::parse_metadata(&oversized_header),
+            Err(ProtocolError::InvalidMetadata)
+        ));
     }
 }

@@ -131,8 +131,19 @@ impl From<MetaUpload> for UploadInfo {
 #[derive(Debug, Clone)]
 pub struct DiskStore {
     root: PathBuf,
+    expiration: Option<std::time::Duration>,
+    locker: Option<StoreLocker>,
     #[cfg(test)]
     checkpoint: Option<std::sync::Arc<CancellationCheckpoint>>,
+}
+
+#[derive(Clone)]
+struct StoreLocker(std::sync::Arc<dyn crate::Locker>);
+
+impl std::fmt::Debug for StoreLocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<locker>")
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +177,8 @@ impl DiskStore {
     pub fn new() -> Self {
         Self {
             root: "./tus-upload-files".into(),
+            expiration: None,
+            locker: None,
             #[cfg(test)]
             checkpoint: None,
         }
@@ -177,6 +190,25 @@ impl DiskStore {
     #[must_use]
     pub fn disk_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self
+    }
+
+    /// Sets the expiration window for unfinished uploads and enables
+    /// [`Extension::Expiration`] when `expiration` is non-zero.
+    ///
+    /// Passing [`std::time::Duration::ZERO`] disables upload expiration.
+    #[must_use]
+    pub fn expiration(mut self, expiration: std::time::Duration) -> Self {
+        self.expiration = (!expiration.is_zero()).then_some(expiration);
+        self
+    }
+
+    /// Sets the [`Locker`](crate::Locker) used by [`DataStore::delete_expired`]
+    /// when sweeping standalone [`DiskStore`] instances outside
+    /// [`Tus::delete_expired`](crate::Tus::delete_expired).
+    #[must_use]
+    pub fn locker(mut self, locker: impl crate::Locker) -> Self {
+        self.locker = Some(StoreLocker(std::sync::Arc::new(locker)));
         self
     }
 
@@ -549,6 +581,118 @@ impl DiskStore {
 
         Ok(())
     }
+
+    async fn remove_meta_owned_files(&self, id: &str, mut meta: MetaUpload) -> TusResult<bool> {
+        let data_path = self.resolve_meta_data_path(&mut meta).await?;
+        let meta_path = self.meta_path(id);
+        let mut removed = false;
+
+        match fs::remove_file(&data_path).await {
+            Ok(_) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TusError::Internal(e.to_string())),
+        }
+
+        match fs::remove_file(&meta_path).await {
+            Ok(_) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TusError::Internal(e.to_string())),
+        }
+
+        Ok(removed)
+    }
+
+    async fn remove_if_still_expired(&self, id: &str) -> TusResult<bool> {
+        let meta = match self.read_meta(id).await {
+            Ok(meta) => meta,
+            Err(TusError::NotFound) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let info: UploadInfo = meta.clone().into();
+        if !crate::handlers::upload_expiration(self, &info)
+            .is_some_and(|expires_at| chrono::Utc::now() > expires_at)
+        {
+            return Ok(false);
+        }
+        self.remove_meta_owned_files(id, meta).await
+    }
+
+    async fn sweep_expired(&self, locker: Option<&dyn crate::Locker>) -> TusResult<u32> {
+        if self.expiration.is_none() {
+            return Ok(0);
+        }
+
+        let mut entries = match fs::read_dir(self.root.join("metadata")).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(TusError::Internal(err.to_string())),
+        };
+
+        let mut removed = 0u32;
+
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| TusError::Internal(err.to_string()))?
+        {
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(TusError::Internal(err.to_string())),
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let file_name = entry.file_name();
+            let Some(id) = file_name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !is_safe_upload_id(id) {
+                continue;
+            }
+
+            let meta = match self.read_meta(id).await {
+                Ok(meta) => meta,
+                Err(TusError::NotFound) => continue,
+                Err(err) => {
+                    warn!(id, error = %err, "skipping unreadable tus metadata during expiration sweep");
+                    continue;
+                }
+            };
+
+            let info: UploadInfo = meta.into();
+            if !crate::handlers::upload_expiration(self, &info)
+                .is_some_and(|expires_at| chrono::Utc::now() > expires_at)
+            {
+                continue;
+            }
+
+            let _guard = match locker {
+                Some(locker) => match locker.write_lock(id).await {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        warn!(id, error = %err, "failed to lock expired tus upload for cleanup");
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            match self.remove_if_still_expired(id).await {
+                Ok(true) => removed = removed.saturating_add(1),
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(id, error = %err, "failed to remove expired tus upload");
+                }
+            }
+        }
+
+        Ok(removed)
+    }
 }
 
 #[async_trait]
@@ -560,6 +704,9 @@ impl DataStore for DiskStore {
         support_extensions.insert(Extension::CreationDeferLength);
         support_extensions.insert(Extension::CreationWithUpload);
         support_extensions.insert(Extension::Termination);
+        if self.expiration.is_some() {
+            support_extensions.insert(Extension::Expiration);
+        }
         support_extensions
     }
 
@@ -614,24 +761,8 @@ impl DataStore for DiskStore {
 
         // Final filenames can look like another upload's internal payload name.
         // Only a matching metadata record establishes ownership of the file.
-        let mut meta = self.read_meta(id).await?;
-        let data_path = self.resolve_meta_data_path(&mut meta).await?;
-        let meta_path = self.meta_path(id);
-        let mut removed = false;
-
-        match fs::remove_file(&data_path).await {
-            Ok(_) => removed = true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(TusError::Internal(e.to_string())),
-        }
-
-        match fs::remove_file(&meta_path).await {
-            Ok(_) => removed = true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(TusError::Internal(e.to_string())),
-        }
-
-        if removed {
+        let meta = self.read_meta(id).await?;
+        if self.remove_meta_owned_files(id, meta).await? {
             Ok(())
         } else {
             Err(TusError::NotFound)
@@ -753,6 +884,19 @@ impl DataStore for DiskStore {
         meta.size = Some(length);
         self.write_meta_atomic(&meta).await?;
         Ok(())
+    }
+
+    fn get_expiration(&self) -> Option<std::time::Duration> {
+        self.expiration
+    }
+
+    async fn delete_expired(&self) -> TusResult<u32> {
+        let locker = self.locker.as_ref().map(|l| l.0.as_ref());
+        self.sweep_expired(locker).await
+    }
+
+    async fn delete_expired_with_locker(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
+        self.sweep_expired(Some(locker)).await
     }
 }
 
@@ -2372,5 +2516,115 @@ mod tests {
         let store1 = DiskStore::new().disk_root("/path1");
         let store2 = store1.clone();
         assert_eq!(store1.root, store2.root);
+    }
+
+    #[tokio::test]
+    async fn test_disk_store_expiration_and_delete_expired() {
+        use std::time::Duration;
+
+        let (_unused, temp_dir) = create_test_store();
+        let store = DiskStore::new()
+            .disk_root(temp_dir.path())
+            .expiration(Duration::from_secs(3600));
+
+        assert!(store.has_extension(Extension::Expiration));
+        assert_eq!(store.get_expiration(), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            DiskStore::new().expiration(Duration::ZERO).get_expiration(),
+            None
+        );
+        // Empty root before creation returns 0 cleanly.
+        assert_eq!(store.delete_expired().await.unwrap(), 0);
+
+        let now = chrono::Utc::now();
+        let expired_unfinished = UploadInfo {
+            id: "expired-unfinished".to_owned(),
+            size: Some(100),
+            offset: Some(10),
+            metadata: None,
+            storage: None,
+            creation_date: (now - chrono::Duration::hours(2)).to_rfc3339(),
+        };
+        let active_unfinished = UploadInfo {
+            id: "active-unfinished".to_owned(),
+            size: Some(100),
+            offset: Some(10),
+            metadata: None,
+            storage: None,
+            creation_date: (now - chrono::Duration::minutes(10)).to_rfc3339(),
+        };
+        let old_completed = UploadInfo {
+            id: "old-completed".to_owned(),
+            size: Some(0),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: (now - chrono::Duration::hours(5)).to_rfc3339(),
+        };
+
+        store.create(expired_unfinished).await.unwrap();
+        store.create(active_unfinished).await.unwrap();
+        store.create(old_completed).await.unwrap();
+
+        let deleted = store.delete_expired().await.unwrap();
+        assert_eq!(deleted, 1);
+
+        assert!(matches!(
+            store.get_upload_file_info("expired-unfinished").await,
+            Err(TusError::NotFound)
+        ));
+        assert!(
+            store
+                .get_upload_file_info("active-unfinished")
+                .await
+                .is_ok()
+        );
+        assert!(store.get_upload_file_info("old-completed").await.is_ok());
+
+        // An in-flight write holding the upload write lock that finishes the upload
+        // after crossing the expiration deadline must not be deleted by `Tus::delete_expired()`.
+        use bytes::Bytes;
+        use futures_util::stream;
+
+        let locker = crate::MemoryLocker::new();
+        let tus = crate::Tus::new()
+            .locker(locker.clone())
+            .store(store.clone());
+
+        let in_flight = UploadInfo {
+            id: "completing-under-lock".to_owned(),
+            size: Some(4),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: (now - chrono::Duration::hours(2)).to_rfc3339(),
+        };
+        store.create(in_flight).await.unwrap();
+
+        let write_guard = crate::Locker::write_lock(&locker, "completing-under-lock")
+            .await
+            .unwrap();
+        let sweep_task = tokio::spawn({
+            let tus = tus.clone();
+            async move { tus.delete_expired().await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+
+        store
+            .write(
+                "completing-under-lock",
+                0,
+                Box::pin(stream::iter([Ok(Bytes::from_static(b"done"))])),
+            )
+            .await
+            .unwrap();
+        drop(write_guard);
+
+        assert_eq!(sweep_task.await.unwrap(), 0);
+        let preserved = store
+            .get_upload_file_info("completing-under-lock")
+            .await
+            .unwrap();
+        assert_eq!(preserved.offset, Some(4));
     }
 }
