@@ -74,7 +74,7 @@ async fn list_delimiters_and_repeated_query_values_keep_existing_behavior() {
     for (value, expected) in [
         (
             r#"["one,two", "", "say\"hi"]"#,
-            vec!["one,two", "", r#"say\"hi"#],
+            vec!["one,two", "", "say\"hi"],
         ),
         ("[plain text, another ]", vec!["plain text", "another"]),
         (r#"["中文", "😀"]"#, vec!["中文", "😀"]),
