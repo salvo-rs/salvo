@@ -790,6 +790,9 @@ fn upstream_error_status(err: &(dyn StdError + 'static)) -> StatusCode {
             || cause
                 .downcast_ref::<tokio::time::error::Elapsed>()
                 .is_some()
+            || cause
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_timeout)
         {
             return StatusCode::GATEWAY_TIMEOUT;
         }
@@ -1998,5 +2001,48 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             )
             .await;
         assert_eq!(timeout_res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+
+        // Verify a built-in client (`ReqwestClient`) wrapping its timeout inside
+        // `salvo_core::Error::Other` also classifies as 504 Gateway Timeout.
+        #[cfg(feature = "reqwest-client")]
+        {
+            let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stalled_addr = stalled_listener.local_addr().unwrap();
+            let hold_socket = tokio::spawn(async move {
+                let (_socket, _) = stalled_listener.accept().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+
+            let client = crate::ReqwestClient::new(
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(40))
+                    .build()
+                    .unwrap(),
+            );
+            let mut reqwest_req =
+                salvo_core::test::TestClient::get("http://local.example/slow").build();
+            let mut reqwest_res = Response::new();
+            Proxy::new(format!("http://{stalled_addr}"), client)
+                .handle(
+                    &mut reqwest_req,
+                    &mut Depot::new(),
+                    &mut reqwest_res,
+                    &mut FlowCtrl::new(vec![]),
+                )
+                .await;
+            hold_socket.abort();
+            assert_eq!(reqwest_res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+        }
+
+        // Verify `salvo_core::Error::Other` wrapping an I/O timeout (as in `HyperClient`)
+        // traverses `Error::source` to return 504 Gateway Timeout.
+        let wrapped_io_timeout = salvo_core::Error::other(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connect timeout",
+        ));
+        assert_eq!(
+            upstream_error_status(&wrapped_io_timeout),
+            StatusCode::GATEWAY_TIMEOUT
+        );
     }
 }
