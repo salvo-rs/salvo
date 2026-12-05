@@ -274,7 +274,7 @@ impl Router {
         allowed
     }
 
-    async fn detect_with_method(
+    pub(crate) async fn detect_with_method(
         &self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
