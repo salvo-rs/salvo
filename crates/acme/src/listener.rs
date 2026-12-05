@@ -101,11 +101,19 @@ impl ResolvesServerCert for ManagedResolver {
 }
 
 impl AcmeMaintenance {
-    fn start(&self, before_expired: Duration, check_duration: Duration) {
+    fn start(
+        &self,
+        domains: Vec<String>,
+        has_missing_initial: bool,
+        before_expired: Duration,
+        check_duration: Duration,
+    ) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.push(certon::start_maintenance(&self.manager));
         tasks.push(tokio::spawn(maintain_absolute_window(
             Arc::downgrade(&self.manager),
+            domains,
+            has_missing_initial,
             before_expired,
             check_duration,
         )));
@@ -126,6 +134,8 @@ fn within_renewal_window(cert: &certon::Certificate, before_expired: Duration) -
 
 async fn maintain_absolute_window(
     manager: Weak<certon::CertManager>,
+    domains: Vec<String>,
+    mut retry_missing_soon: bool,
     before_expired: Duration,
     check_duration: Duration,
 ) {
@@ -138,13 +148,55 @@ async fn maintain_absolute_window(
     } else {
         check_duration
     };
-    let mut interval = tokio::time::interval(check_duration);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut missing_backoff = Duration::from_secs(5).min(check_duration);
     loop {
-        interval.tick().await;
+        let sleep_for = if retry_missing_soon {
+            missing_backoff
+        } else {
+            check_duration
+        };
+        tokio::time::sleep(sleep_for).await;
         let Some(manager) = manager.upgrade() else {
             return;
         };
+
+        let managed = manager.cache.get_managed_certificates().await;
+        let missing_domains: Vec<String> = domains
+            .iter()
+            .filter(|domain| {
+                !managed.iter().any(|cert| {
+                    cert.names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(domain))
+                })
+            })
+            .cloned()
+            .collect();
+        if !missing_domains.is_empty() {
+            if let Err(error) = manager.manage(&missing_domains).await {
+                tracing::warn!(
+                    domains = ?missing_domains,
+                    error = ?error,
+                    "retrying initial ACME certificate issuance failed"
+                );
+            }
+            let mut still_missing = false;
+            for domain in &missing_domains {
+                if let Err(error) = manager.cache_certificate(domain).await {
+                    still_missing = true;
+                    tracing::debug!(domain, error = ?error, "certificate still unavailable after retry");
+                }
+            }
+            retry_missing_soon = still_missing;
+            missing_backoff = if still_missing {
+                missing_backoff.saturating_mul(2).min(check_duration)
+            } else {
+                Duration::from_secs(5).min(check_duration)
+            };
+        } else {
+            retry_missing_soon = false;
+        }
+
         // The absolute renewal window supplements upstream ARI and
         // emergency/revocation maintenance without retaining this owner.
         for cert in manager.cache.get_managed_certificates().await {
@@ -174,11 +226,17 @@ async fn renew_in_absolute_window(
         &format!("salvo_absolute_renewal:{domain}"),
     )
     .await?;
-    let cert = manager.cache_certificate(domain).await?;
-    if within_renewal_window(&cert, before_expired) {
-        manager.renew(domain, true).await?;
+    let outcome: certon::Result<()> = async {
+        let cert = manager.cache_certificate(domain).await?;
+        if within_renewal_window(&cert, before_expired) {
+            manager.renew(domain, true).await?;
+        }
+        Ok(())
     }
-    lock.release().await
+    .await;
+    let release_outcome = lock.release().await;
+    outcome?;
+    release_outcome
 }
 
 /// Returns the [`CryptoProvider`] used to build the ACME `ServerConfig`.
@@ -697,13 +755,20 @@ where
         }
         // Certon's obtain path persists new certificates, but unlike its load
         // path does not put them in the resolver's cache.
+        let mut has_missing_initial = false;
         for domain in &acme_config.domains {
             if let Err(error) = certon_manager.cache_certificate(domain).await {
+                has_missing_initial = true;
                 tracing::warn!(domain, error = ?error, "certificate unavailable after initial management");
             }
         }
 
-        maintenance.start(acme_config.before_expired, check_duration);
+        maintenance.start(
+            acme_config.domains.clone(),
+            has_missing_initial,
+            acme_config.before_expired,
+            check_duration,
+        );
 
         let acceptor = AcmeAcceptor::new(acme_config, server_config, inner, tls_acceptor);
         Ok(acceptor)
@@ -896,5 +961,30 @@ mod tests {
                 "mailto:third@example.com"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn renew_in_absolute_window_releases_lock_when_certificate_lookup_fails() {
+        let storage: Arc<dyn certon::Storage> =
+            Arc::new(super::super::memory_storage::MemoryStorage::default());
+        let manager = certon::CertManager::builder()
+            .storage(storage.clone())
+            .build();
+
+        // Missing certificate causes `cache_certificate` to fail, which must still release the lock
+        // so a subsequent acquisition for the same domain succeeds immediately.
+        assert!(
+            renew_in_absolute_window(&manager, "missing.example.test", Duration::from_secs(3600))
+                .await
+                .is_err()
+        );
+        let reacquired = tokio::time::timeout(
+            Duration::from_millis(200),
+            certon::storage::acquire(storage, "salvo_absolute_renewal:missing.example.test"),
+        )
+        .await
+        .expect("storage lock should have been released on error")
+        .unwrap();
+        reacquired.release().await.unwrap();
     }
 }

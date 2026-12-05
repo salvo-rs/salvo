@@ -155,15 +155,19 @@ where
             .holdings()
             .iter()
             .map(|h| {
+                // `native-tls` 0.2 does not expose server-side ALPN configuration on
+                // `TlsAcceptorBuilder`, so `NativeTlsAcceptor` cannot negotiate `h2`
+                // and only serves HTTP/1.1.
                 #[allow(unused_mut)]
-                let mut versions = h.http_versions.clone();
+                let mut versions = h
+                    .http_versions
+                    .iter()
+                    .copied()
+                    .filter(|v| *v != crate::http::Version::HTTP_2)
+                    .collect::<Vec<_>>();
                 #[cfg(feature = "http1")]
                 if !versions.contains(&crate::http::Version::HTTP_11) {
                     versions.push(crate::http::Version::HTTP_11);
-                }
-                #[cfg(feature = "http2")]
-                if !versions.contains(&crate::http::Version::HTTP_2) {
-                    versions.push(crate::http::Version::HTTP_2);
                 }
                 Holding {
                     local_addr: h.local_addr.clone(),
