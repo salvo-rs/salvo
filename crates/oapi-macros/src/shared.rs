@@ -671,3 +671,30 @@ pub(crate) fn reserved_identifiers(
     collect(tokens, &mut names);
     names
 }
+
+pub(crate) fn extract_arg_name(pat: &syn::Pat) -> Option<String> {
+    use syn::ext::IdentExt;
+    match pat {
+        syn::Pat::Ident(pat_ident) => Some(
+            pat_ident
+                .ident
+                .unraw()
+                .to_string()
+                .trim_start_matches('_')
+                .to_owned(),
+        ),
+        syn::Pat::TupleStruct(ts) => {
+            if ts.elems.len() == 1 {
+                extract_arg_name(&ts.elems[0])
+            } else {
+                Some(String::new())
+            }
+        }
+        syn::Pat::Paren(paren) => extract_arg_name(&paren.pat),
+        syn::Pat::Reference(reference) => extract_arg_name(&reference.pat),
+        syn::Pat::Wild(_) | syn::Pat::Struct(_) | syn::Pat::Tuple(_) | syn::Pat::Slice(_) => {
+            Some(String::new())
+        }
+        _ => None,
+    }
+}

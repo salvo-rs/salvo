@@ -351,14 +351,7 @@ mod tests {
                         operation.assign_auto_operation_id(::salvo::oapi::naming::assign_name::<hello>(::salvo::oapi::naming::NameRule::Auto));
                     }
                     if !status_codes.is_empty() {
-                        let responses = ::std::ops::DerefMut::deref_mut(&mut operation.responses);
-                        responses.retain(|k, _| {
-                            if let Ok(code) = <::salvo::http::StatusCode as ::std::str::FromStr>::from_str(k) {
-                                status_codes.contains(&code)
-                            } else {
-                                true
-                            }
-                        });
+                        operation.retain_status_codes(status_codes);
                     }
                     if operation.responses.is_empty() {
                         operation.responses.insert("default", ::salvo::oapi::Response::new("Response"));

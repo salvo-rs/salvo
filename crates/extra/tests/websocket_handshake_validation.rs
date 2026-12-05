@@ -88,7 +88,7 @@ async fn websocket_rejects_invalid_and_duplicate_keys() {
 async fn unsupported_version_reports_the_supported_version() {
     let response =
         head("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n").await;
-    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 426"), "{response}");
     assert!(
         response
             .to_ascii_lowercase()

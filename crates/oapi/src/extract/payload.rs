@@ -4,7 +4,7 @@ pub use salvo_core::extract::{FormBody, FormFile, FormFiles, JsonBody};
 use serde::Deserialize;
 
 use crate::endpoint::EndpointArgRegister;
-use crate::schema::AllOf;
+use crate::schema::{AllOf, AnyOf};
 use crate::{
     Array, BasicType, Components, Content, KnownFormat, Object, Operation, RefOr, RequestBody,
     Required, Schema, SchemaFormat, ToRequestBody, ToSchema,
@@ -192,6 +192,87 @@ where
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
         let request_body = Self::to_request_body(components);
+        let _ = <T as ToSchema>::to_schema(components);
+        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            operation.request_body = Some(request_body.into());
+        }
+    }
+}
+
+impl EndpointArgRegister for Option<FormFile> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Object::with_type(BasicType::String)
+                    .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload a file.".into());
+    }
+}
+
+impl EndpointArgRegister for Option<FormFiles> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Array::new().items(Schema::from(
+                    Object::with_type(BasicType::String)
+                        .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+                )),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload files.".into());
+    }
+}
+
+fn optional_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr<Schema> {
+    match resolve_form_schema(components, schema.clone()) {
+        RefOr::Type(Schema::Object(mut object)) => {
+            object.required.clear();
+            RefOr::Type(Schema::Object(object))
+        }
+        _ => AnyOf::new().item(schema).item(Object::new()).into(),
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<FormBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let schema = T::to_schema(components);
+        let optional_schema = optional_form_schema(components, schema);
+        let Some(body) = register_form_schema(components, operation, optional_schema.clone())
+        else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description = Some("Extract form format data from request.".into());
+        body.contents.insert(
+            "application/x-www-form-urlencoded".into(),
+            Content::new(optional_schema),
+        );
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<JsonBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let request_body = JsonBody::<T>::to_request_body(components).required(Required::False);
         let _ = <T as ToSchema>::to_schema(components);
         if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
             operation.request_body = Some(request_body.into());
@@ -394,5 +475,48 @@ mod tests {
                 "responses": {}
             })
         );
+    }
+
+    #[test]
+    fn optional_form_body_merged_with_required_file_keeps_form_fields_optional() {
+        #[derive(Deserialize)]
+        struct OptionalFields;
+        impl ToSchema for OptionalFields {
+            fn to_schema(components: &mut Components) -> RefOr<Schema> {
+                components.schemas.insert(
+                    "OptionalFields",
+                    Object::new()
+                        .property("title", Object::with_type(BasicType::String))
+                        .required("title")
+                        .additional_properties(crate::schema::AdditionalProperties::FreeForm(
+                            false,
+                        )),
+                );
+                crate::Ref::from_schema_name("OptionalFields").into()
+            }
+        }
+
+        for file_first in [false, true] {
+            let mut components = Components::new();
+            let mut operation = Operation::new();
+            if file_first {
+                FormFile::register(&mut components, &mut operation, "cover");
+            }
+            Option::<FormBody<OptionalFields>>::register(&mut components, &mut operation, "fields");
+            if !file_first {
+                FormFile::register(&mut components, &mut operation, "cover");
+            }
+
+            let body = serde_json::to_value(operation.request_body.unwrap()).unwrap();
+            assert_eq!(body["required"], true, "file_first={file_first}");
+            let schema = &body["content"]["multipart/form-data"]["schema"];
+            assert_eq!(schema["properties"]["title"]["type"], "string");
+            assert_eq!(schema["properties"]["cover"]["format"], "binary");
+            assert_eq!(schema["required"], json!(["cover"]));
+
+            // Component schema itself must keep its original required fields intact.
+            let stored = serde_json::to_value(&components.schemas["OptionalFields"]).unwrap();
+            assert_eq!(stored["required"], json!(["title"]));
+        }
     }
 }
