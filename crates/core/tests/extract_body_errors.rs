@@ -201,3 +201,69 @@ async fn form_or_query_only_falls_back_when_the_form_field_is_absent() {
         );
     }
 }
+
+#[derive(Debug, Deserialize, salvo_core::macros::Extractible)]
+#[salvo(extract(default_source(from = "body")))]
+struct TwoBodyInts {
+    a: i32,
+    b: i32,
+}
+
+#[handler]
+async fn two_ints(data: TwoBodyInts) -> String {
+    format!("{}:{}", data.a, data.b)
+}
+
+#[handler]
+async fn optional_json_body(data: Option<salvo_core::extract::JsonBody<BodyData>>) -> String {
+    format!("optional:{}", data.is_some())
+}
+
+#[tokio::test]
+async fn scalar_or_malformed_json_cannot_populate_multi_field_or_defaulted_structs() {
+    let two_service = Service::new(Router::new().post(two_ints));
+    for payload in ["123", "[1,2]", "{broken"] {
+        let response = TestClient::post("http://localhost/")
+            .add_header("content-type", "application/json", true)
+            .body(payload)
+            .send(&two_service)
+            .await;
+        assert_eq!(
+            response.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "{payload}"
+        );
+    }
+
+    let defaulted_service = Service::new(Router::new().post(body_data));
+    let response = TestClient::post("http://localhost/")
+        .add_header("content-type", "application/json", true)
+        .body("{broken")
+        .send(&defaulted_service)
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
+
+    let mut plus_json = TestClient::post("http://localhost/")
+        .add_header("content-type", "application/problem+json", true)
+        .body(r#"{"value":"rfc6838"}"#)
+        .send(&defaulted_service)
+        .await;
+    assert_eq!(plus_json.status_code, Some(StatusCode::OK));
+    assert_eq!(plus_json.take_string().await.unwrap(), "executed:rfc6838");
+}
+
+#[tokio::test]
+async fn optional_body_extractor_preserves_payload_too_large_and_transport_errors() {
+    let service = Service::new(Router::new().hoop(limit).post(optional_json_body));
+
+    let oversized = TestClient::post("http://localhost/")
+        .add_header("content-type", "application/json", true)
+        .body(r#"{"value":"too large"}"#)
+        .send(&service)
+        .await;
+    assert_eq!(oversized.status_code, Some(StatusCode::PAYLOAD_TOO_LARGE));
+
+    let mut missing = TestClient::post("http://localhost/").send(&service).await;
+    assert_eq!(missing.status_code, Some(StatusCode::OK));
+    assert_eq!(missing.take_string().await.unwrap(), "optional:false");
+}

@@ -13,6 +13,7 @@ use crate::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser
 use crate::http::ParseError;
 use crate::http::form::FormData;
 use crate::http::header::HeaderMap;
+use crate::http::request::{is_form_content_type, is_json_content_type};
 use crate::serde::{CowValue, FlatValue, VecValue};
 use crate::{Depot, Request};
 
@@ -60,15 +61,13 @@ where
     T: Deserialize<'de>,
 {
     // Ensure body is parsed correctly.
-    if let Some(ctype) = req.content_type() {
-        match ctype.subtype() {
-            mime::WWW_FORM_URLENCODED | mime::FORM_DATA if metadata.has_body_required() => {
-                req.form_data().await?;
-            }
-            mime::JSON if metadata.has_body_required() => {
-                req.payload().await?;
-            }
-            _ => {}
+    if metadata.has_body_required()
+        && let Some(ctype) = req.content_type()
+    {
+        if is_form_content_type(&ctype) {
+            req.form_data().await?;
+        } else if is_json_content_type(&ctype) {
+            req.payload().await?;
         }
     }
     Ok(T::deserialize(RequestDeserializer::new(
@@ -106,6 +105,25 @@ impl Payload<'_> {
     pub(crate) fn is_json_map(&self) -> bool {
         matches!(*self, Self::JsonMap(_))
     }
+}
+
+fn body_field_count(metadata: &Metadata) -> usize {
+    metadata
+        .fields
+        .iter()
+        .map(|field| {
+            if field.flatten {
+                field.metadata.map_or(0, body_field_count)
+            } else {
+                let sources = if !field.sources.is_empty() {
+                    &field.sources
+                } else {
+                    &metadata.default_sources
+                };
+                usize::from(sources.iter().any(|source| source.from == SourceFrom::Body))
+            }
+        })
+        .sum()
 }
 
 // Use raw separators to retain escaped commas/pipes inside elements, while
@@ -189,27 +207,21 @@ impl<'de> RequestDeserializer<'de> {
         if metadata.has_body_required()
             && let Some(ctype) = request.content_type()
         {
-            match ctype.subtype() {
-                mime::WWW_FORM_URLENCODED | mime::FORM_DATA => {
-                    payload = request.form_data.get().map(Payload::FormData);
-                }
-                mime::JSON => {
-                    if let Some(data) = request.payload.get()
-                        && !data.is_empty()
-                    {
-                        // https://github.com/serde-rs/json/issues/903
-                        payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(
-                            data,
-                        ) {
-                            Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
-                            Err(e) => {
-                                tracing::warn!(error = ?e, "`RequestDeserializer` serde parse json payload failed");
-                                Some(Payload::JsonStr(std::str::from_utf8(data)?))
-                            }
-                        };
+            if is_form_content_type(&ctype) {
+                payload = request.form_data.get().map(Payload::FormData);
+            } else if is_json_content_type(&ctype)
+                && let Some(data) = request.payload.get()
+                && !data.is_empty()
+            {
+                // https://github.com/serde-rs/json/issues/903
+                payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(data) {
+                    Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
+                    Err(e) => {
+                        tracing::debug!(error = ?e, "`RequestDeserializer` json payload is not a map");
+                        let raw = serde_json::from_slice::<&RawValue>(data)?;
+                        Some(Payload::JsonStr(raw.get()))
                     }
-                }
-                _ => {}
+                };
             }
         }
         Ok(RequestDeserializer {
@@ -542,6 +554,11 @@ impl<'de> RequestDeserializer<'de> {
                                         }
                                     }
                                     Payload::JsonStr(value) => {
+                                        if body_field_count(self.metadata) > 1 {
+                                            return Err(ValError::custom(
+                                                "non-object JSON payload cannot populate multiple body fields",
+                                            ));
+                                        }
                                         self.field_str_value = Some(Cow::Borrowed(*value));
                                         self.field_source = Some(source);
                                         return Ok(true);

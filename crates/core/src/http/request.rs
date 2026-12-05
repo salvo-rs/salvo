@@ -1706,7 +1706,7 @@ impl Request {
         T: Deserialize<'de>,
     {
         if let Some(ctype) = self.content_type()
-            && ctype.subtype() == mime::JSON
+            && is_json_content_type(&ctype)
         {
             self.payload_with_max_size(max_size)
                 .await
@@ -1799,7 +1799,7 @@ impl Request {
                     self.form_data_max_size(max_size).await?.fields.iter_all(),
                 )
                 .map_err(ParseError::Deserialize);
-            } else if ctype.subtype() == mime::JSON {
+            } else if is_json_content_type(&ctype) {
                 return self.payload_with_max_size(max_size).await.and_then(|body| {
                     serde_json::from_slice::<T>(body).map_err(ParseError::SerdeJson)
                 });
@@ -1838,7 +1838,12 @@ impl BodyReadFailure {
 /// [`FormData`] reader keys off the multipart boundary). Keeping the predicate in
 /// one place ensures `form_data*`, `parse_form` and `parse_body*` agree on what is
 /// accepted instead of diverging on exotic `multipart/*` subtypes.
-fn is_form_content_type(ctype: &Mime) -> bool {
+pub(crate) fn is_json_content_type(ctype: &Mime) -> bool {
+    ctype.type_() == mime::APPLICATION
+        && (ctype.subtype() == mime::JSON || ctype.suffix() == Some(mime::JSON))
+}
+
+pub(crate) fn is_form_content_type(ctype: &Mime) -> bool {
     ctype.subtype() == mime::WWW_FORM_URLENCODED || ctype.type_() == mime::MULTIPART
 }
 
