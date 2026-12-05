@@ -94,12 +94,8 @@ where
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
         let mut responses = Self::to_responses(components);
-        if let (Some(crate::RefOr::Type(existing)), Some(crate::RefOr::Type(incoming))) = (
-            operation.responses.get_mut("default"),
-            responses.get_mut("default"),
-        ) {
-            existing.contents.append(&mut incoming.contents);
-            responses.remove("default");
+        if let Some(problem_default) = responses.remove("default") {
+            operation.record_problem_response(problem_default);
         }
         operation.responses.append(&mut responses);
     }
@@ -270,20 +266,30 @@ where
     fn register(components: &mut Components, operation: &mut Operation) {
         let mut inner = Operation::new();
         T::register(components, &mut inner);
+        if let Some(tuple_from_inner) = inner.status_tuple_response.tuple.take() {
+            operation.record_tuple_response(tuple_from_inner);
+        }
+        #[cfg(feature = "rfc9457")]
+        if let Some(problem_from_inner) = inner.status_tuple_response.problem.take() {
+            operation.record_problem_response(problem_from_inner);
+        }
+        let _ = inner.responses.remove("default");
         if let Some(mut response) = inner.responses.remove("200") {
             if let crate::RefOr::Type(res) = &mut response
                 && res.description == "Ok"
             {
                 res.description = "Response".into();
             }
-            operation.status_tuple_response =
-                crate::operation::StatusTupleResponse(Some(response.clone()));
-            operation
-                .responses
-                .entry("default".to_owned())
-                .or_insert(response);
+            operation.record_tuple_response(response);
         }
-        operation.responses.append(&mut inner.responses);
+        for (code, response) in inner.responses {
+            match operation.responses.get_mut(&code) {
+                Some(existing) => crate::operation::merge_into_response(existing, response),
+                None => {
+                    operation.responses.insert(code, response);
+                }
+            }
+        }
     }
 }
 

@@ -37,6 +37,30 @@ async fn create_item_explicit_status(
 }
 
 #[endpoint]
+async fn dual_status_tuples(
+    flag: Option<QueryParam<bool>>,
+) -> Result<(StatusCode, Json<ItemPayload>), (StatusCode, Text<String>)> {
+    if flag.map(|q| q.into_inner()).unwrap_or(false) {
+        Ok((
+            StatusCode::CREATED,
+            Json(ItemPayload {
+                title: "created".into(),
+            }),
+        ))
+    } else {
+        Err((StatusCode::BAD_REQUEST, Text::Plain("bad".into())))
+    }
+}
+
+#[cfg(feature = "rfc9457")]
+#[endpoint(status_codes(201, 400))]
+async fn create_item_or_problem(
+    JsonBody(payload): JsonBody<ItemPayload>,
+) -> Result<(StatusCode, Json<ItemPayload>), salvo_core::http::PlainProblem> {
+    Ok((StatusCode::CREATED, Json(payload)))
+}
+
+#[endpoint]
 async fn maybe_item(payload: Option<JsonBody<ItemPayload>>) -> Option<Text<String>> {
     payload.map(|JsonBody(item)| Text::Plain(item.title))
 }
@@ -70,11 +94,14 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     let router = Router::new()
         .push(Router::with_path("/orgs/{org_id}/items").post(create_item))
         .push(Router::with_path("/items-explicit").post(create_item_explicit_status))
+        .push(Router::with_path("/dual-tuples").get(dual_status_tuples))
         .push(Router::with_path("/maybe").post(maybe_item))
         .push(Router::with_path("/maybe-upload").post(maybe_upload))
         .push(Router::with_path("/bounce").get(bounce))
         .push(Router::with_path("/download").get(download))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
+    #[cfg(feature = "rfc9457")]
+    let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
 
     let doc = OpenApi::new("parity", "1.0.0").merge_router(&router);
     let spec = serde_json::to_value(&doc).unwrap();
@@ -113,6 +140,29 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(explicit_op["responses"]["400"].is_object());
     assert!(explicit_op["responses"].get("default").is_none());
     assert!(explicit_op["responses"].get("200").is_none());
+
+    // `Result<(StatusCode, Json<ItemPayload>), (StatusCode, Text<String>)>` merges
+    // both branches into `default` and combines overlapping `application/json` schemas via `anyOf`.
+    let dual_op = &spec["paths"]["/dual-tuples"]["get"];
+    assert!(dual_op["responses"]["default"]["content"]["text/plain"].is_object());
+    let json_any_of =
+        dual_op["responses"]["default"]["content"]["application/json"]["schema"]["anyOf"]
+            .as_array()
+            .unwrap();
+    assert_eq!(json_any_of.len(), 2);
+
+    #[cfg(feature = "rfc9457")]
+    {
+        let prob_op = &spec["paths"]["/items-problem"]["post"];
+        assert!(prob_op["responses"]["201"]["content"]["application/json"].is_object());
+        assert!(
+            prob_op["responses"]["201"]["content"]
+                .get("application/problem+json")
+                .is_none()
+        );
+        assert!(prob_op["responses"]["400"]["content"]["application/problem+json"].is_object());
+        assert!(prob_op["responses"].get("default").is_none());
+    }
 
     // Option<JsonBody<...>> / Option<FormFile> mark requestBody required=false;
     // Option<Text<String>> registers all Text media types on 200 plus 404.

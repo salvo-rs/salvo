@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::callback::Callback;
 use super::request_body::RequestBody;
 use super::response::{Response, Responses};
+use super::schema::{AnyOf, Schema};
 use super::{Deprecated, ExternalDocs, RefOr, SecurityRequirement, Server};
 use crate::{Parameter, Parameters, PathItemType, PropMap, Servers};
 
@@ -20,13 +21,80 @@ impl PartialEq for AutoOperationId {
     }
 }
 
-/// Nonserialized payload response inferred from `(StatusCode, T)` so explicit
-/// `status_codes(...)` filters can materialize the concrete status key(s) with `T`'s schema.
+/// Nonserialized payload response templates inferred from `(StatusCode, T)` and
+/// `Problem<Extensions>` so multiple branches merge cleanly and explicit
+/// `status_codes(...)` filters preserve both success and problem schemas.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StatusTupleResponse(pub(crate) Option<RefOr<Response>>);
+pub(crate) struct StatusTupleResponse {
+    pub(crate) tuple: Option<RefOr<Response>>,
+    pub(crate) problem: Option<RefOr<Response>>,
+    pub(crate) auto_default: Option<RefOr<Response>>,
+}
 impl PartialEq for StatusTupleResponse {
     fn eq(&self, _: &Self) -> bool {
         true
+    }
+}
+
+fn merge_content_schemas(
+    left: Option<RefOr<Schema>>,
+    right: Option<RefOr<Schema>>,
+) -> Option<RefOr<Schema>> {
+    match (left, right) {
+        (Some(left), Some(right)) if left == right => Some(left),
+        (Some(RefOr::Type(Schema::AnyOf(mut any_of))), Some(right)) => {
+            if !any_of.items.contains(&right) {
+                any_of.items.push(right);
+            }
+            Some(RefOr::Type(Schema::AnyOf(any_of)))
+        }
+        (Some(left), Some(RefOr::Type(Schema::AnyOf(right)))) => {
+            let mut any_of = AnyOf::new().item(left);
+            for item in right.items {
+                if !any_of.items.contains(&item) {
+                    any_of.items.push(item);
+                }
+            }
+            Some(RefOr::Type(Schema::AnyOf(any_of)))
+        }
+        (Some(left), Some(right)) => Some(AnyOf::new().item(left).item(right).into()),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn merge_into_response(target: &mut RefOr<Response>, incoming: RefOr<Response>) {
+    if *target == incoming {
+        return;
+    }
+    if let (RefOr::Type(target_res), RefOr::Type(incoming_res)) = (target, incoming) {
+        if target_res.description != incoming_res.description {
+            target_res.description = "Response".into();
+        }
+        for (media_type, incoming_content) in incoming_res.contents {
+            if let Some(existing_content) = target_res.contents.get_mut(&media_type) {
+                existing_content.schema =
+                    merge_content_schemas(existing_content.schema.take(), incoming_content.schema);
+            } else {
+                target_res.contents.insert(media_type, incoming_content);
+            }
+        }
+        for (name, header) in incoming_res.headers {
+            target_res.headers.entry(name).or_insert(header);
+        }
+        for (name, link) in incoming_res.links {
+            target_res.links.entry(name).or_insert(link);
+        }
+        for (name, ext) in incoming_res.extensions {
+            target_res.extensions.entry(name).or_insert(ext);
+        }
+    }
+}
+
+fn merge_response_slot(slot: &mut Option<RefOr<Response>>, incoming: RefOr<Response>) {
+    match slot {
+        Some(existing) => merge_into_response(existing, incoming),
+        None => *slot = Some(incoming),
     }
 }
 
@@ -275,11 +343,45 @@ impl Operation {
         self.operation_id = Some(operation_id);
     }
 
+    pub(crate) fn record_tuple_response(&mut self, response: RefOr<Response>) {
+        merge_response_slot(&mut self.status_tuple_response.tuple, response.clone());
+        self.merge_auto_default_response(response);
+    }
+
+    #[cfg(feature = "rfc9457")]
+    pub(crate) fn record_problem_response(&mut self, response: RefOr<Response>) {
+        merge_response_slot(&mut self.status_tuple_response.problem, response.clone());
+        self.merge_auto_default_response(response);
+    }
+
+    fn merge_auto_default_response(&mut self, response: RefOr<Response>) {
+        let can_track_auto = match (
+            self.responses.get("default"),
+            &self.status_tuple_response.auto_default,
+        ) {
+            (None, _) => true,
+            (Some(current), Some(prev)) => current == prev,
+            (Some(_), None) => false,
+        };
+        match self.responses.get_mut("default") {
+            Some(existing) => merge_into_response(existing, response),
+            None => {
+                self.responses.insert("default", response);
+            }
+        }
+        if can_track_auto {
+            self.status_tuple_response.auto_default = self.responses.get("default").cloned();
+        }
+    }
+
     #[doc(hidden)]
     pub fn retain_status_codes(&mut self, status_codes: &[salvo_core::http::StatusCode]) {
         if status_codes.is_empty() {
             return;
         }
+        let default_is_auto = self.status_tuple_response.auto_default.is_some()
+            && self.responses.get("default") == self.status_tuple_response.auto_default.as_ref();
+
         self.responses.retain(|k, _| {
             if let Ok(code) = k.parse::<salvo_core::http::StatusCode>() {
                 status_codes.contains(&code)
@@ -287,11 +389,33 @@ impl Operation {
                 true
             }
         });
-        if let Some(template) = self.status_tuple_response.0.take() {
-            let mut materialized = false;
+
+        let tuple_template = self.status_tuple_response.tuple.take();
+        let problem_template = self.status_tuple_response.problem.take();
+        self.status_tuple_response.auto_default = None;
+
+        if tuple_template.is_some() || problem_template.is_some() {
+            let mut tuple_materialized = false;
+            let mut problem_materialized = false;
             for code in status_codes {
-                if !self.responses.contains_key(code.as_str()) {
-                    let mut entry = template.clone();
+                let is_err = code.is_client_error() || code.is_server_error();
+                if let Some(existing) = self.responses.get_mut(code.as_str()) {
+                    if is_err && let Some(prob) = &problem_template {
+                        merge_into_response(existing, prob.clone());
+                        problem_materialized = true;
+                    }
+                    continue;
+                }
+                let mut entry: Option<RefOr<Response>> = None;
+                if let Some(template) = &tuple_template {
+                    merge_response_slot(&mut entry, template.clone());
+                    tuple_materialized = true;
+                }
+                if is_err && let Some(prob) = &problem_template {
+                    merge_response_slot(&mut entry, prob.clone());
+                    problem_materialized = true;
+                }
+                if let Some(mut entry) = entry {
                     if let RefOr::Type(res) = &mut entry
                         && res.description == "Response"
                         && let Some(reason) = code.canonical_reason()
@@ -299,11 +423,26 @@ impl Operation {
                         res.description = reason.into();
                     }
                     self.responses.insert(code.as_str(), entry);
-                    materialized = true;
                 }
             }
-            if materialized && self.responses.get("default") == Some(&template) {
-                self.responses.remove("default");
+            if default_is_auto {
+                let keep_tuple = tuple_template.filter(|_| !tuple_materialized);
+                let keep_problem = problem_template.filter(|_| !problem_materialized);
+                let mut remaining: Option<RefOr<Response>> = None;
+                if let Some(t) = keep_tuple {
+                    merge_response_slot(&mut remaining, t);
+                }
+                if let Some(p) = keep_problem {
+                    merge_response_slot(&mut remaining, p);
+                }
+                match remaining {
+                    Some(rem) => {
+                        self.responses.insert("default", rem);
+                    }
+                    None => {
+                        self.responses.remove("default");
+                    }
+                }
             }
         }
     }
