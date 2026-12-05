@@ -159,6 +159,10 @@ impl<'a> PathState<'a> {
         self.valid_path
     }
 
+    pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
+        normalize_request_path(path)
+    }
+
     #[inline]
     #[must_use]
     pub fn pick(&self) -> Option<&str> {
@@ -364,6 +368,54 @@ fn parse_path_parts(path: &str) -> (Vec<PathPart>, bool) {
         }
     }
     (parts, valid_path)
+}
+
+pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
+    if path == "*" {
+        return Some(Cow::Borrowed("*"));
+    }
+    if path == "/" {
+        return Some(Cow::Borrowed("/"));
+    }
+    if path.starts_with('/')
+        && !path.ends_with('/')
+        && !path
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'%' | b'\\' | b'\0'))
+        && path[1..]
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    {
+        return Some(Cow::Borrowed(path));
+    }
+
+    let (parts, valid_path) = parse_path_parts(path);
+    if !valid_path {
+        return None;
+    }
+    if parts.is_empty() {
+        return Some(Cow::Borrowed("/"));
+    }
+
+    let cap = parts.iter().map(|part| part.len(path) + 1).sum::<usize>();
+    let mut normalized = String::with_capacity(cap);
+    for part in &parts {
+        normalized.push('/');
+        let seg = part.as_str(path);
+        if seg.contains('/') {
+            for ch in seg.chars() {
+                if ch == '/' {
+                    normalized.push_str("%2F");
+                } else {
+                    normalized.push(ch);
+                }
+            }
+        } else {
+            normalized.push_str(seg);
+        }
+    }
+    Some(Cow::Owned(normalized))
 }
 
 #[cfg(test)]
@@ -616,5 +668,38 @@ mod tests {
             PathState::from_borrowed_path(user),
             PathState::from_borrowed_path("%E7%94%A8%E6%88%B7")
         );
+    }
+
+    #[test]
+    fn normalize_request_path_matches_router_segment_semantics() {
+        use super::normalize_request_path;
+
+        assert!(matches!(
+            normalize_request_path("/api/v1/.well-known/jwks.json"),
+            Some(Cow::Borrowed("/api/v1/.well-known/jwks.json"))
+        ));
+        assert_eq!(normalize_request_path("/").as_deref(), Some("/"));
+        assert_eq!(normalize_request_path("///").as_deref(), Some("/"));
+        assert_eq!(normalize_request_path("*").as_deref(), Some("*"));
+        assert_eq!(
+            normalize_request_path("/public/%2e%2e/admin/users").as_deref(),
+            Some("/admin/users")
+        );
+        assert_eq!(
+            normalize_request_path("//admin///").as_deref(),
+            Some("/admin")
+        );
+        assert_eq!(
+            normalize_request_path("/%61%64%6d%69%6e").as_deref(),
+            Some("/admin")
+        );
+        // Intra-segment `%2F` stays a single segment rather than becoming `/public/...`.
+        assert_eq!(
+            normalize_request_path("/public%2F..%2Fadmin").as_deref(),
+            Some("/public%2F..%2Fadmin")
+        );
+        assert_eq!(normalize_request_path("/foo\\bar"), None);
+        assert_eq!(normalize_request_path("/foo%00bar"), None);
+        assert_eq!(normalize_request_path("/%ff"), None);
     }
 }

@@ -1,4 +1,10 @@
 on:
+  pull_request:
+    paths:
+      - '**.rs'
+      - '**/Cargo.toml'
+      - 'rustfmt.toml'
+      - '.github/workflows/format.yml'
   push:
     branches:
       - '*'

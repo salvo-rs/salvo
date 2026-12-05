@@ -229,6 +229,13 @@ pub trait Handler: Send + Sync + 'static {
     /// Hoop this handler with middleware.
     ///
     /// This middleware is only effective when the filter returns `true`.
+    ///
+    /// # Security
+    ///
+    /// When filtering by path for authentication or access control, inspect
+    /// [`Request::normalized_path`] rather than raw `req.uri().path()` so
+    /// percent-encoded dot-segments (such as `/public/%2e%2e/admin`) match the
+    /// same target path that [`Router`](crate::routing::Router) dispatches.
     #[inline]
     fn hoop_when<H, F>(self, hoop: H, filter: F) -> HoopedHandler
     where
@@ -346,6 +353,15 @@ where
 /// `Skipper` is used to check if the request should be skipped.
 ///
 /// `Skipper` is used in many middlewares.
+///
+/// # Security
+///
+/// Avoid matching raw `req.uri().path()` prefixes when skipping authentication,
+/// CSRF, or rate-limiting middleware: [`Router`](crate::routing::Router) decodes
+/// percent-encoded segments and resolves `..` dot-segments during dispatch, so a
+/// request like `/public/%2e%2e/admin` has raw path `/public/%2e%2e/admin` while
+/// routing to `/admin`. Use [`Request::normalized_path`] instead (returning
+/// `false` when `normalized_path()` is `None`).
 pub trait Skipper: Send + Sync + 'static {
     /// Check if the request should be skipped.
     fn skipped(&self, req: &mut Request, depot: &Depot) -> bool;

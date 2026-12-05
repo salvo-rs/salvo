@@ -9,6 +9,42 @@ use salvo_jwt_auth::oidc::CachePolicy;
 use serde_json::json;
 
 const MAX_INPUT: usize = 8192;
+
+pub fn path_filter(data: &[u8]) {
+    use salvo_core::routing::{PathFilter, PathState};
+
+    if data.len() > 2048 {
+        return;
+    }
+
+    let midpoint = data.len() / 2;
+    let pattern = String::from_utf8_lossy(&data[..midpoint]);
+    let request_path = crate::raw_uri_path(&data[midpoint..], 256);
+
+    let filter = PathFilter::new(pattern.as_ref());
+    let _ = PathFilter::try_new(pattern.as_ref());
+
+    let mut state = PathState::from_borrowed_path(&request_path);
+    let _ = filter.detect(&mut state);
+
+    if let Ok(uri) = request_path.parse::<salvo_core::http::uri::Uri>() {
+        let mut req = Request::new();
+        req.set_uri(uri);
+        if let Some(normalized) = req.normalized_path()
+            && normalized != "*"
+        {
+            assert!(normalized.starts_with('/'));
+            if normalized.len() > 1 {
+                assert!(!normalized.ends_with('/'));
+                for seg in normalized[1..].split('/') {
+                    assert!(!seg.is_empty());
+                    assert_ne!(seg, ".");
+                    assert_ne!(seg, "..");
+                }
+            }
+        }
+    }
+}
 fn run(future: impl Future<Output = ()>) {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME
@@ -333,7 +369,8 @@ pub fn tus_state(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const TARGETS: [(&str, fn(&[u8])); 5] = [
+    const TARGETS: [(&str, fn(&[u8])); 6] = [
+        ("path_filter", path_filter),
         ("cache_control", cache_control),
         ("openapi_roundtrip", openapi_roundtrip),
         ("conditional_headers", conditional_headers),
@@ -375,6 +412,9 @@ mod tests {
             openapi_roundtrip(&data);
             multipart(&data);
             tus_state(&data);
+            path_filter(&data);
         }
+        path_filter(b"/articles/{id}/%2e%2e/%e7%94%a8%e6%88%b7%2fadmin");
+        path_filter(b"/{name}.{ext}//foo\\bar%00");
     }
 }

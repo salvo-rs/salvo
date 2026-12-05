@@ -69,6 +69,18 @@ pub fn safe_route_path(bytes: &[u8], max_len: usize) -> String {
     safe_uri_path(bytes, max_len)
 }
 
+/// Converts arbitrary fuzzer bytes into a raw request path that preserves
+/// percent-escapes, dot-segments, backslashes, NULs, and multi-byte UTF-8.
+pub fn raw_uri_path(bytes: &[u8], max_len: usize) -> String {
+    let slice = &bytes[..bytes.len().min(max_len)];
+    let lossy = String::from_utf8_lossy(slice);
+    if lossy.starts_with('/') || lossy == "*" {
+        lossy.into_owned()
+    } else {
+        format!("/{lossy}")
+    }
+}
+
 pub fn non_empty_token(bytes: &[u8], fallback: &str, max_len: usize) -> String {
     let token = safe_token(bytes, max_len);
     if token.is_empty() {
