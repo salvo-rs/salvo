@@ -408,7 +408,15 @@ where
         if !flash.is_empty() {
             self.store.save_flash(req, depot, res, flash).await;
         } else if has_incoming {
-            self.store.clear_flash(req, depot, res).await;
+            let preserve_unread = matches!(
+                req.method(),
+                &salvo_core::http::Method::HEAD | &salvo_core::http::Method::OPTIONS
+            ) || res
+                .status_code
+                .is_some_and(|status| status.is_redirection());
+            if !preserve_unread {
+                self.store.clear_flash(req, depot, res).await;
+            }
         }
     }
 }
@@ -829,5 +837,49 @@ mod tests {
         assert!(body.contains("error msg"));
         assert!(!body.contains("debug msg"));
         assert!(!body.contains("info msg"));
+    }
+
+    #[cfg(feature = "cookie-store")]
+    #[tokio::test]
+    async fn flash_survives_intermediate_redirects_and_head_requests() {
+        #[handler]
+        async fn bounce(res: &mut Response) {
+            res.render(Redirect::temporary("/get"));
+        }
+
+        let router = Router::new()
+            .hoop(CookieStore::new().into_handler())
+            .push(Router::with_path("set").get(set_flash))
+            .push(Router::with_path("bounce").get(bounce))
+            .push(Router::with_path("get").get(get_flash));
+        let service = Service::new(router);
+
+        let set_res = TestClient::get("http://127.0.0.1:8698/set")
+            .send(&service)
+            .await;
+        let cookie = set_res.headers().get(SET_COOKIE).unwrap().clone();
+
+        // Intermediate 3xx redirect without new outgoing flash must not clear the flash cookie.
+        let bounce_res = TestClient::get("http://127.0.0.1:8698/bounce")
+            .add_header(COOKIE, &cookie, true)
+            .send(&service)
+            .await;
+        assert_eq!(bounce_res.status_code, Some(StatusCode::TEMPORARY_REDIRECT));
+        assert!(bounce_res.headers().get(SET_COOKIE).is_none());
+
+        // HEAD probe must also preserve the flash message for the real GET.
+        let head_res = TestClient::head("http://127.0.0.1:8698/get")
+            .add_header(COOKIE, &cookie, true)
+            .send(&service)
+            .await;
+        assert!(head_res.headers().get(SET_COOKIE).is_none());
+
+        // Following GET renders and clears the flash message.
+        let mut get_res = TestClient::get("http://127.0.0.1:8698/get")
+            .add_header(COOKIE, &cookie, true)
+            .send(&service)
+            .await;
+        assert!(get_res.take_string().await.unwrap().contains("Hey there!"));
+        assert!(get_res.headers().get(SET_COOKIE).is_some());
     }
 }

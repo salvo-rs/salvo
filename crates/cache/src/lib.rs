@@ -781,7 +781,7 @@ fn cached_response(
     let body = match TryInto::<CachedBody>::try_into(&res.body) {
         Ok(body) => body,
         Err(e) => {
-            tracing::error!(error = ?e, "cache failed");
+            tracing::debug!(error = ?e, "skipping unbuffered response body in cache");
             return None;
         }
     };

@@ -12,6 +12,9 @@ use moka::notification::RemovalCause;
 
 use super::{CacheStore, CachedEntry};
 
+/// Default maximum entry capacity for [`MokaStore::builder`].
+const DEFAULT_MAX_CAPACITY: u64 = 10_000;
+
 /// A builder for [`MokaStore`].
 pub struct Builder<K> {
     inner: MokaCacheBuilder<K, CachedEntry, MokaCache<K, CachedEntry>>,
@@ -144,9 +147,13 @@ where
     }
 
     /// Returns a [`Builder`], which can build a `MokaStore`.
-    #[must_use] pub fn builder() -> Builder<K> {
+    ///
+    /// Defaults to a maximum capacity of `10,000` entries so an unconfigured
+    /// builder remains bounded; call [`Builder::max_capacity`] to customize it.
+    #[must_use]
+    pub fn builder() -> Builder<K> {
         Builder {
-            inner: MokaCache::builder(),
+            inner: MokaCache::builder().max_capacity(DEFAULT_MAX_CAPACITY),
         }
     }
 }
