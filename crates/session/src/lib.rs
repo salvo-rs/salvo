@@ -542,7 +542,11 @@ where
     }
 
     async fn load_from_request(&self, req: &Request) -> saysion::Result<Option<Session>> {
-        if !req.headers().contains_key(salvo_core::http::header::COOKIE) {
+        let has_delta = req
+            .cookies()
+            .delta()
+            .any(|cookie| cookie.name() == self.cookie_name);
+        if has_delta || !req.headers().contains_key(salvo_core::http::header::COOKIE) {
             let cookie_value = req
                 .cookies()
                 .get(&self.cookie_name)
@@ -550,8 +554,8 @@ where
             return self.load(cookie_value).await;
         }
 
-        let mut signature_checks = 0usize;
-        let mut store_loads = 0usize;
+        let mut candidates = Vec::new();
+        let mut last_header_value: Option<String> = None;
         for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
             let Ok(header) = header.to_str() else {
                 continue;
@@ -565,30 +569,34 @@ where
                 if cookie.name() != self.cookie_name {
                     continue;
                 }
-                let raw_value = cookie.value();
-                let decoded_storage;
-                let candidate_value = if raw_value.contains('%') {
-                    let Ok(decoded) = Cookie::parse_encoded(format!("v={raw_value}")) else {
-                        continue;
-                    };
-                    decoded_storage = decoded;
-                    decoded_storage.value()
-                } else {
-                    raw_value
+                let Some(decoded_value) = decode_cookie_value(cookie.value()) else {
+                    continue;
                 };
-
-                signature_checks += 1;
-                if let Ok(verified) = self.verify_signature(candidate_value) {
-                    store_loads += 1;
-                    if let Some(session) = self.load(Some(verified)).await? {
-                        return Ok(Some(session));
-                    }
-                    if store_loads >= MAX_STORE_LOADS {
-                        return Ok(None);
-                    }
+                if candidates.len() < MAX_SIGNATURE_CHECKS {
+                    candidates.push(decoded_value.clone());
                 }
-                if signature_checks >= MAX_SIGNATURE_CHECKS {
-                    return Ok(None);
+                last_header_value = Some(decoded_value);
+            }
+        }
+
+        // Respect upstream middleware edits to `req.cookies_mut()` (such as clearing
+        // the jar or replacing the original cookie) whenever the jar diverges from
+        // the parsed wire `Cookie` header state.
+        let jar_value = req.cookies().get(&self.cookie_name).map(Cookie::value);
+        if jar_value != last_header_value.as_deref() {
+            let cookie_value = jar_value.and_then(|val| self.verify_signature(val).ok());
+            return self.load(cookie_value).await;
+        }
+
+        let mut store_loads = 0usize;
+        for candidate in candidates {
+            if let Ok(verified) = self.verify_signature(&candidate) {
+                store_loads += 1;
+                if let Some(session) = self.load(Some(verified)).await? {
+                    return Ok(Some(session));
+                }
+                if store_loads >= MAX_STORE_LOADS {
+                    break;
                 }
             }
         }
@@ -717,6 +725,31 @@ where
         new_value.push_str(cookie.value());
         cookie.set_value(new_value);
     }
+}
+
+fn decode_cookie_value(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return Some(value.to_owned());
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -1584,5 +1617,105 @@ mod tests {
             "replaced pre-login session must be destroyed from the store"
         );
         assert_eq!(store.count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_cookie_jar_edits_override_raw_cookie_header() {
+        #[handler]
+        async fn whoami(depot: &mut Depot) -> String {
+            depot
+                .session()
+                .and_then(|session| session.get::<String>("user"))
+                .unwrap_or_else(|| "anonymous".to_owned())
+        }
+
+        #[handler]
+        async fn remove_cookie_hoop(req: &mut Request) {
+            req.cookies_mut().remove(Cookie::from("salvo.session.id"));
+        }
+
+        #[handler]
+        async fn clear_jar_hoop(req: &mut Request) {
+            *req.cookies_mut() = cookie::CookieJar::new();
+        }
+
+        struct ReplaceCookieHoop {
+            replacement: Cookie<'static>,
+        }
+
+        #[async_trait]
+        impl Handler for ReplaceCookieHoop {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                _res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                req.cookies_mut().add(self.replacement.clone());
+            }
+        }
+
+        let store = MemoryStore::new();
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let make_handler = || {
+            SessionHandler::builder(store.clone(), secret)
+                .build()
+                .unwrap()
+        };
+        let handler = make_handler();
+
+        let mut alice = Session::new();
+        alice.insert("user", "alice").unwrap();
+        let alice_raw = store.store_session(alice).await.unwrap().unwrap();
+        let alice_cookie = handler.build_cookie(false, alice_raw);
+
+        let mut bob = Session::new();
+        bob.insert("user", "bob").unwrap();
+        let bob_raw = store.store_session(bob).await.unwrap().unwrap();
+        let bob_cookie = handler.build_cookie(false, bob_raw);
+
+        let header_val = format!("{}={}", alice_cookie.name(), alice_cookie.value());
+
+        // 1. Upstream `remove` suppresses loading from the raw Cookie header.
+        let remove_service = Service::new(
+            Router::new()
+                .hoop(remove_cookie_hoop)
+                .hoop(make_handler())
+                .get(whoami),
+        );
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(COOKIE, header_val.clone(), true)
+            .send(&remove_service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "anonymous");
+
+        // 2. Upstream jar reset (`CookieJar::new()`) also suppresses raw header loading.
+        let clear_service = Service::new(
+            Router::new()
+                .hoop(clear_jar_hoop)
+                .hoop(make_handler())
+                .get(whoami),
+        );
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(COOKIE, header_val.clone(), true)
+            .send(&clear_service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "anonymous");
+
+        // 3. Upstream `add` replaces the raw header cookie with the new cookie value.
+        let replace_service = Service::new(
+            Router::new()
+                .hoop(ReplaceCookieHoop {
+                    replacement: Cookie::new("salvo.session.id", bob_cookie.value().to_owned()),
+                })
+                .hoop(handler)
+                .get(whoami),
+        );
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(COOKIE, header_val, true)
+            .send(&replace_service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "bob");
     }
 }
