@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::stream::{Stream, TryStreamExt};
 use mime::Mime;
 use multimap::MultiMap;
-use multra::{Field, Multipart};
+use multra::{Constraints, Field, Multipart};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use tempfile::Builder;
@@ -170,14 +170,13 @@ impl FormData {
                 else {
                     return Err(ParseError::InvalidContentType);
                 };
-                let mut multipart = Multipart::new(body, boundary);
-                let mut parts = 0;
+                let mut multipart = Multipart::with_constraints(
+                    body,
+                    boundary,
+                    Constraints::new().max_fields(limits.max_parts),
+                );
                 let mut files = 0;
                 while let Some(mut field) = multipart.next_field().await? {
-                    if parts >= limits.max_parts {
-                        return Err(ParseError::PayloadTooLarge);
-                    }
-                    parts += 1;
                     if field.file_name().is_some() {
                         if files >= limits.max_files {
                             return Err(ParseError::PayloadTooLarge);
@@ -933,5 +932,59 @@ mod tests {
         );
         release.send(()).unwrap();
         wait_until(|| std::fs::read_dir(root.path()).unwrap().next().is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn multipart_preamble_padding_and_early_part_count_limits_return_413() {
+        use futures_util::StreamExt;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=b".parse().unwrap(),
+        );
+
+        let oversized_preamble = vec![b'p'; 40 * 1024];
+        let err = FormData::read(
+            &headers,
+            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from(
+                oversized_preamble,
+            ))]),
+            FormLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ParseError::PayloadTooLarge));
+
+        let mut oversized_padding = b"--b".to_vec();
+        oversized_padding.resize(oversized_padding.len() + 9 * 1024, b' ');
+        let err = FormData::read(
+            &headers,
+            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from(
+                oversized_padding,
+            ))]),
+            FormLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ParseError::PayloadTooLarge));
+
+        let excess_part_before_headers =
+            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n--b\r\n",
+            ))])
+            .chain(futures_util::stream::pending());
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            FormData::read(
+                &headers,
+                excess_part_before_headers,
+                FormLimits::new().max_parts(1),
+            ),
+        )
+        .await
+        .expect("max_parts must reject the second part before waiting for its headers")
+        .unwrap_err();
+        assert!(matches!(err, ParseError::PayloadTooLarge));
     }
 }

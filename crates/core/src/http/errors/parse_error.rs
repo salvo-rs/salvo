@@ -111,7 +111,10 @@ impl From<multra::Error> for ParseError {
                     Some(
                         multra::Error::FieldSizeExceeded { .. }
                             | multra::Error::StreamSizeExceeded { .. }
+                            | multra::Error::PreambleSizeExceeded { .. }
                             | multra::Error::HeadersSizeExceeded { .. }
+                            | multra::Error::BoundaryPaddingSizeExceeded { .. }
+                            | multra::Error::FieldCountExceeded { .. }
                     )
                 )
             {
@@ -165,7 +168,10 @@ mod tests {
                 field_name: None,
             },
             multra::Error::StreamSizeExceeded { limit: 1 },
+            multra::Error::PreambleSizeExceeded { limit: 1 },
             multra::Error::HeadersSizeExceeded { limit: 1 },
+            multra::Error::BoundaryPaddingSizeExceeded { limit: 1 },
+            multra::Error::FieldCountExceeded { limit: 1 },
         ] {
             assert!(matches!(
                 ParseError::from(error),
