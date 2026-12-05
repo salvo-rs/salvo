@@ -87,3 +87,17 @@ path = "fuzz_targets/tus_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "http_range"
+path = "fuzz_targets/http_range.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flat_parser"
+path = "fuzz_targets/flat_parser.rs"
+test = false
+doc = false
+bench = false

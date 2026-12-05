@@ -320,6 +320,17 @@ impl TusOptions {
         req: &mut Request,
         upload_id: &str,
     ) -> Result<String, TusError> {
+        self.generate_upload_url_with_trusted_hops(req, upload_id, None)
+    }
+
+    /// Generates the upload URL returned in the `Location` header, selecting forwarded
+    /// header entries according to `trusted_proxy_hops` when provided.
+    pub fn generate_upload_url_with_trusted_hops(
+        &self,
+        req: &mut Request,
+        upload_id: &str,
+        trusted_proxy_hops: Option<usize>,
+    ) -> Result<String, TusError> {
         let normalized_path = crate::utils::normalize_path(&self.path);
         let path = if normalized_path == "/" {
             ""
@@ -330,6 +341,7 @@ impl TusOptions {
         let HostProto { proto, host } = Self::extract_host_and_proto(
             req.headers(),
             self.respect_forwarded_headers,
+            trusted_proxy_hops,
             HostProto {
                 proto: req.scheme().as_str(),
                 // HTTP/1 absolute-form and HTTP/2-3 :authority both override
@@ -383,31 +395,27 @@ impl TusOptions {
     fn extract_host_and_proto<'a>(
         headers: &'a HeaderMap,
         respect_forwarded_headers: bool,
+        trusted_proxy_hops: Option<usize>,
         defaults: HostProto<'a>,
     ) -> HostProto<'a> {
-        let first = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.split(',').next().unwrap_or(v).trim())
-        };
         let direct_host = defaults.host;
-        if !respect_forwarded_headers {
+        if !respect_forwarded_headers || trusted_proxy_hops == Some(0) {
             return HostProto {
                 host: direct_host,
                 proto: defaults.proto,
             };
         }
-        let forwarded = headers.get("forwarded").and_then(|v| v.to_str().ok());
-        let host = forwarded
-            .and_then(|v| parse_forwarded_param(v, "host"))
-            .or_else(|| first("x-forwarded-host"))
+        let select_header = |name: &str| select_forwarded_item(headers, name, trusted_proxy_hops);
+        let forwarded_entry = select_forwarded_item(headers, "forwarded", trusted_proxy_hops);
+        let host = forwarded_entry
+            .and_then(|entry| parse_forwarded_entry_param(entry, "host"))
+            .or_else(|| select_header("x-forwarded-host"))
             .unwrap_or(direct_host);
-        let proto = forwarded
-            .and_then(|v| parse_forwarded_param(v, "proto"))
-            .or_else(|| first("x-forwarded-proto"))
+        let proto = forwarded_entry
+            .and_then(|entry| parse_forwarded_entry_param(entry, "proto"))
+            .or_else(|| select_header("x-forwarded-proto"))
             .or_else(|| {
-                first("x-forwarded-ssl")
+                select_header("x-forwarded-ssl")
                     .filter(|v| v.eq_ignore_ascii_case("on"))
                     .map(|_| "https")
             })
@@ -446,26 +454,53 @@ impl Default for TusOptions {
     }
 }
 
-/// Parse a param in "Forwarded" header.
-/// Example:
-/// Forwarded: for=192.0.2.43; proto=https; host=example.com
-fn parse_forwarded_param<'a>(forwarded: &'a str, key: &str) -> Option<&'a str> {
-    // Forwarded header can contain multiple entries separated by comma:
-    // Forwarded: for=...;proto=https;host=a, for=...;proto=http;host=b
-    // We choose the first entry for simplicity, consistent with common behavior.
-    let first = forwarded.split(',').next()?.trim();
+fn select_forwarded_item<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+    trusted_proxy_hops: Option<usize>,
+) -> Option<&'a str> {
+    match trusted_proxy_hops {
+        None => headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').next().unwrap_or(v).trim())
+            .filter(|v| !v.is_empty()),
+        Some(0) => None,
+        Some(hops) => {
+            let items: Vec<&'a str> = headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect();
+            items.len().checked_sub(hops).map(|idx| items[idx])
+        }
+    }
+}
 
-    for part in first.split(';') {
+fn parse_forwarded_entry_param<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+    for part in entry.split(';') {
         let part = part.trim();
         let (k, v) = part.split_once('=')?;
         if k.trim().eq_ignore_ascii_case(key) {
-            let v = v.trim().trim_matches('"'); // Forwarded allows quoted-string
+            let v = v.trim().trim_matches('"');
             if !v.is_empty() {
                 return Some(v);
             }
         }
     }
     None
+}
+
+/// Parse a param in "Forwarded" header.
+/// Example:
+/// Forwarded: for=192.0.2.43; proto=https; host=example.com
+#[cfg(test)]
+fn parse_forwarded_param<'a>(forwarded: &'a str, key: &str) -> Option<&'a str> {
+    let first = forwarded.split(',').next()?.trim();
+    parse_forwarded_entry_param(first, key)
 }
 
 #[cfg(test)]
@@ -719,6 +754,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -739,6 +775,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -759,6 +796,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -780,6 +818,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -801,6 +840,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -823,6 +863,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -842,6 +883,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -865,6 +907,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             false,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -888,6 +931,7 @@ mod tests {
         let result = TusOptions::extract_host_and_proto(
             &headers,
             true,
+            None,
             HostProto {
                 proto: "http",
                 host: headers
@@ -897,6 +941,27 @@ mod tests {
             },
         );
         assert_eq!(result.host, "forwarded.com");
+    }
+
+    #[test]
+    fn test_extract_host_and_proto_trusted_proxy_hops_rejects_short_chain() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "direct.internal".parse().unwrap());
+        headers.insert("x-forwarded-host", "spoofed.example".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+
+        // Fewer entries than `trusted_proxy_hops` must not clamp to index 0.
+        let short = TusOptions::extract_host_and_proto(
+            &headers,
+            true,
+            Some(2),
+            HostProto {
+                proto: "http",
+                host: "direct.internal",
+            },
+        );
+        assert_eq!(short.host, "direct.internal");
+        assert_eq!(short.proto, "http");
     }
 
     #[test]
