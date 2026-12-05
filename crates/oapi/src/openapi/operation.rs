@@ -20,6 +20,16 @@ impl PartialEq for AutoOperationId {
     }
 }
 
+/// Nonserialized payload response inferred from `(StatusCode, T)` so explicit
+/// `status_codes(...)` filters can materialize the concrete status key(s) with `T`'s schema.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatusTupleResponse(pub(crate) Option<RefOr<Response>>);
+impl PartialEq for StatusTupleResponse {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Collection for save [`Operation`]s.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct Operations(pub PropMap<PathItemType, Operation>);
@@ -144,6 +154,9 @@ pub struct Operation {
     #[serde(skip)]
     pub(crate) auto_operation_id: AutoOperationId,
 
+    #[serde(skip)]
+    pub(crate) status_tuple_response: StatusTupleResponse,
+
     /// Additional external documentation for this operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocs>,
@@ -260,6 +273,39 @@ impl Operation {
             current.clone_from(&operation_id);
         }
         self.operation_id = Some(operation_id);
+    }
+
+    #[doc(hidden)]
+    pub fn retain_status_codes(&mut self, status_codes: &[salvo_core::http::StatusCode]) {
+        if status_codes.is_empty() {
+            return;
+        }
+        self.responses.retain(|k, _| {
+            if let Ok(code) = k.parse::<salvo_core::http::StatusCode>() {
+                status_codes.contains(&code)
+            } else {
+                true
+            }
+        });
+        if let Some(template) = self.status_tuple_response.0.take() {
+            let mut materialized = false;
+            for code in status_codes {
+                if !self.responses.contains_key(code.as_str()) {
+                    let mut entry = template.clone();
+                    if let RefOr::Type(res) = &mut entry
+                        && res.description == "Response"
+                        && let Some(reason) = code.canonical_reason()
+                    {
+                        res.description = reason.into();
+                    }
+                    self.responses.insert(code.as_str(), entry);
+                    materialized = true;
+                }
+            }
+            if materialized && self.responses.get("default") == Some(&template) {
+                self.responses.remove("default");
+            }
+        }
     }
 
     /// Add or change parameters of the [`Operation`].

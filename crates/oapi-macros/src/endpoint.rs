@@ -137,14 +137,7 @@ fn metadata_inner(
             operation.assign_auto_operation_id(#auto_operation_id);
         }
         if !status_codes.is_empty() {
-            let responses = ::std::ops::DerefMut::deref_mut(&mut operation.responses);
-            responses.retain(|k,_| {
-                if let Ok(code) = <#salvo::http::StatusCode as ::std::str::FromStr>::from_str(k) {
-                    status_codes.contains(&code)
-                } else {
-                    true
-                }
-            });
+            operation.retain_status_codes(status_codes);
         }
         // Keep manual/untyped responses valid without inferring a body shape.
         if operation.responses.is_empty() {

@@ -29,6 +29,13 @@ async fn create_item(
     )
 }
 
+#[endpoint(status_codes(201, 400))]
+async fn create_item_explicit_status(
+    JsonBody(payload): JsonBody<ItemPayload>,
+) -> Result<(StatusCode, Json<ItemPayload>), StatusError> {
+    Ok((StatusCode::CREATED, Json(payload)))
+}
+
 #[endpoint]
 async fn maybe_item(payload: Option<JsonBody<ItemPayload>>) -> Option<Text<String>> {
     payload.map(|JsonBody(item)| Text::Plain(item.title))
@@ -62,6 +69,7 @@ async fn handler_destructure(
 async fn endpoint_registers_optional_args_return_types_and_destructures_inputs() {
     let router = Router::new()
         .push(Router::with_path("/orgs/{org_id}/items").post(create_item))
+        .push(Router::with_path("/items-explicit").post(create_item_explicit_status))
         .push(Router::with_path("/maybe").post(maybe_item))
         .push(Router::with_path("/maybe-upload").post(maybe_upload))
         .push(Router::with_path("/bounce").get(bounce))
@@ -86,9 +94,25 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
             .any(|p| p["name"] == "page" && p["in"] == "query" && p["required"] == false)
     );
     assert_eq!(create_op["requestBody"]["required"], true);
-    // `(StatusCode, Json<String>)` registers the payload response without dumping 60+ status codes.
-    assert!(create_op["responses"]["200"].is_object());
+    // Unannotated `(StatusCode, Json<String>)` documents the payload under `default`
+    // rather than falsely claiming `200` or dumping 60+ status codes.
+    assert!(create_op["responses"].get("200").is_none());
     assert!(create_op["responses"].get("418").is_none());
+    assert_eq!(
+        create_op["responses"]["default"]["content"]["application/json"]["schema"]["type"],
+        "string"
+    );
+
+    // With `#[endpoint(status_codes(201, 400))]`, `(StatusCode, Json<ItemPayload>)`
+    // materializes `201` with the `ItemPayload` schema while keeping `400` from `StatusError`.
+    let explicit_op = &spec["paths"]["/items-explicit"]["post"];
+    assert_eq!(
+        explicit_op["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/endpoint_handler_parity.ItemPayload"
+    );
+    assert!(explicit_op["responses"]["400"].is_object());
+    assert!(explicit_op["responses"].get("default").is_none());
+    assert!(explicit_op["responses"].get("200").is_none());
 
     // Option<JsonBody<...>> / Option<FormFile> mark requestBody required=false;
     // Option<Text<String>> registers all Text media types on 200 plus 404.

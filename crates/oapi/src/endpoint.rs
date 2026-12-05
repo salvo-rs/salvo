@@ -93,9 +93,15 @@ where
 {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation
-            .responses
-            .append(&mut Self::to_responses(components));
+        let mut responses = Self::to_responses(components);
+        if let (Some(crate::RefOr::Type(existing)), Some(crate::RefOr::Type(incoming))) = (
+            operation.responses.get_mut("default"),
+            responses.get_mut("default"),
+        ) {
+            existing.contents.append(&mut incoming.contents);
+            responses.remove("default");
+        }
+        operation.responses.append(&mut responses);
     }
 }
 impl EndpointOutRegister for StatusCode {
@@ -261,9 +267,23 @@ impl<T> EndpointOutRegister for (StatusCode, T)
 where
     T: EndpointOutRegister,
 {
-    #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        T::register(components, operation);
+        let mut inner = Operation::new();
+        T::register(components, &mut inner);
+        if let Some(mut response) = inner.responses.remove("200") {
+            if let crate::RefOr::Type(res) = &mut response
+                && res.description == "Ok"
+            {
+                res.description = "Response".into();
+            }
+            operation.status_tuple_response =
+                crate::operation::StatusTupleResponse(Some(response.clone()));
+            operation
+                .responses
+                .entry("default".to_owned())
+                .or_insert(response);
+        }
+        operation.responses.append(&mut inner.responses);
     }
 }
 
