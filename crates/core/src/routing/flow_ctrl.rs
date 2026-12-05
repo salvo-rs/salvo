@@ -141,6 +141,13 @@ impl FlowCtrl {
     pub fn conn(&self) -> &ConnCtrl {
         &self.conn
     }
+    /// Returns whether this flow is executing [`Catcher`](crate::catcher::Catcher)
+    /// error handlers.
+    #[inline]
+    #[must_use]
+    pub fn is_catching(&self) -> bool {
+        self.catching.unwrap_or_default()
+    }
     /// Returns whether there is another handler in the chain.
     #[inline]
     #[must_use]

@@ -70,8 +70,9 @@
 use std::fmt::{self, Debug, Formatter};
 use std::time::Duration;
 
+use salvo_core::http::header::{LOCATION, SET_COOKIE};
 use salvo_core::http::headers::{Connection, HeaderMapExt};
-use salvo_core::http::{Request, Response, StatusError};
+use salvo_core::http::{Request, Response, StatusError, Version};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
 /// Deadline for downstream handler processing, ending before response-body transmission.
@@ -131,7 +132,18 @@ impl Handler for Timeout {
         tokio::select! {
             _ = ctrl.call_next(req, depot, res) => {},
             _ = tokio::time::sleep(self.value) => {
-                res.headers_mut().typed_insert(Connection::close());
+                let version = res.version();
+                let mut headers = std::mem::take(res.headers_mut());
+                headers.remove(SET_COOKIE);
+                headers.remove(LOCATION);
+                let extensions = std::mem::take(&mut res.extensions);
+                *res = Response::new();
+                *res.version_mut() = version;
+                res.set_headers(headers);
+                res.extensions = extensions;
+                if req.version() <= Version::HTTP_11 {
+                    res.headers_mut().typed_insert(Connection::close());
+                }
                 res.render((self.error)());
                 ctrl.skip_rest();
             }
@@ -166,7 +178,40 @@ mod tests {
         assert!(response.headers().get("content-encoding").is_none());
         assert!(response.headers().get("content-length").is_none());
         assert!(response.headers().get("etag").is_none());
+        assert_eq!(response.headers().get("connection").unwrap(), "close");
         assert!(response.take_string().await.unwrap().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn timeout_omits_connection_header_on_h2_and_h3_and_discards_partial_cookies() {
+        #[handler]
+        async fn slow_mutating(res: &mut Response) {
+            res.add_header("x-request-id", "preserved", true).unwrap();
+            res.add_header("set-cookie", "raw=partial", false).unwrap();
+            res.add_header("location", "/partial-redirect", true)
+                .unwrap();
+            std::future::pending::<()>().await;
+        }
+
+        let service = Service::new(
+            Router::new()
+                .hoop(Timeout::new(Duration::from_millis(10)))
+                .get(slow_mutating),
+        );
+
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            let mut req = TestClient::get("https://localhost/").build();
+            *req.version_mut() = version;
+            let response = service.handle(req).await.into_hyper();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                response.headers().get("connection").is_none(),
+                "{version:?} must not carry a connection-specific header"
+            );
+            assert_eq!(response.headers()["x-request-id"], "preserved");
+            assert!(response.headers().get("set-cookie").is_none());
+            assert!(response.headers().get("location").is_none());
+        }
     }
 
     #[tokio::test]
