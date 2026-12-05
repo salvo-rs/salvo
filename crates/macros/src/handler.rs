@@ -258,18 +258,19 @@ fn handle_fn(
                 ));
             }
             InputType::NoReference(pat) => {
-                if let (Pat::Ident(pat_ident), Type::Path(ty)) =
-                    (&*pat.pat, unwrapped_type(&pat.ty))
+                if let (Some(idv), Type::Path(ty)) =
+                    (extract_arg_name(&pat.pat), unwrapped_type(&pat.ty))
                 {
-                    let id = pat_ident.ident.clone();
+                    let id = match &*pat.pat {
+                        Pat::Ident(pat_ident)
+                            if pat_ident.by_ref.is_none() && pat_ident.subpat.is_none() =>
+                        {
+                            pat_ident.ident.clone()
+                        }
+                        _ => fresh_binding("__macro_gen_arg", &mut reserved),
+                    };
                     call_args.push(id.clone());
                     let ty = omit_type_path_lifetimes(ty);
-                    // Derive the extractor arg name from the parsed identifier
-                    // directly. The previous code re-stringified the whole pattern
-                    // and rebuilt it with `Ident::new`, which panics on a raw
-                    // identifier such as `r#type`. `unraw` drops a leading `r#`.
-                    let idv = pat_ident.ident.unraw().to_string();
-                    let idv = idv.trim_start_matches('_');
 
                     extract_ts.push(quote!{
                         let #id: #ty = match <#ty as #salvo::Extractible>::extract_with_arg(#__macro_gen_req, #__macro_gen_depot, #idv).await {

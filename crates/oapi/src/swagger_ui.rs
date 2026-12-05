@@ -88,16 +88,15 @@ pub struct SwaggerUi {
     pub description: Option<Cow<'static, str>>,
 }
 impl SwaggerUi {
-    /// Create a new [`SwaggerUi`] for given path.
+    /// Create a new [`SwaggerUi`] pointing to the given OpenAPI document URL or [`Config`].
     ///
-    /// Path argument will expose the Swagger UI to the user and should be something that
-    /// the underlying application framework / library supports.
+    /// Mount the returned [`SwaggerUi`] onto a route prefix via [`SwaggerUi::into_router`].
     ///
     /// # Examples
     ///
     /// ```rust
     /// # use salvo_oapi::swagger_ui::SwaggerUi;
-    /// let swagger = SwaggerUi::new("/swagger-ui/{_:.*}");
+    /// let swagger = SwaggerUi::new("/api-doc/openapi.json");
     /// ```
     pub fn new(config: impl Into<Config<'static>>) -> Self {
         Self {
@@ -164,7 +163,7 @@ impl SwaggerUi {
     /// # use salvo_oapi::swagger_ui::{SwaggerUi, Url};
     /// # use salvo_oapi::OpenApi;
     ///
-    /// let swagger = SwaggerUi::new("/swagger-ui/{_:.*}")
+    /// let swagger = SwaggerUi::new("/api-docs/openapi.json")
     ///     .urls(
     ///       vec![
     ///          (Url::with_primary("api doc 1", "/api-docs/openapi.json", true)),
@@ -189,8 +188,7 @@ impl SwaggerUi {
     /// # use salvo_oapi::swagger_ui::{SwaggerUi, oauth};
     /// # use salvo_oapi::OpenApi;
     ///
-    /// let swagger = SwaggerUi::new("/swagger-ui/{_:.*}")
-    ///     .url("/api-docs/openapi.json")
+    /// let swagger = SwaggerUi::new("/api-docs/openapi.json")
     ///     .oauth(oauth::Config::new()
     ///         .client_id("client-id")
     ///         .scopes(vec![String::from("openid")])

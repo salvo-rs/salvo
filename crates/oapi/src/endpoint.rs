@@ -175,6 +175,93 @@ impl EndpointOutRegister for &String {
     }
 }
 
+impl EndpointOutRegister for std::convert::Infallible {
+    #[inline]
+    fn register(_components: &mut Components, _operation: &mut Operation) {}
+}
+
+impl<T> EndpointOutRegister for Option<T>
+where
+    T: EndpointOutRegister,
+{
+    #[inline]
+    fn register(components: &mut Components, operation: &mut Operation) {
+        T::register(components, operation);
+        operation
+            .responses
+            .entry("404".to_owned())
+            .or_insert_with(|| Response::new("Not Found").into());
+    }
+}
+
+impl<C> EndpointOutRegister for writing::Text<C>
+where
+    C: AsRef<str>,
+{
+    #[inline]
+    fn register(components: &mut Components, operation: &mut Operation) {
+        operation.responses.insert(
+            "200",
+            Response::new("Ok").add_content("text/plain", String::to_schema(components)),
+        );
+    }
+}
+
+impl EndpointOutRegister for writing::Redirect {
+    fn register(_components: &mut Components, operation: &mut Operation) {
+        let location = crate::Header::default().description("Redirect target URI.");
+        for code in [
+            StatusCode::FOUND,
+            StatusCode::SEE_OTHER,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            operation.responses.insert(
+                code.as_str(),
+                Response::new(code.canonical_reason().unwrap_or("Redirect"))
+                    .add_header("Location", location.clone()),
+            );
+        }
+    }
+}
+
+impl EndpointOutRegister for salvo_core::fs::NamedFile {
+    fn register(_components: &mut Components, operation: &mut Operation) {
+        let binary_schema = crate::Schema::from(
+            crate::Object::with_type(crate::BasicType::String)
+                .format(crate::SchemaFormat::KnownFormat(crate::KnownFormat::Binary)),
+        );
+        operation.responses.insert(
+            "200",
+            Response::new("Ok").add_content(
+                "application/octet-stream",
+                crate::Content::new(binary_schema),
+            ),
+        );
+        operation
+            .responses
+            .entry("404".to_owned())
+            .or_insert_with(|| Response::new("Not Found").into());
+    }
+}
+
+impl<T> EndpointOutRegister for (StatusCode, T)
+where
+    T: EndpointOutRegister,
+{
+    #[inline]
+    fn register(components: &mut Components, operation: &mut Operation) {
+        T::register(components, operation);
+    }
+}
+
+impl EndpointOutRegister for (StatusCode, ()) {
+    #[inline]
+    fn register(components: &mut Components, operation: &mut Operation) {
+        StatusCode::register(components, operation);
+    }
+}
+
 /// A registry for all endpoints.
 #[doc(hidden)]
 #[non_exhaustive]

@@ -199,6 +199,75 @@ where
     }
 }
 
+impl EndpointArgRegister for Option<FormFile> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Object::with_type(BasicType::String)
+                    .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload a file.".into());
+    }
+}
+
+impl EndpointArgRegister for Option<FormFiles> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Array::new().items(Schema::from(
+                    Object::with_type(BasicType::String)
+                        .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+                )),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload files.".into());
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<FormBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let schema = T::to_schema(components);
+        let Some(body) = register_form_schema(components, operation, schema.clone()) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description = Some("Extract form format data from request.".into());
+        body.contents.insert(
+            "application/x-www-form-urlencoded".into(),
+            Content::new(schema),
+        );
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<JsonBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let request_body = JsonBody::<T>::to_request_body(components).required(Required::False);
+        let _ = <T as ToSchema>::to_schema(components);
+        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            operation.request_body = Some(request_body.into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_json_diff::assert_json_eq;

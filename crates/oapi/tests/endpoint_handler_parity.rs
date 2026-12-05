@@ -1,0 +1,142 @@
+//! Parity tests for `#[endpoint]` / `#[handler]` optional extractors, return types, and
+//! destructuring.
+#![allow(missing_docs, clippy::unwrap_used)]
+
+use std::convert::Infallible;
+
+use salvo_core::fs::NamedFile;
+use salvo_core::prelude::*;
+use salvo_core::test::{ResponseExt, TestClient};
+use salvo_oapi::extract::{FormFile, JsonBody, PathParam, QueryParam};
+use salvo_oapi::{OpenApi, ToSchema, endpoint};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+struct ItemPayload {
+    title: String,
+}
+
+#[endpoint]
+async fn create_item(
+    PathParam(org_id): PathParam<u64>,
+    page: Option<QueryParam<u32>>,
+    JsonBody(ItemPayload { title }): JsonBody<ItemPayload>,
+) -> (StatusCode, Json<String>) {
+    let page = page.map(|p| p.into_inner()).unwrap_or(1);
+    (
+        StatusCode::CREATED,
+        Json(format!("{org_id}:{page}:{title}")),
+    )
+}
+
+#[endpoint]
+async fn maybe_item(payload: Option<JsonBody<ItemPayload>>) -> Option<Text<String>> {
+    payload.map(|JsonBody(item)| Text::Plain(item.title))
+}
+
+#[endpoint]
+async fn maybe_upload(upload: Option<FormFile>) -> &'static str {
+    if upload.is_some() { "uploaded" } else { "none" }
+}
+
+#[endpoint]
+async fn bounce() -> Redirect {
+    Redirect::other("/next")
+}
+
+#[endpoint]
+async fn download() -> Result<NamedFile, Infallible> {
+    unreachable!("schema registration check only")
+}
+
+#[handler]
+async fn handler_destructure(
+    PathParam(id): PathParam<u32>,
+    JsonBody(ItemPayload { title }): JsonBody<ItemPayload>,
+    _: QueryParam<u32, false>,
+) -> String {
+    format!("{id}:{title}")
+}
+
+#[tokio::test]
+async fn endpoint_registers_optional_args_return_types_and_destructures_inputs() {
+    let router = Router::new()
+        .push(Router::with_path("/orgs/{org_id}/items").post(create_item))
+        .push(Router::with_path("/maybe").post(maybe_item))
+        .push(Router::with_path("/maybe-upload").post(maybe_upload))
+        .push(Router::with_path("/bounce").get(bounce))
+        .push(Router::with_path("/download").get(download))
+        .push(Router::with_path("/plain/{id}").post(handler_destructure));
+
+    let doc = OpenApi::new("parity", "1.0.0").merge_router(&router);
+    let spec = serde_json::to_value(&doc).unwrap();
+
+    // Destructured PathParam(org_id) preserves parameter name `org_id` and required=true;
+    // Option<QueryParam<u32>> registers `page` with required=false.
+    let create_op = &spec["paths"]["/orgs/{org_id}/items"]["post"];
+    let params = create_op["parameters"].as_array().unwrap();
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "org_id" && p["in"] == "path" && p["required"] == true)
+    );
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "page" && p["in"] == "query" && p["required"] == false)
+    );
+    assert_eq!(create_op["requestBody"]["required"], true);
+    // `(StatusCode, Json<String>)` registers the payload response without dumping 60+ status codes.
+    assert!(create_op["responses"]["200"].is_object());
+    assert!(create_op["responses"].get("418").is_none());
+
+    // Option<JsonBody<...>> / Option<FormFile> mark requestBody required=false;
+    // Option<Text<String>> registers both 200 and 404.
+    let maybe_op = &spec["paths"]["/maybe"]["post"];
+    assert_eq!(maybe_op["requestBody"]["required"], false);
+    assert!(maybe_op["responses"]["200"].is_object());
+    assert!(maybe_op["responses"]["404"].is_object());
+
+    let upload_op = &spec["paths"]["/maybe-upload"]["post"];
+    assert_eq!(upload_op["requestBody"]["required"], false);
+    assert_eq!(
+        upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["upload"]
+            ["format"],
+        "binary"
+    );
+    assert!(
+        upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]
+            .get("required")
+            .is_none()
+    );
+
+    // Redirect registers 3xx responses with Location header; NamedFile registers binary 200 + 404.
+    let bounce_op = &spec["paths"]["/bounce"]["get"];
+    assert!(bounce_op["responses"]["303"]["headers"]["Location"].is_object());
+    let download_op = &spec["paths"]["/download"]["get"];
+    assert_eq!(
+        download_op["responses"]["200"]["content"]["application/octet-stream"]["schema"]["format"],
+        "binary"
+    );
+    assert!(download_op["responses"]["404"].is_object());
+
+    // Verify runtime behavior of destructured #[endpoint] and #[handler].
+    let service = Service::new(router);
+    let mut res = TestClient::post("http://localhost/orgs/7/items")
+        .json(&ItemPayload {
+            title: "book".into(),
+        })
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::CREATED));
+    assert_eq!(res.take_json::<String>().await.unwrap(), "7:1:book");
+
+    let mut res = TestClient::post("http://localhost/plain/9")
+        .json(&ItemPayload {
+            title: "pen".into(),
+        })
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    assert_eq!(res.take_string().await.unwrap(), "9:pen");
+}

@@ -142,7 +142,7 @@ fn map_optional_extract<T, E: std::any::Any>(
 
 impl<'ex, T> Extractible<'ex> for Option<T>
 where
-    T: Extractible<'ex> + ::serde::de::Deserialize<'ex>,
+    T: Extractible<'ex>,
 {
     fn metadata() -> &'static Metadata {
         T::metadata()
