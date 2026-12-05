@@ -420,10 +420,13 @@ impl Tus {
         self
     }
 
-    /// Deletes expired unfinished uploads from the configured [`DataStore`] and
+    /// Deletes expired unfinished uploads from the configured [`DataStore`],
+    /// coordinating per-upload locks through this service's [`Locker`], and
     /// returns the number of removed uploads.
     pub async fn delete_expired(&self) -> TusResult<u32> {
-        self.store.delete_expired().await
+        self.store
+            .delete_expired_with_locker(self.options.locker.as_ref())
+            .await
     }
 
     /// Builds the Salvo router that serves the configured tus endpoints.

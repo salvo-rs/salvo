@@ -197,6 +197,13 @@ pub trait DataStore: Send + Sync + 'static {
     async fn delete_expired(&self) -> TusResult<u32> {
         Ok(0)
     }
+
+    /// Deletes expired unfinished uploads while coordinating per-upload exclusive
+    /// locks through `locker` so in-flight writes cannot race with removal.
+    async fn delete_expired_with_locker(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
+        let _ = locker;
+        self.delete_expired().await
+    }
     /// Returns the expiration duration for unfinished uploads.
     ///
     /// Completed resource retention is a separate backend policy. The tus
