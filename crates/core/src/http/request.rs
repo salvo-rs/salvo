@@ -504,6 +504,35 @@ impl Request {
         self.queries = OnceLock::new();
     }
 
+    /// Returns the request path normalized with the same segment-decoding and
+    /// dot-segment resolution rules used by [`Router`](crate::routing::Router),
+    /// or `None` when the router would reject the path as invalid (such as
+    /// non-UTF-8 percent escapes, `%00`, or backslashes).
+    ///
+    /// Canonical origin paths borrow directly from `self.uri().path()` without
+    /// allocating. Trailing slashes (other than `"/"`) and duplicate slashes
+    /// are collapsed, and intra-segment `%2F` bytes remain escaped as `%2F` so
+    /// single-segment values cannot spoof multi-segment prefixes.
+    ///
+    /// Prefer this method over `self.uri().path()` inside [`Skipper`](crate::handler::Skipper),
+    /// [`Handler::hoop_when`](crate::Handler::hoop_when), and access-control
+    /// middleware so encoded dot-segments like `/public/%2e%2e/admin` cannot
+    /// bypass prefix checks while routing to `/admin`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use salvo_core::http::*;
+    /// let mut req = Request::default();
+    /// *req.uri_mut() = "/public/%2e%2e/admin/".parse().unwrap();
+    /// assert_eq!(req.normalized_path().as_deref(), Some("/admin"));
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn normalized_path(&self) -> Option<std::borrow::Cow<'_, str>> {
+        crate::routing::PathState::normalize_request_path(self.uri.path())
+    }
+
     /// Returns a reference to the associated HTTP method.
     ///
     /// # Examples
@@ -2576,5 +2605,17 @@ Hello World\r\n\
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn test_request_normalized_path() {
+        let req = TestClient::get("http://127.0.0.1:8698/public/%2e%2e/admin/users/").build();
+        assert_eq!(req.normalized_path().as_deref(), Some("/admin/users"));
+
+        let canonical = TestClient::get("http://127.0.0.1:8698/api/items").build();
+        assert!(matches!(
+            canonical.normalized_path(),
+            Some(std::borrow::Cow::Borrowed("/api/items"))
+        ));
     }
 }

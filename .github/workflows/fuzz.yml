@@ -92,7 +92,7 @@ jobs:
           cargo +nightly -V | tee -a logs/environment.log
           cargo fuzz --version | tee -a logs/environment.log
           cargo +nightly fuzz run ${{ matrix.target }} .corpus-cache/${{ matrix.target }} -- \
-            -max_total_time="$FUZZ_SECONDS" -seed=1337 -max_len=8192 \
+            -max_total_time="$FUZZ_SECONDS" -max_len=8192 \
             -rss_limit_mb=2048 -timeout=15 -print_final_stats=1 \
             -artifact_prefix=artifacts/${{ matrix.target }}/ 2>&1 | tee logs/${{ matrix.target }}.log
 
