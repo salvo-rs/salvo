@@ -398,26 +398,38 @@ impl WebSocketUpgrade {
             tracing::debug!("missing connection upgrade");
             return Err(StatusError::bad_request().brief("missing connection upgrade"));
         }
-        // Per RFC 7230 §6.7 the Upgrade token is case-insensitive. Use the byte-level
-        // ASCII compare so we don't allocate a fresh `String` on every request.
+        // Per RFC 9110 §7.8, `Upgrade` is a comma-separated list of case-insensitive
+        // protocol tokens that may span one or more header fields.
         let matched = req_headers
-            .get(UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            .get_all(UPGRADE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case("websocket"));
         if !matched {
             tracing::debug!("missing upgrade header or it is not websocket");
             return Err(StatusError::bad_request()
                 .brief("missing upgrade header or it is not websocket"));
         }
-        let matched = req_headers.get_all(SEC_WEBSOCKET_VERSION).iter().count() != 1 || !req_headers
-            .get(SEC_WEBSOCKET_VERSION)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v == "13")
-            .unwrap_or(false);
-        if matched {
+        let mut versions = req_headers.get_all(SEC_WEBSOCKET_VERSION).iter();
+        let Some(version_header) = versions.next() else {
+            tracing::debug!("missing sec-websocket-version header");
+            return Err(StatusError::bad_request().brief("missing sec-websocket-version header"));
+        };
+        if versions.next().is_some() {
+            tracing::debug!("multiple sec-websocket-version headers");
+            return Err(StatusError::bad_request().brief("multiple sec-websocket-version headers"));
+        }
+        if version_header
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .is_none_or(|v| v != "13")
+        {
             tracing::debug!("websocket version is not 13");
-            res.add_header(SEC_WEBSOCKET_VERSION, "13", true).expect("static version is valid");
-            return Err(StatusError::bad_request().brief("websocket version is not 13"));
+            res.add_header(SEC_WEBSOCKET_VERSION, "13", true)
+                .expect("static version is valid");
+            return Err(StatusError::upgrade_required().brief("websocket version is not 13"));
         }
         use base64::Engine as _;
         let mut keys = req_headers.get_all(SEC_WEBSOCKET_KEY).iter();
@@ -1242,6 +1254,41 @@ mod tests {
         assert_eq!(
             res.headers().get(SEC_WEBSOCKET_PROTOCOL),
             Some(&HeaderValue::from_static("chat.v1")),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_websocket_multi_token_upgrade_and_version_negotiation_426() {
+        let service = Service::new(Router::new().goal(connect));
+
+        // Unsupported version returns 426 Upgrade Required + Sec-WebSocket-Version: 13 (RFC 6455 §4.4).
+        let res = TestClient::get("http://127.0.0.1:5801")
+            .add_header(CONNECTION, "keep-alive, Upgrade", true)
+            .add_header(UPGRADE, "h2c, WebSocket", true)
+            .add_header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==", true)
+            .add_header(SEC_WEBSOCKET_VERSION, "8", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::UPGRADE_REQUIRED));
+        assert_eq!(
+            res.headers().get(SEC_WEBSOCKET_VERSION),
+            Some(&HeaderValue::from_static("13"))
+        );
+
+        // Multi-token Upgrade header passes Upgrade validation (reaching OnUpgrade check in TestClient).
+        let mut res = TestClient::get("http://127.0.0.1:5801")
+            .add_header(CONNECTION, "keep-alive, Upgrade", true)
+            .add_header(UPGRADE, "h2c, WebSocket", true)
+            .add_header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==", true)
+            .add_header(SEC_WEBSOCKET_VERSION, "13", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(
+            res.take_string()
+                .await
+                .unwrap()
+                .contains("websocket upgrade state is missing")
         );
     }
 }

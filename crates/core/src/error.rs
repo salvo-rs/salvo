@@ -198,7 +198,29 @@ impl Display for Error {
     }
 }
 
-impl StdError for Error {}
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Hyper(e) => Some(e),
+            Self::HttpParse(e) => Some(e),
+            Self::HttpStatus(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::SerdeJson(e) => Some(e),
+            Self::InvalidUri(e) => Some(e),
+            #[cfg(feature = "quinn")]
+            Self::H3Connection(e) => Some(e),
+            #[cfg(feature = "quinn")]
+            Self::H3Stream(e) => Some(e),
+            #[cfg(feature = "quinn")]
+            Self::H3SendDatagram(e) => Some(e),
+            #[cfg(feature = "anyhow")]
+            Self::Anyhow(e) => Some(e.as_ref()),
+            #[cfg(feature = "eyre")]
+            Self::Eyre(e) => Some(e.as_ref()),
+            Self::Other(e) => Some(e.as_ref()),
+        }
+    }
+}
 
 impl From<Infallible> for Error {
     #[inline]

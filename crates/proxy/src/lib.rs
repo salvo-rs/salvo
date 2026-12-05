@@ -343,7 +343,8 @@ pub fn standard_host_header_getter(
 
         if let Some(scheme) = forward_uri.scheme_str()
             && let Some(port) = forward_uri.port_u16()
-            && (scheme == "http" && port != 80 || scheme == "https" && port != 443)
+            && ((matches!(scheme, "http" | "ws") && port != 80)
+                || (matches!(scheme, "https" | "wss") && port != 443))
         {
             parts.push(port.to_string());
         }
@@ -635,6 +636,15 @@ where
             format!("{upstream}{path_and_query}")
         } else if path_and_query.is_empty() {
             upstream.to_owned()
+        } else if path_and_query.starts_with('?') {
+            if upstream
+                .split_once("://")
+                .is_some_and(|(_, rest)| rest.contains('/'))
+            {
+                format!("{upstream}{path_and_query}")
+            } else {
+                format!("{upstream}/{path_and_query}")
+            }
         } else {
             format!("{upstream}/{path_and_query}")
         };
@@ -754,7 +764,7 @@ where
                             error_type = std::any::type_name_of_val(&e),
                             "upstream request failed"
                         );
-                        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                        res.status_code(upstream_error_status(&e));
                     }
                 }
             }
@@ -769,6 +779,33 @@ where
             }
         }
     }
+}
+
+fn upstream_error_status(err: &(dyn StdError + 'static)) -> StatusCode {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(cause) = current {
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::TimedOut)
+            || cause
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
+            || cause
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_timeout)
+        {
+            return StatusCode::GATEWAY_TIMEOUT;
+        }
+        #[cfg(feature = "reqwest-client")]
+        if cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+        {
+            return StatusCode::GATEWAY_TIMEOUT;
+        }
+        current = cause.source();
+    }
+    StatusCode::BAD_GATEWAY
 }
 
 #[cfg(any(
@@ -966,7 +1003,7 @@ mod tests {
                 &mut FlowCtrl::new(vec![]),
             )
             .await;
-        assert_eq!(res.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(res.status_code, Some(StatusCode::BAD_GATEWAY));
         assert!(!logs_contain("proxy-secret-marker"));
         assert!(logs_contain("upstream request failed"));
         assert!(logs_contain("/download"));
@@ -1903,6 +1940,109 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert_eq!(
             destination.get(HeaderName::from_static("x-keep")),
             Some(&HeaderValue::from_static("ok"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_proxy_query_only_path_ws_port_and_timeout_status() {
+        let mut req =
+            salvo_core::test::TestClient::get("http://local.example/items?x=1&y=2").build();
+        let depot = Depot::new();
+        let proxy = Proxy::new("http://backend.example/api", HyperClient::default());
+        let proxied = proxy.build_proxied_request(&mut req, &depot).await.unwrap();
+        assert_eq!(
+            proxied.uri().to_string(),
+            "http://backend.example/api?x=1&y=2"
+        );
+
+        let bare_proxy = Proxy::new("http://backend.example", HyperClient::default());
+        let bare_proxied = bare_proxy
+            .build_proxied_request(&mut req, &depot)
+            .await
+            .unwrap();
+        assert_eq!(
+            bare_proxied.uri().to_string(),
+            "http://backend.example/?x=1&y=2"
+        );
+
+        let ws_uri: Uri = "ws://backend.example:9001/socket".parse().unwrap();
+        assert_eq!(
+            standard_host_header_getter(&ws_uri, &req, &depot).as_deref(),
+            Some("backend.example:9001")
+        );
+        let wss_default: Uri = "wss://backend.example:443/socket".parse().unwrap();
+        assert_eq!(
+            standard_host_header_getter(&wss_default, &req, &depot).as_deref(),
+            Some("backend.example")
+        );
+
+        struct TimeoutClient;
+        impl Client for TimeoutClient {
+            type Error = std::io::Error;
+            async fn execute(
+                &self,
+                _req: HyperRequest,
+                _upgraded: Option<OnUpgrade>,
+            ) -> Result<HyperResponse, Self::Error> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream timed out",
+                ))
+            }
+        }
+
+        let mut timeout_res = Response::new();
+        Proxy::new("http://backend.example", TimeoutClient)
+            .handle(
+                &mut req,
+                &mut Depot::new(),
+                &mut timeout_res,
+                &mut FlowCtrl::new(vec![]),
+            )
+            .await;
+        assert_eq!(timeout_res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+
+        // Verify a built-in client (`ReqwestClient`) wrapping its timeout inside
+        // `salvo_core::Error::Other` also classifies as 504 Gateway Timeout.
+        #[cfg(feature = "reqwest-client")]
+        {
+            let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stalled_addr = stalled_listener.local_addr().unwrap();
+            let hold_socket = tokio::spawn(async move {
+                let (_socket, _) = stalled_listener.accept().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+
+            let client = crate::ReqwestClient::new(
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(40))
+                    .build()
+                    .unwrap(),
+            );
+            let mut reqwest_req =
+                salvo_core::test::TestClient::get("http://local.example/slow").build();
+            let mut reqwest_res = Response::new();
+            Proxy::new(format!("http://{stalled_addr}"), client)
+                .handle(
+                    &mut reqwest_req,
+                    &mut Depot::new(),
+                    &mut reqwest_res,
+                    &mut FlowCtrl::new(vec![]),
+                )
+                .await;
+            hold_socket.abort();
+            assert_eq!(reqwest_res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+        }
+
+        // Verify `salvo_core::Error::Other` wrapping an I/O timeout (as in `HyperClient`)
+        // traverses `Error::source` to return 504 Gateway Timeout.
+        let wrapped_io_timeout = salvo_core::Error::other(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connect timeout",
+        ));
+        assert_eq!(
+            upstream_error_status(&wrapped_io_timeout),
+            StatusCode::GATEWAY_TIMEOUT
         );
     }
 }

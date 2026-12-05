@@ -94,7 +94,7 @@ async fn round_trip<C: Client>(client: C, offered: &[&str], selected: &[&str], a
         stream.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"pong");
     } else {
-        assert!(head.starts_with("HTTP/1.1 500 "), "{head}");
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
     }
     drop(stream);
     tokio::time::timeout(Duration::from_secs(5), &mut upstream.0)
