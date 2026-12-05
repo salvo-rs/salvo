@@ -8,10 +8,7 @@ use std::sync::Arc;
 
 use futures_util::stream::{Once, Stream, once};
 use tokio_rustls::rustls::SupportedProtocolVersion;
-#[cfg(any(feature = "aws-lc-rs", not(feature = "ring")))]
-use tokio_rustls::rustls::crypto::aws_lc_rs::sign::any_supported_type;
-#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-use tokio_rustls::rustls::crypto::ring::sign::any_supported_type;
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
@@ -56,7 +53,9 @@ impl Keycert {
     #[inline]
     pub fn key_from_path(mut self, path: impl AsRef<Path>) -> IoResult<Self> {
         let mut file = File::open(path.as_ref())?;
-        file.read_to_end(&mut self.key)?;
+        let mut key = Vec::new();
+        file.read_to_end(&mut key)?;
+        self.key = key;
         Ok(self)
     }
 
@@ -72,7 +71,9 @@ impl Keycert {
     #[inline]
     pub fn cert_from_path(mut self, path: impl AsRef<Path>) -> IoResult<Self> {
         let mut file = File::open(path)?;
-        file.read_to_end(&mut self.cert)?;
+        let mut cert = Vec::new();
+        file.read_to_end(&mut cert)?;
+        self.cert = cert;
         Ok(self)
     }
 
@@ -91,7 +92,7 @@ impl Keycert {
         &self.ocsp_resp
     }
 
-    fn build_certified_key(&self) -> IoResult<CertifiedKey> {
+    fn build_certified_key(&self, provider: &CryptoProvider) -> IoResult<CertifiedKey> {
         let cert = CertificateDer::pem_slice_iter(&self.cert)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| IoError::other(format!("failed to parse certificate pem: {e}")))?;
@@ -103,7 +104,10 @@ impl Keycert {
         let key = PrivateKeyDer::from_pem_slice(&self.key)
             .map_err(|e| IoError::other(format!("failed to parse private key pem: {e}")))?;
 
-        let key = any_supported_type(&key).map_err(|_| IoError::other("invalid private key"))?;
+        let key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| IoError::other(format!("invalid private key: {e}")))?;
 
         Ok(CertifiedKey {
             cert,
@@ -267,16 +271,17 @@ impl RustlsConfig {
 
     /// ServerConfig
     pub(crate) fn build_server_config(mut self) -> IoResult<ServerConfig> {
+        let provider = default_crypto_provider();
         let fallback = self
             .fallback
             .as_mut()
-            .map(|fallback| fallback.build_certified_key())
+            .map(|fallback| fallback.build_certified_key(&provider))
             .transpose()?
             .map(Arc::new);
         let mut literal_certified_keys = HashMap::new();
         let mut wildcard_certified_keys = HashMap::new();
         for (name, keycert) in &mut self.keycerts {
-            let certified_key = Arc::new(keycert.build_certified_key()?);
+            let certified_key = Arc::new(keycert.build_certified_key(&provider)?);
             for domain in name {
                 if domain.starts_with("*.") {
                     wildcard_certified_keys.insert(
@@ -284,12 +289,12 @@ impl RustlsConfig {
                         certified_key.clone(),
                     );
                 } else {
-                    literal_certified_keys.insert(domain.to_ascii_lowercase(), certified_key.clone());
+                    literal_certified_keys
+                        .insert(domain.to_ascii_lowercase(), certified_key.clone());
                 }
             }
         }
 
-        let provider = default_crypto_provider();
         let client_auth = match &self.client_auth {
             TlsClientAuth::Off => WebPkiClientVerifier::no_client_auth(),
             TlsClientAuth::Optional(trust_anchor) => {
@@ -399,5 +404,29 @@ where
 
     fn into_stream(self) -> Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_and_cert_from_path_replace_previous_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.pem");
+        let cert_path = dir.path().join("cert.pem");
+        std::fs::write(&key_path, b"new-key").unwrap();
+        std::fs::write(&cert_path, b"new-cert").unwrap();
+
+        let kc = Keycert::new()
+            .key(b"stale-key".to_vec())
+            .cert(b"stale-cert".to_vec())
+            .key_from_path(&key_path)
+            .unwrap()
+            .cert_from_path(&cert_path)
+            .unwrap();
+        assert_eq!(kc.key, b"new-key");
+        assert_eq!(kc.cert, b"new-cert");
     }
 }
