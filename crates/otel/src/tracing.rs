@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 
 use opentelemetry::trace::{FutureExt, Span, SpanKind, Status, TraceContextExt, Tracer};
-use opentelemetry::{Context, KeyValue, global};
+use opentelemetry::{KeyValue, global};
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions::attribute;
 use salvo_core::prelude::*;
@@ -197,7 +197,7 @@ where
 
         span.add_event("request.started".to_owned(), vec![]);
 
-        let cx = Context::current_with_span(span);
+        let cx = parent_cx.with_span(span);
         let final_cx = cx.clone();
         let request_method = req.method().clone();
         let observe = move |res: &Response| {
