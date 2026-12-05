@@ -166,10 +166,10 @@ impl Handler for TrailingSlash {
                 None
             };
             if let Some(new_uri) = new_uri {
-                ctrl.skip_rest();
-                res.body(ResBody::None);
                 match Redirect::with_status_code(self.redirect_code, new_uri.to_string()) {
                     Ok(redirect) => {
+                        ctrl.skip_rest();
+                        res.body(ResBody::None);
                         res.render(redirect);
                     }
                     Err(e) => {
@@ -182,14 +182,10 @@ impl Handler for TrailingSlash {
 }
 
 fn replace_uri_path(original_uri: &Uri, new_path: &str) -> Result<Uri, ParseError> {
-    let mut uri_parts = original_uri.clone().into_parts();
-    // A relative Location beginning with two separators is interpreted by
-    // browsers as a new authority (including /\\ on HTTP URLs). A dot segment
-    // keeps it origin-relative while preserving the path after URL resolution.
-    // Do not rely on the optional HTTP/1 URI fix to supply an authority.
-    let new_path = if original_uri.authority().is_none()
-        && (new_path.starts_with("//") || new_path.starts_with("/\\"))
-    {
+    // Emit an origin-form Location so a client-controlled scheme/authority in an
+    // HTTP/1.1 absolute-form request cannot redirect to an external origin.
+    // A leading `/.` keeps paths starting with two separators on the current origin.
+    let new_path = if new_path.starts_with("//") || new_path.starts_with("/\\") {
         Cow::Owned(format!("/.{new_path}"))
     } else {
         Cow::Borrowed(new_path)
@@ -198,6 +194,7 @@ fn replace_uri_path(original_uri: &Uri, new_path: &str) -> Result<Uri, ParseErro
         Some(query) => Cow::from(format!("{new_path}?{query}")),
         None => new_path,
     };
+    let mut uri_parts = salvo_core::http::uri::Parts::default();
     uri_parts.path_and_query = Some(PathAndQuery::from_str(path.as_ref())?);
     Ok(Uri::from_parts(uri_parts)?)
 }
@@ -234,11 +231,39 @@ mod tests {
             assert_eq!(resolved.path(), format!("{}/", path.replace('\\', "/")));
             assert_eq!(resolved.query(), Some("next=%2Faccount"));
         }
-        let original: Uri = "http://trusted.example//path?q=1".parse().unwrap();
-        assert_eq!(
-            replace_uri_path(&original, "//path/").unwrap().to_string(),
-            "http://trusted.example//path/?q=1"
+        let original: Uri = "http://attacker.example//path?q=1".parse().unwrap();
+        let target = replace_uri_path(&original, "//path/").unwrap();
+        assert_eq!(target.to_string(), "/.//path/?q=1");
+        let resolved = base.join(&target.to_string()).unwrap();
+        assert_eq!(resolved.origin(), base.origin());
+        assert_eq!(resolved.path(), "//path/");
+        assert_eq!(resolved.query(), Some("q=1"));
+    }
+
+    #[tokio::test]
+    async fn absolute_form_request_cannot_trigger_external_redirect() {
+        use salvo_core::http::ReqBody;
+        use salvo_core::hyper::service::Service as _;
+
+        let service = Service::new(
+            Router::with_hoop(add_slash()).push(Router::with_path("hello").get(hello)),
         );
+        let handler = service.hyper_handler(
+            "127.0.0.1:80".parse::<std::net::SocketAddr>().unwrap().into(),
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap().into(),
+            salvo_core::http::uri::Scheme::HTTP,
+            None,
+            salvo_core::ConnCtrl::new(),
+            None,
+        );
+        let request = salvo_core::hyper::Request::builder()
+            .uri("http://evil.example/hello?next=1")
+            .header("host", "trusted.example")
+            .body(ReqBody::None)
+            .unwrap();
+        let response = handler.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()["location"], "/hello/?next=1");
     }
 
     #[tokio::test]

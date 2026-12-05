@@ -497,13 +497,14 @@ where
         // https://github.com/hyperium/hyper/issues/1310
         #[cfg(feature = "fix-http1-request-uri")]
         if req.uri().scheme().is_none()
+            && req.uri().path().starts_with('/')
             && let Some(host) = req
                 .headers()
                 .get(http::header::HOST)
                 .and_then(|host| host.to_str().ok())
                 .and_then(|host| host.parse::<http::uri::Authority>().ok())
         {
-            let mut uri_parts = std::mem::take(req.uri_mut()).into_parts();
+            let mut uri_parts = req.uri().clone().into_parts();
             uri_parts.scheme = Some(scheme.clone());
             uri_parts.authority = Some(host);
             if let Ok(uri) = http::uri::Uri::from_parts(uri_parts) {
@@ -1106,5 +1107,42 @@ mod tests {
             .await;
 
         assert_eq!(res.status_code, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn asterisk_form_options_preserves_star_uri_target() {
+        use hyper::service::Service as _;
+
+        use crate::http::ReqBody;
+
+        #[handler]
+        async fn inspect_uri(req: &mut Request, res: &mut Response) {
+            res.render(req.uri().to_string());
+        }
+
+        let service = Service::new(Router::new()).hoop(inspect_uri);
+        let handler = service.hyper_handler(
+            "127.0.0.1:80"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+            "127.0.0.1:1234"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+            http::uri::Scheme::HTTP,
+            None,
+            crate::ConnCtrl::new(),
+            None,
+        );
+        let req = hyper::Request::builder()
+            .method(http::Method::OPTIONS)
+            .uri("*")
+            .header("host", "example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        let response = handler.call(req).await.unwrap();
+        let mut response: Response = response.into();
+        assert_eq!(response.take_string().await.unwrap(), "*");
     }
 }
