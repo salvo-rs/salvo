@@ -110,9 +110,7 @@ fn metadata_inner(
             let components = &mut components;
             let operation = &mut operation;
             #(#modifiers)*
-            if status_codes.is_empty() {
-                operation.finalize_status_templates();
-            }
+            operation.finalize_responses_with_components(components, status_codes);
         }}
     });
     let allow_deprecated = attr

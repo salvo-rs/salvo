@@ -521,9 +521,8 @@ mod tests {
                 }
                 impl ::salvo::oapi::EndpointOutRegister for User {
                     fn register(components: &mut ::salvo::oapi::Components, operation: &mut ::salvo::oapi::Operation) {
-                        operation
-                            .responses
-                            .insert("200", <Self as ::salvo::oapi::ToResponse>::to_response(components))
+                        let response = <Self as ::salvo::oapi::ToResponse>::to_response(components);
+                        operation.merge_response(components, "200", response);
                     }
                 }
             } .to_string()
@@ -612,9 +611,8 @@ mod tests {
                 }
                 impl ::salvo::oapi::EndpointOutRegister for UserResponses {
                     fn register(components: &mut ::salvo::oapi::Components, operation: &mut ::salvo::oapi::Operation) {
-                        operation
-                            .responses
-                            .append(&mut <Self as ::salvo::oapi::ToResponses>::to_responses(components));
+                        let responses = <Self as ::salvo::oapi::ToResponses>::to_responses(components);
+                        operation.merge_responses(components, responses);
                     }
                 }
             }

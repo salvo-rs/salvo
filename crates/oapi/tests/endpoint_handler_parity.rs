@@ -8,12 +8,24 @@ use salvo_core::fs::NamedFile;
 use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
 use salvo_oapi::extract::{FormFile, JsonBody, PathParam, QueryParam};
-use salvo_oapi::{OpenApi, ToSchema, endpoint};
+use salvo_oapi::{OpenApi, ToResponse, ToSchema, endpoint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct ItemPayload {
     title: String,
+}
+
+#[derive(Debug, Serialize, ToResponse)]
+#[salvo(response(description = "Reusable component response"))]
+struct CustomItemResponse {
+    id: u64,
+}
+
+impl Scribe for CustomItemResponse {
+    fn render(self, res: &mut Response) {
+        res.render(Json(self));
+    }
 }
 
 #[endpoint]
@@ -120,6 +132,16 @@ async fn tuple_or_file_unfiltered() -> Result<(StatusCode, Json<ItemPayload>), N
     unreachable!("schema registration check only")
 }
 
+#[endpoint]
+async fn ref_tuple_or_plain() -> Result<(StatusCode, CustomItemResponse), String> {
+    Ok((StatusCode::OK, CustomItemResponse { id: 1 }))
+}
+
+#[endpoint]
+async fn plain_or_ref_response() -> Result<String, CustomItemResponse> {
+    Ok("ok".into())
+}
+
 #[endpoint(
     responses((status_code = 200, description = "Custom plain", body = String)),
     status_codes(200)
@@ -160,6 +182,8 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/tuple-or-plain").get(tuple_or_plain))
         .push(Router::with_path("/tuple-or-plain-unfiltered").get(tuple_or_plain_unfiltered))
         .push(Router::with_path("/tuple-or-file-unfiltered").get(tuple_or_file_unfiltered))
+        .push(Router::with_path("/ref-tuple-or-plain").get(ref_tuple_or_plain))
+        .push(Router::with_path("/plain-or-ref").get(plain_or_ref_response))
         .push(Router::with_path("/explicit-override-tuple").get(explicit_override_tuple))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
@@ -348,6 +372,22 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(tuple_file_op["responses"]["200"]["content"]["application/json"].is_object());
     assert!(tuple_file_op["responses"]["200"]["content"]["*/*"].is_object());
     assert!(tuple_file_op["responses"]["304"].get("content").is_none());
+
+    // `ToResponse` component `$ref` responses resolve through `components.responses`
+    // when merged with overlapping alternatives (`Result<(StatusCode, R), String>` or
+    // `Result<String, R>`).
+    for path in ["/ref-tuple-or-plain", "/plain-or-ref"] {
+        let ref_op = &spec["paths"][path]["get"];
+        assert_eq!(
+            ref_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"], "string",
+            "path={path}"
+        );
+        assert!(
+            ref_op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["id"]
+                .is_object(),
+            "path={path}"
+        );
+    }
 
     // Explicit `#[endpoint(responses((status_code = 200, ...)))]` overrides inferred tuple
     // payloads for that status code rather than merging them in.

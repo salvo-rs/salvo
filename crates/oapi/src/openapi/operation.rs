@@ -65,10 +65,68 @@ fn merge_content_schemas(
     }
 }
 
-pub(crate) fn merge_into_response(target: &mut RefOr<Response>, incoming: RefOr<Response>) {
+fn decode_json_pointer_token(token: &str) -> std::borrow::Cow<'_, str> {
+    if token.contains('~') {
+        std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+    } else {
+        std::borrow::Cow::Borrowed(token)
+    }
+}
+
+fn resolve_response_ref(
+    entry: &RefOr<Response>,
+    components: &crate::Components,
+) -> Option<Response> {
+    let mut current = entry;
+    let mut override_description: Option<&str> = None;
+    for _ in 0..16 {
+        match current {
+            RefOr::Type(res) => {
+                let mut cloned = res.clone();
+                if let Some(desc) = override_description
+                    && !desc.is_empty()
+                {
+                    cloned.description = desc.to_owned();
+                }
+                return Some(cloned);
+            }
+            RefOr::Ref(r) => {
+                if override_description.is_none() && !r.description.is_empty() {
+                    override_description = Some(r.description.as_str());
+                }
+                let raw_name = r.ref_location.strip_prefix("#/components/responses/")?;
+                let decoded = decode_json_pointer_token(raw_name);
+                current = components
+                    .responses
+                    .get(decoded.as_ref())
+                    .or_else(|| components.responses.get(raw_name))?;
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn merge_into_response(
+    target: &mut RefOr<Response>,
+    incoming: RefOr<Response>,
+    components: Option<&crate::Components>,
+) {
     if *target == incoming {
         return;
     }
+    if matches!(target, RefOr::Ref(_))
+        && let Some(components) = components
+        && let Some(resolved) = resolve_response_ref(target, components)
+    {
+        *target = RefOr::Type(resolved);
+    }
+    let incoming = match incoming {
+        RefOr::Ref(_) => match components.and_then(|c| resolve_response_ref(&incoming, c)) {
+            Some(resolved) => RefOr::Type(resolved),
+            None => incoming,
+        },
+        other => other,
+    };
     if let (RefOr::Type(target_res), RefOr::Type(incoming_res)) = (target, incoming) {
         if target_res.description != incoming_res.description {
             target_res.description = "Response".into();
@@ -93,9 +151,13 @@ pub(crate) fn merge_into_response(target: &mut RefOr<Response>, incoming: RefOr<
     }
 }
 
-fn merge_response_slot(slot: &mut Option<RefOr<Response>>, incoming: RefOr<Response>) {
+fn merge_response_slot(
+    slot: &mut Option<RefOr<Response>>,
+    incoming: RefOr<Response>,
+    components: Option<&crate::Components>,
+) {
     match slot {
-        Some(existing) => merge_into_response(existing, incoming),
+        Some(existing) => merge_into_response(existing, incoming, components),
         None => *slot = Some(incoming),
     }
 }
@@ -112,14 +174,20 @@ fn is_bodyless_status(code: salvo_core::http::StatusCode) -> bool {
 fn template_for_status(
     code: salvo_core::http::StatusCode,
     template: &RefOr<Response>,
+    components: Option<&crate::Components>,
 ) -> RefOr<Response> {
-    let mut cloned = template.clone();
-    if is_bodyless_status(code)
-        && let RefOr::Type(res) = &mut cloned
-    {
-        res.contents.clear();
+    if !is_bodyless_status(code) {
+        return template.clone();
     }
-    cloned
+    let mut resolved = match template {
+        RefOr::Type(res) => res.clone(),
+        RefOr::Ref(_) => match components.and_then(|c| resolve_response_ref(template, c)) {
+            Some(res) => res,
+            None => return template.clone(),
+        },
+    };
+    resolved.contents.clear();
+    RefOr::Type(resolved)
 }
 
 /// Collection for save [`Operation`]s.
@@ -367,22 +435,50 @@ impl Operation {
         self.operation_id = Some(operation_id);
     }
 
-    pub(crate) fn record_tuple_response(&mut self, response: RefOr<Response>) {
-        merge_response_slot(&mut self.status_tuple_response.tuple, response.clone());
-        self.merge_auto_default_response(response);
+    pub(crate) fn record_tuple_response(
+        &mut self,
+        components: &crate::Components,
+        response: RefOr<Response>,
+    ) {
+        merge_response_slot(
+            &mut self.status_tuple_response.tuple,
+            response.clone(),
+            Some(components),
+        );
+        self.merge_auto_default_response(response, Some(components));
     }
 
     #[cfg(feature = "rfc9457")]
-    pub(crate) fn record_problem_response(&mut self, response: RefOr<Response>) {
-        merge_response_slot(&mut self.status_tuple_response.problem, response.clone());
-        self.merge_auto_default_response(response);
+    pub(crate) fn record_problem_response(
+        &mut self,
+        components: &crate::Components,
+        response: RefOr<Response>,
+    ) {
+        merge_response_slot(
+            &mut self.status_tuple_response.problem,
+            response.clone(),
+            Some(components),
+        );
+        self.merge_auto_default_response(response, Some(components));
     }
 
-    pub(crate) fn record_redirect_response(&mut self, response: RefOr<Response>) {
-        merge_response_slot(&mut self.status_tuple_response.redirect, response);
+    pub(crate) fn record_redirect_response(
+        &mut self,
+        components: &crate::Components,
+        response: RefOr<Response>,
+    ) {
+        merge_response_slot(
+            &mut self.status_tuple_response.redirect,
+            response,
+            Some(components),
+        );
     }
 
-    fn merge_auto_default_response(&mut self, response: RefOr<Response>) {
+    fn merge_auto_default_response(
+        &mut self,
+        response: RefOr<Response>,
+        components: Option<&crate::Components>,
+    ) {
         let can_track_auto = match (
             self.responses.get("default"),
             &self.status_tuple_response.auto_default,
@@ -392,7 +488,7 @@ impl Operation {
             (Some(_), None) => false,
         };
         match self.responses.get_mut("default") {
-            Some(existing) => merge_into_response(existing, response),
+            Some(existing) => merge_into_response(existing, response, components),
             None => {
                 self.responses.insert("default", response);
             }
@@ -403,7 +499,51 @@ impl Operation {
     }
 
     #[doc(hidden)]
+    pub fn merge_response<R: Into<RefOr<Response>>>(
+        &mut self,
+        components: &crate::Components,
+        code: &str,
+        response: R,
+    ) {
+        let response = response.into();
+        match self.responses.get_mut(code) {
+            Some(existing) => merge_into_response(existing, response, Some(components)),
+            None => {
+                self.responses.insert(code, response);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn merge_responses(&mut self, components: &crate::Components, responses: Responses) {
+        for (code, response) in responses {
+            self.merge_response(components, &code, response);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finalize_responses_with_components(
+        &mut self,
+        components: &crate::Components,
+        status_codes: &[salvo_core::http::StatusCode],
+    ) {
+        if status_codes.is_empty() {
+            self.finalize_status_templates_inner(Some(components));
+        } else {
+            self.retain_status_codes_inner(Some(components), status_codes);
+        }
+    }
+
+    #[doc(hidden)]
     pub fn retain_status_codes(&mut self, status_codes: &[salvo_core::http::StatusCode]) {
+        self.retain_status_codes_inner(None, status_codes);
+    }
+
+    fn retain_status_codes_inner(
+        &mut self,
+        components: Option<&crate::Components>,
+        status_codes: &[salvo_core::http::StatusCode],
+    ) {
         if status_codes.is_empty() {
             return;
         }
@@ -439,28 +579,52 @@ impl Operation {
                         continue;
                     }
                     if let Some(template) = &tuple_template {
-                        merge_into_response(existing, template_for_status(*code, template));
+                        merge_into_response(
+                            existing,
+                            template_for_status(*code, template, components),
+                            components,
+                        );
                         tuple_materialized = true;
                     }
                     if is_redir && let Some(redir) = &redirect_template {
-                        merge_into_response(existing, template_for_status(*code, redir));
+                        merge_into_response(
+                            existing,
+                            template_for_status(*code, redir, components),
+                            components,
+                        );
                     }
                     if is_err && let Some(prob) = &problem_template {
-                        merge_into_response(existing, template_for_status(*code, prob));
+                        merge_into_response(
+                            existing,
+                            template_for_status(*code, prob, components),
+                            components,
+                        );
                         problem_materialized = true;
                     }
                     continue;
                 }
                 let mut entry: Option<RefOr<Response>> = None;
                 if let Some(template) = &tuple_template {
-                    merge_response_slot(&mut entry, template_for_status(*code, template));
+                    merge_response_slot(
+                        &mut entry,
+                        template_for_status(*code, template, components),
+                        components,
+                    );
                     tuple_materialized = true;
                 }
                 if is_redir && let Some(redir) = &redirect_template {
-                    merge_response_slot(&mut entry, template_for_status(*code, redir));
+                    merge_response_slot(
+                        &mut entry,
+                        template_for_status(*code, redir, components),
+                        components,
+                    );
                 }
                 if is_err && let Some(prob) = &problem_template {
-                    merge_response_slot(&mut entry, template_for_status(*code, prob));
+                    merge_response_slot(
+                        &mut entry,
+                        template_for_status(*code, prob, components),
+                        components,
+                    );
                     problem_materialized = true;
                 }
                 if let Some(mut entry) = entry {
@@ -478,10 +642,10 @@ impl Operation {
                 let keep_problem = problem_template.filter(|_| !problem_materialized);
                 let mut remaining: Option<RefOr<Response>> = None;
                 if let Some(t) = keep_tuple {
-                    merge_response_slot(&mut remaining, t);
+                    merge_response_slot(&mut remaining, t, components);
                 }
                 if let Some(p) = keep_problem {
-                    merge_response_slot(&mut remaining, p);
+                    merge_response_slot(&mut remaining, p, components);
                 }
                 match remaining {
                     Some(rem) => {
@@ -497,6 +661,10 @@ impl Operation {
 
     #[doc(hidden)]
     pub fn finalize_status_templates(&mut self) {
+        self.finalize_status_templates_inner(None);
+    }
+
+    fn finalize_status_templates_inner(&mut self, components: Option<&crate::Components>) {
         let tuple_template = self.status_tuple_response.tuple.take();
         let problem_template = self.status_tuple_response.problem.take();
         let redirect_template = self.status_tuple_response.redirect.take();
@@ -519,13 +687,25 @@ impl Operation {
             let is_redir = code.is_redirection();
             if let Some(existing) = self.responses.get_mut(&key) {
                 if let Some(template) = &tuple_template {
-                    merge_into_response(existing, template_for_status(code, template));
+                    merge_into_response(
+                        existing,
+                        template_for_status(code, template, components),
+                        components,
+                    );
                 }
                 if is_redir && let Some(redir) = &redirect_template {
-                    merge_into_response(existing, template_for_status(code, redir));
+                    merge_into_response(
+                        existing,
+                        template_for_status(code, redir, components),
+                        components,
+                    );
                 }
                 if is_err && let Some(prob) = &problem_template {
-                    merge_into_response(existing, template_for_status(code, prob));
+                    merge_into_response(
+                        existing,
+                        template_for_status(code, prob, components),
+                        components,
+                    );
                 }
             }
         }

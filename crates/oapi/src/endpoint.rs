@@ -44,33 +44,14 @@ pub trait EndpointOutRegister {
     fn register(components: &mut Components, operation: &mut Operation);
 }
 
-fn merge_response(
-    operation: &mut Operation,
-    code: &str,
-    response: impl Into<crate::RefOr<Response>>,
-) {
-    let response = response.into();
-    match operation.responses.get_mut(code) {
-        Some(existing) => crate::operation::merge_into_response(existing, response),
-        None => {
-            operation.responses.insert(code, response);
-        }
-    }
-}
-
-fn merge_responses(operation: &mut Operation, responses: crate::Responses) {
-    for (code, response) in responses {
-        merge_response(operation, &code, response);
-    }
-}
-
 impl<C> EndpointOutRegister for writing::Json<C>
 where
     C: ToSchema,
 {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_response(operation, "200", Self::to_response(components));
+        let response = Self::to_response(components);
+        operation.merge_response(components, "200", response);
     }
 }
 impl<T, E> EndpointOutRegister for Result<T, E>
@@ -90,7 +71,7 @@ where
 {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_response(operation, "200", Response::new("Ok"));
+        operation.merge_response(components, "200", Response::new("Ok"));
         E::register(components, operation);
     }
 }
@@ -98,7 +79,8 @@ where
 impl EndpointOutRegister for StatusError {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_responses(operation, Self::to_responses(components));
+        let responses = Self::to_responses(components);
+        operation.merge_responses(components, responses);
     }
 }
 
@@ -111,9 +93,9 @@ where
     fn register(components: &mut Components, operation: &mut Operation) {
         let mut responses = Self::to_responses(components);
         if let Some(problem_default) = responses.remove("default") {
-            operation.record_problem_response(problem_default);
+            operation.record_problem_response(components, problem_default);
         }
-        merge_responses(operation, responses);
+        operation.merge_responses(components, responses);
     }
 }
 impl EndpointOutRegister for StatusCode {
@@ -143,8 +125,8 @@ impl EndpointOutRegister for StatusCode {
             Self::PERMANENT_REDIRECT,
             Self::TOO_EARLY,
         ] {
-            merge_response(
-                operation,
+            operation.merge_response(
+                components,
                 code.as_str(),
                 Response::new(
                     code.canonical_reason()
@@ -152,43 +134,48 @@ impl EndpointOutRegister for StatusCode {
                 ),
             );
         }
-        merge_responses(operation, StatusError::to_responses(components));
+        let err_responses = StatusError::to_responses(components);
+        operation.merge_responses(components, err_responses);
     }
 }
 impl EndpointOutRegister for salvo_core::Error {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_responses(operation, Self::to_responses(components));
+        let responses = Self::to_responses(components);
+        operation.merge_responses(components, responses);
     }
 }
 
 impl EndpointOutRegister for &str {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_response(
-            operation,
+        let schema = String::to_schema(components);
+        operation.merge_response(
+            components,
             "200",
-            Response::new("Ok").add_content("text/plain", String::to_schema(components)),
+            Response::new("Ok").add_content("text/plain", schema),
         );
     }
 }
 impl EndpointOutRegister for String {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_response(
-            operation,
+        let schema = Self::to_schema(components);
+        operation.merge_response(
+            components,
             "200",
-            Response::new("Ok").add_content("text/plain", Self::to_schema(components)),
+            Response::new("Ok").add_content("text/plain", schema),
         );
     }
 }
 impl EndpointOutRegister for &String {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        merge_response(
-            operation,
+        let schema = String::to_schema(components);
+        operation.merge_response(
+            components,
             "200",
-            Response::new("Ok").add_content("text/plain", String::to_schema(components)),
+            Response::new("Ok").add_content("text/plain", schema),
         );
     }
 }
@@ -234,14 +221,15 @@ where
             response = response.add_content(media_type, crate::Content::new(text_schema.clone()));
         }
         response = response.add_content("application/json", crate::Content::new(json_schema));
-        merge_response(operation, "200", response);
+        operation.merge_response(components, "200", response);
     }
 }
 
 impl EndpointOutRegister for writing::Redirect {
-    fn register(_components: &mut Components, operation: &mut Operation) {
+    fn register(components: &mut Components, operation: &mut Operation) {
         let location = crate::Header::default().description("Redirect target URI.");
         operation.record_redirect_response(
+            components,
             Response::new("Redirect")
                 .add_header("Location", location.clone())
                 .into(),
@@ -256,8 +244,8 @@ impl EndpointOutRegister for writing::Redirect {
             StatusCode::TEMPORARY_REDIRECT,
             StatusCode::PERMANENT_REDIRECT,
         ] {
-            merge_response(
-                operation,
+            operation.merge_response(
+                components,
                 code.as_str(),
                 Response::new(code.canonical_reason().unwrap_or("Redirect"))
                     .add_header("Location", location.clone()),
@@ -275,13 +263,14 @@ impl EndpointOutRegister for salvo_core::fs::NamedFile {
             crate::Object::with_type(crate::BasicType::String)
                 .format(crate::SchemaFormat::KnownFormat(crate::KnownFormat::Binary)),
         );
-        merge_response(
-            operation,
+        let status_error_schema = StatusError::to_schema(components);
+        operation.merge_response(
+            components,
             "200",
             Response::new("OK").add_content("*/*", crate::Content::new(binary_schema.clone())),
         );
-        merge_response(
-            operation,
+        operation.merge_response(
+            components,
             "206",
             Response::new("Partial Content")
                 .add_content("*/*", crate::Content::new(binary_schema))
@@ -291,11 +280,11 @@ impl EndpointOutRegister for salvo_core::fs::NamedFile {
                         .description("Byte range of the returned partial representation."),
                 ),
         );
-        merge_response(operation, "304", Response::new("Not Modified"));
-        merge_response(operation, "400", Response::new("Bad Request"));
-        merge_response(operation, "412", Response::new("Precondition Failed"));
-        merge_response(
-            operation,
+        operation.merge_response(components, "304", Response::new("Not Modified"));
+        operation.merge_response(components, "400", Response::new("Bad Request"));
+        operation.merge_response(components, "412", Response::new("Precondition Failed"));
+        operation.merge_response(
+            components,
             "416",
             Response::new("Range Not Satisfiable").add_header(
                 "Content-Range",
@@ -303,13 +292,11 @@ impl EndpointOutRegister for salvo_core::fs::NamedFile {
                     .description("Unsatisfied byte range and current representation length."),
             ),
         );
-        merge_response(
-            operation,
+        operation.merge_response(
+            components,
             "500",
-            Response::new("Internal Server Error").add_content(
-                "application/json",
-                crate::Content::new(StatusError::to_schema(components)),
-            ),
+            Response::new("Internal Server Error")
+                .add_content("application/json", crate::Content::new(status_error_schema)),
         );
     }
 }
@@ -322,14 +309,14 @@ where
         let mut inner = Operation::new();
         T::register(components, &mut inner);
         if let Some(tuple_from_inner) = inner.status_tuple_response.tuple.take() {
-            operation.record_tuple_response(tuple_from_inner);
+            operation.record_tuple_response(components, tuple_from_inner);
         }
         #[cfg(feature = "rfc9457")]
         if let Some(problem_from_inner) = inner.status_tuple_response.problem.take() {
-            operation.record_problem_response(problem_from_inner);
+            operation.record_problem_response(components, problem_from_inner);
         }
         if let Some(redirect_from_inner) = inner.status_tuple_response.redirect.take() {
-            operation.record_redirect_response(redirect_from_inner);
+            operation.record_redirect_response(components, redirect_from_inner);
         }
         let _ = inner.responses.remove("default");
         if let Some(mut response) = inner.responses.remove("200") {
@@ -338,15 +325,10 @@ where
             {
                 res.description = "Response".into();
             }
-            operation.record_tuple_response(response);
+            operation.record_tuple_response(components, response);
         }
         for (code, response) in inner.responses {
-            match operation.responses.get_mut(&code) {
-                Some(existing) => crate::operation::merge_into_response(existing, response),
-                None => {
-                    operation.responses.insert(code, response);
-                }
-            }
+            operation.merge_response(components, &code, response);
         }
     }
 }
