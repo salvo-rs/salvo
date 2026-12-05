@@ -253,6 +253,18 @@ impl Debug for ArcHandler {
 
 #[async_trait]
 impl Handler for ArcHandler {
+    fn type_id(&self) -> std::any::TypeId {
+        self.0.type_id()
+    }
+
+    fn type_data(&self) -> Option<&(dyn ::std::any::Any + Send + Sync)> {
+        self.0.type_data()
+    }
+
+    fn type_name(&self) -> &'static str {
+        self.0.type_name()
+    }
+
     async fn handle(
         &self,
         req: &mut Request,
@@ -415,6 +427,18 @@ impl HoopedHandler {
 }
 #[async_trait]
 impl Handler for HoopedHandler {
+    fn type_id(&self) -> std::any::TypeId {
+        self.inner.type_id()
+    }
+
+    fn type_data(&self) -> Option<&(dyn ::std::any::Any + Send + Sync)> {
+        self.inner.type_data()
+    }
+
+    fn type_name(&self) -> &'static str {
+        self.inner.type_name()
+    }
+
     async fn handle(
         &self,
         req: &mut Request,
