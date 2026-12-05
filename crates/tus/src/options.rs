@@ -332,18 +332,27 @@ impl TusOptions {
             self.respect_forwarded_headers,
             HostProto {
                 proto: req.scheme().as_str(),
-                // HTTP/1 absolute-form and HTTP/2-3 :authority both override
-                // Host. The URI scheme remains untrusted on a server request.
-                host: req
-                    .uri()
-                    .authority()
-                    .map(|authority| authority.as_str())
-                    .or_else(|| {
-                        req.headers()
-                            .get(header::HOST)
-                            .and_then(|value| value.to_str().ok())
-                    })
-                    .unwrap_or("localhost"),
+                // On HTTP/1.x, a reverse proxy typically validates `Host` while
+                // leaving an absolute-form target URI untouched; prefer `Host`
+                // so a client-controlled target authority cannot poison `Location`.
+                // On HTTP/2 and HTTP/3, `:authority` is protocol-native.
+                host: if req.version() <= salvo_core::http::Version::HTTP_11 {
+                    req.headers()
+                        .get(header::HOST)
+                        .and_then(|value| value.to_str().ok())
+                        .or_else(|| req.uri().authority().map(|authority| authority.as_str()))
+                        .unwrap_or("localhost")
+                } else {
+                    req.uri()
+                        .authority()
+                        .map(|authority| authority.as_str())
+                        .or_else(|| {
+                            req.headers()
+                                .get(header::HOST)
+                                .and_then(|value| value.to_str().ok())
+                        })
+                        .unwrap_or("localhost")
+                },
             },
         );
 
@@ -920,6 +929,22 @@ mod tests {
         let url = options.generate_upload_url(&mut req, "abc123").unwrap();
 
         assert_eq!(url, "https://uploads.example.com/base/tus-files/abc123");
+    }
+
+    #[test]
+    fn test_generate_upload_url_prefers_host_over_http1_absolute_form_authority() {
+        let options = TusOptions {
+            relative_location: false,
+            ..TusOptions::default()
+        };
+        let mut req = Request::default();
+        *req.uri_mut() = "https://attacker.example/tus-files".parse().unwrap();
+        req.headers_mut()
+            .insert(header::HOST, "trusted.example".parse().unwrap());
+
+        let url = options.generate_upload_url(&mut req, "abc123").unwrap();
+
+        assert_eq!(url, "http://trusted.example/tus-files/abc123");
     }
 
     #[tokio::test]

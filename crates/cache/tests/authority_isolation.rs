@@ -170,3 +170,33 @@ async fn absolute_form_target_does_not_store_another_hosts_representation() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn absolute_form_scheme_mismatch_declines_caching_and_case_folds_host() {
+    use salvo_core::http::ReqBody;
+    use salvo_core::http::uri::Scheme;
+
+    let issuer = RequestIssuer::new();
+
+    // Cleartext HTTP request carrying an https:// absolute-form target must not
+    // poison or read the https cache key.
+    let hyper_req = salvo_core::hyper::Request::builder()
+        .uri("https://one.example/shared")
+        .header("host", "one.example")
+        .body(ReqBody::None)
+        .unwrap();
+    let mut mismatched = Request::from_hyper(hyper_req, Scheme::HTTP);
+    assert!(issuer.issue(&mut mismatched, &Depot::new()).await.is_none());
+
+    // Origin-form Host headers differing only in ASCII case share the same key.
+    let mut lower = Request::new();
+    *lower.uri_mut() = "/shared".parse().unwrap();
+    lower.add_header("host", "one.example", true).unwrap();
+    let mut upper = Request::new();
+    *upper.uri_mut() = "/shared".parse().unwrap();
+    upper.add_header("host", "ONE.Example", true).unwrap();
+    assert_eq!(
+        issuer.issue(&mut lower, &Depot::new()).await,
+        issuer.issue(&mut upper, &Depot::new()).await
+    );
+}

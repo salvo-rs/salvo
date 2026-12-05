@@ -236,6 +236,7 @@ pub struct Request {
     /// The version of the HTTP protocol used.
     pub(crate) version: Version,
     pub(crate) scheme: Scheme,
+    pub(crate) has_explicit_scheme: bool,
     pub(crate) local_addr: SocketAddr,
     pub(crate) remote_addr: SocketAddr,
 
@@ -290,6 +291,7 @@ impl Request {
             body_failure: None,
             version: Version::default(),
             scheme: Scheme::HTTP,
+            has_explicit_scheme: false,
             local_addr: SocketAddr::Unknown,
             remote_addr: SocketAddr::Unknown,
             secure_max_size: None,
@@ -348,6 +350,7 @@ impl Request {
             remote_addr: SocketAddr::Unknown,
             version,
             scheme,
+            has_explicit_scheme: true,
             secure_max_size: None,
             form_limits: FormLimits::default(),
             #[cfg(feature = "matched-path")]
@@ -562,7 +565,14 @@ impl Request {
     /// scheme after validating the source, such as a trusted TLS-terminating proxy.
     #[inline]
     pub fn scheme_mut(&mut self) -> &mut Scheme {
+        self.has_explicit_scheme = true;
         &mut self.scheme
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_explicit_scheme(&self) -> bool {
+        self.has_explicit_scheme
     }
 
     /// Returns the remote (client) socket address.

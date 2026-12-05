@@ -93,10 +93,14 @@ impl Filter for SchemeFilter {
 
     #[inline]
     async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
-        req.uri()
-            .scheme()
-            .map(|s| s == &self.scheme)
-            .unwrap_or(self.fallback)
+        if req.has_explicit_scheme() {
+            req.scheme() == &self.scheme
+        } else {
+            req.uri()
+                .scheme()
+                .map(|s| s == &self.scheme)
+                .unwrap_or(self.fallback)
+        }
     }
     #[inline]
     fn info(&self) -> FilterInfo {
@@ -351,6 +355,30 @@ mod tests {
         assert!(
             PortFilter::new(443)
                 .fallback(true)
+                .filter(&mut req, &mut state)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn scheme_filter_uses_connection_scheme_over_absolute_form_uri() {
+        use crate::http::ReqBody;
+
+        let hyper_req = hyper::Request::builder()
+            .uri("https://example.com/admin")
+            .header("host", "example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        let mut req = Request::from_hyper(hyper_req, Scheme::HTTP);
+        let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+        assert!(
+            !SchemeFilter::new(Scheme::HTTPS)
+                .filter(&mut req, &mut state)
+                .await
+        );
+        assert!(
+            SchemeFilter::new(Scheme::HTTP)
                 .filter(&mut req, &mut state)
                 .await
         );

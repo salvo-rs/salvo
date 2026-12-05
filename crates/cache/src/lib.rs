@@ -245,7 +245,22 @@ impl CacheIssuer for RequestIssuer {
             let _ = write!(key, "{}:{value}", value.len());
         };
         if self.use_scheme {
-            component(req.uri().scheme_str().unwrap_or(req.scheme().as_str()));
+            let scheme = if req.has_explicit_scheme() {
+                // An absolute-form target may name another scheme than the
+                // listener's transport scheme. Handlers can observe either, so
+                // decline caching rather than poisoning the other scheme's key.
+                if req
+                    .uri()
+                    .scheme()
+                    .is_some_and(|uri_scheme| uri_scheme != req.scheme())
+                {
+                    return None;
+                }
+                req.scheme().as_str()
+            } else {
+                req.uri().scheme_str().unwrap_or(req.scheme().as_str())
+            };
+            component(scheme);
         }
         if self.use_authority {
             let authority = match req.uri().authority() {
@@ -277,7 +292,8 @@ impl CacheIssuer for RequestIssuer {
                     host.parse::<salvo_core::http::uri::Authority>().ok()?
                 }
             };
-            component(authority.as_str());
+            let normalized_authority = authority.as_str().to_ascii_lowercase();
+            component(&normalized_authority);
         }
         if self.use_path {
             component(req.uri().path());
