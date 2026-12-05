@@ -131,3 +131,45 @@ async fn configured_lock_deadline_returns_a_retryable_error() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn trusted_proxy_hops_selects_rightmost_proxy_entry_ignoring_client_spoof() {
+    let directory = tempfile::tempdir().unwrap();
+    let tus = Tus::new()
+        .path("/uploads")
+        .relative_location(false)
+        .respect_forwarded_headers(true)
+        .trusted_proxy_hops(1)
+        .storage_root(directory.path())
+        .upload_id_naming_function(|_, _| async { Ok("upload-1".into()) });
+    let service = Service::new(tus.into_router());
+
+    let res = TestClient::post("http://internal.backend/uploads")
+        .add_header("tus-resumable", "1.0.0", true)
+        .add_header("upload-length", "0", true)
+        .add_header(
+            "forwarded",
+            "host=evil.example;proto=http, host=edge.example;proto=https",
+            true,
+        )
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::CREATED));
+    assert_eq!(
+        res.headers()["location"],
+        "https://edge.example/uploads/upload-1"
+    );
+
+    let res_xfh = TestClient::post("http://internal.backend/uploads")
+        .add_header("tus-resumable", "1.0.0", true)
+        .add_header("upload-length", "0", true)
+        .add_header("x-forwarded-host", "spoofed.example, cdn.example", true)
+        .add_header("x-forwarded-proto", "http, https", true)
+        .send(&service)
+        .await;
+    assert_eq!(res_xfh.status_code, Some(StatusCode::CREATED));
+    assert_eq!(
+        res_xfh.headers()["location"],
+        "https://cdn.example/uploads/upload-1"
+    );
+}

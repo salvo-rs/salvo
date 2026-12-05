@@ -253,6 +253,7 @@ impl TusStateHoop {
 #[derive(Clone)]
 pub struct Tus {
     options: TusOptions,
+    pub(crate) trusted_proxy_hops: Option<usize>,
     store: Arc<dyn DataStore>,
 }
 impl std::fmt::Debug for Tus {
@@ -275,6 +276,7 @@ impl Tus {
     pub fn new() -> Self {
         Self {
             options: TusOptions::default(),
+            trusted_proxy_hops: None,
             store: Arc::new(DiskStore::new()),
         }
     }
@@ -285,6 +287,7 @@ impl Tus {
         options.path = normalize_path(&options.path);
         Self {
             options,
+            trusted_proxy_hops: None,
             store: Arc::new(DiskStore::new()),
         }
     }
@@ -344,6 +347,26 @@ impl Tus {
     pub fn absolute_location(mut self, origin: impl Into<String>) -> Self {
         self.options.relative_location = false;
         self.options.canonical_origin = Some(origin.into());
+        self
+    }
+
+    /// Controls whether `Forwarded` and `X-Forwarded-*` headers are consulted when
+    /// generating absolute `Location` URLs without a `canonical_origin`.
+    #[must_use]
+    pub fn respect_forwarded_headers(mut self, yes: bool) -> Self {
+        self.options.respect_forwarded_headers = yes;
+        self
+    }
+
+    /// Sets the number of trusted reverse-proxy hops when
+    /// [`respect_forwarded_headers`](Self::respect_forwarded_headers) is enabled.
+    ///
+    /// Selects the `hops`-th comma-separated entry from the right of `Forwarded`,
+    /// `X-Forwarded-Host`, and `X-Forwarded-Proto` so client-prepended spoofed entries
+    /// on the left are ignored. Passing `0` disables forwarded header overrides.
+    #[must_use]
+    pub fn trusted_proxy_hops(mut self, hops: usize) -> Self {
+        self.trusted_proxy_hops = Some(hops);
         self
     }
 

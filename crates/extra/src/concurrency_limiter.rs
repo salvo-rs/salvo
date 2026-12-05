@@ -24,13 +24,18 @@
 //!     let file = req.file("file").await;
 //!     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
 //!     if let Some(file) = file {
-//!         let dest = format!("temp/{}", file.name().unwrap_or("file"));
-//!         tracing::debug!(dest = %dest, "upload file");
-//!         if let Err(e) = std::fs::copy(file.path(), Path::new(&dest)) {
+//!         let safe_name = file
+//!             .name()
+//!             .and_then(|name| Path::new(name).file_name())
+//!             .and_then(|name| name.to_str())
+//!             .unwrap_or("file");
+//!         let dest = Path::new("temp").join(safe_name);
+//!         tracing::debug!(dest = %dest.display(), "upload file");
+//!         if let Err(e) = std::fs::copy(file.path(), &dest) {
 //!             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
 //!             res.render(Text::Plain(format!("file not found in request: {e}")));
 //!         } else {
-//!             res.render(Text::Plain(format!("File uploaded to {dest}")));
+//!             res.render(Text::Plain(format!("File uploaded to {}", dest.display())));
 //!         }
 //!     } else {
 //!         res.status_code(StatusCode::BAD_REQUEST);

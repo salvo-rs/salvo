@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use salvo_core::http::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
-use salvo_core::http::{FormLimits, HeaderValue, Method, ParseError, StatusCode};
+use salvo_core::http::{FormLimits, HeaderValue, HttpRange, Method, ParseError, StatusCode};
 use salvo_core::test::{RequestBuilder, TestClient};
 use salvo_core::{Request, Response, Router, Service, handler};
 use salvo_jwt_auth::oidc::CachePolicy;
@@ -366,16 +366,87 @@ pub fn tus_state(data: &[u8]) {
     });
 }
 
+pub fn http_range(data: &[u8]) {
+    if data.len() > 2048 {
+        return;
+    }
+    let (size, raw_header) = if let Some((prefix, rest)) = data.split_first_chunk::<8>() {
+        (u64::from_le_bytes(*prefix), rest)
+    } else {
+        (1024u64, data)
+    };
+    let header = String::from_utf8_lossy(raw_header);
+    let effective_size = size.min(i64::MAX as u64);
+    if let Ok(ranges) = HttpRange::parse(&header, size) {
+        for range in &ranges {
+            assert!(range.length > 0);
+            assert!(range.start < effective_size);
+            let end = range
+                .start
+                .checked_add(range.length)
+                .expect("normalized HttpRange start + length must not overflow");
+            assert!(end <= effective_size);
+        }
+        if !ranges.is_empty() && ranges.len() <= 64 {
+            let formatted = ranges
+                .iter()
+                .map(|r| format!("{}-{}", r.start, r.start + r.length - 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let reparsed = HttpRange::parse(&format!("bytes={formatted}"), size)
+                .expect("canonical normalized byte ranges must reparse");
+            assert_eq!(reparsed.len(), ranges.len());
+            for (lhs, rhs) in ranges.iter().zip(reparsed.iter()) {
+                assert_eq!((lhs.start, lhs.length), (rhs.start, rhs.length));
+            }
+        }
+    }
+}
+
+pub fn flat_parser(data: &[u8]) {
+    use std::collections::HashMap;
+
+    if data.len() > 2048 {
+        return;
+    }
+    let text = String::from_utf8_lossy(data);
+    let bracketed = format!("[{text}]");
+    let encoded: String = data
+        .iter()
+        .flat_map(|b| match *b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'[' | b']' | b',' | b'-' | b'_' => {
+                vec![*b as char]
+            }
+            other => format!("%{other:02X}").chars().collect(),
+        })
+        .collect();
+    let url = format!("http://localhost/?items={encoded}&nums={encoded}&raw={encoded}");
+    if let Ok(uri) = url.parse::<salvo_core::http::uri::Uri>() {
+        let mut req = Request::new();
+        req.set_uri(uri);
+        if let Ok(hv) = HeaderValue::from_str(&bracketed) {
+            req.headers_mut().insert("items", hv);
+        }
+        let _ = req.query::<Vec<String>>("items");
+        let _ = req.query::<Vec<i64>>("nums");
+        let _ = req.query::<(String, String)>("raw");
+        let _ = req.parse_queries::<HashMap<String, Vec<String>>>();
+        let _ = req.parse_headers::<HashMap<String, Vec<String>>>();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    const TARGETS: [(&str, fn(&[u8])); 6] = [
+    const TARGETS: [(&str, fn(&[u8])); 8] = [
         ("path_filter", path_filter),
         ("cache_control", cache_control),
         ("openapi_roundtrip", openapi_roundtrip),
         ("conditional_headers", conditional_headers),
         ("multipart", multipart),
         ("tus_state", tus_state),
+        ("http_range", http_range),
+        ("flat_parser", flat_parser),
     ];
     #[test]
     fn checked_in_corpus_replays_the_same_properties() {
@@ -413,8 +484,12 @@ mod tests {
             multipart(&data);
             tus_state(&data);
             path_filter(&data);
+            http_range(&data);
+            flat_parser(&data);
         }
         path_filter(b"/articles/{id}/%2e%2e/%e7%94%a8%e6%88%b7%2fadmin");
         path_filter(b"/{name}.{ext}//foo\\bar%00");
+        http_range(b"\x10\x00\x00\x00\x00\x00\x00\x00bytes=0-3,8-15,-4");
+        flat_parser(br#"  ["hello\"world", 'single\'quote', unquoted]"#);
     }
 }
