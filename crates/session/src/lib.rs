@@ -78,7 +78,7 @@ use saysion::base64::Engine as _;
 use saysion::base64::engine::general_purpose;
 use saysion::hmac::{Hmac, Mac};
 use saysion::sha2::Sha256;
-pub use saysion::{CookieStore, MemoryStore, Session, SessionStore};
+pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionStore};
 
 /// Key for store data in depot.
 pub const SESSION_KEY: &str = "::salvo::session";
@@ -448,13 +448,13 @@ where
         let loaded_id = loaded.as_ref().map(|session| session.id().to_owned());
         let is_new = loaded.is_none();
         let mut session = loaded.unwrap_or_default();
+        let mut ttl_renewed_existing = false;
         if let Some(ttl) = self.session_ttl {
             session.expire_in(ttl);
-            if is_new {
-                // The default expiry is the initial state of this fresh, unshared session.
-                // Downstream data or expiry changes must still trigger a save.
-                session.reset_data_changed();
-            }
+            ttl_renewed_existing = !is_new;
+            // Reset change tracking after applying the middleware's baseline TTL so
+            // `session.data_changed()` tracks downstream handler mutations only.
+            session.reset_data_changed();
         }
 
         depot.insert(SESSION_KEY, session);
@@ -499,8 +499,12 @@ where
             let secure_cookie =
                 self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
             res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
-        } else if self.save_unchanged || session.data_changed() {
+        } else if self.save_unchanged || ttl_renewed_existing || session.data_changed() {
             let active_id = session.id().to_owned();
+            let passive_renewal_only = !is_new
+                && !session.data_changed()
+                && replaced_sessions.is_empty()
+                && loaded_id.as_deref() == Some(active_id.as_str());
             match self.store.store_session(session).await {
                 Ok(cookie_value) => {
                     if !self
@@ -521,6 +525,12 @@ where
                         let cookie = self.build_cookie(secure_cookie, cookie_value);
                         res.add_cookie(cookie);
                     }
+                }
+                Err(e) if passive_renewal_only && e.downcast_ref::<SessionConflict>().is_some() => {
+                    tracing::debug!(
+                        error = ?e,
+                        "skipping passive renewal of concurrently removed or rotated session"
+                    );
                 }
                 Err(e) => {
                     tracing::error!(error = ?e, "store session error");
@@ -554,7 +564,22 @@ where
     #[inline]
     async fn load(&self, cookie_value: Option<String>) -> saysion::Result<Option<Session>> {
         let session = match cookie_value {
-            Some(cookie_value) => self.store.load_session(cookie_value).await?,
+            Some(cookie_value) => match self.store.load_session(cookie_value).await {
+                Ok(session) => session,
+                Err(error)
+                    if error
+                        .downcast_ref::<saysion::base64::DecodeError>()
+                        .is_some()
+                        || error.downcast_ref::<SessionConflict>().is_some() =>
+                {
+                    tracing::debug!(
+                        error = ?error,
+                        "ignoring unrecognized or conflicted session cookie value"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            },
             None => None,
         };
 
@@ -1811,5 +1836,139 @@ mod tests {
                 "save_unchanged={save_unchanged}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_revocation_during_readonly_request_preserves_response_under_fail_closed() {
+        struct ConcurrentRevokeDashboard {
+            store: MemoryStore,
+            raw_cookie: String,
+        }
+
+        #[async_trait]
+        impl Handler for ConcurrentRevokeDashboard {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                // Simulate another tab completing logout while this read-only request
+                // (whose sliding TTL was bumped by middleware) is in flight.
+                let loaded_elsewhere = self
+                    .store
+                    .load_session(self.raw_cookie.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                self.store.destroy_session(loaded_elsewhere).await.unwrap();
+
+                let user: String = depot.session().unwrap().get("user").unwrap();
+                res.render(format!("dashboard:{user}"));
+            }
+        }
+
+        let store = MemoryStore::new();
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let handler = SessionHandler::builder(store.clone(), secret)
+            .store_error_policy(StoreErrorPolicy::FailClosed)
+            .build()
+            .unwrap();
+
+        let mut alice = Session::new();
+        alice.insert("user", "alice").unwrap();
+        let alice_raw = store.store_session(alice).await.unwrap().unwrap();
+        let alice_cookie = handler.build_cookie(false, alice_raw.clone());
+
+        let service = Service::new(Router::new().hoop(handler).get(ConcurrentRevokeDashboard {
+            store: store.clone(),
+            raw_cookie: alice_raw.clone(),
+        }));
+
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!("{}={}", alice_cookie.name(), alice_cookie.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "dashboard:alice");
+        assert!(!res.headers().contains_key(SET_COOKIE));
+        assert!(
+            store.load_session(alice_raw).await.unwrap().is_none(),
+            "revoked session must not be resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn incompatible_signed_cookie_format_falls_back_cleanly_under_fail_closed() {
+        #[handler]
+        async fn whoami(depot: &mut Depot) -> String {
+            depot
+                .session()
+                .and_then(|s| s.get::<String>("user"))
+                .unwrap_or_else(|| "anonymous".to_owned())
+        }
+
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let legacy_cookie_handler = SessionHandler::builder(CookieStore::new(), secret)
+            .save_unchanged(false)
+            .build()
+            .unwrap();
+        let mut legacy_session = Session::new();
+        legacy_session.insert("user", "legacy").unwrap();
+        let legacy_raw = CookieStore::new()
+            .store_session(legacy_session)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_signed = legacy_cookie_handler.build_cookie(false, legacy_raw);
+
+        let memory_store = MemoryStore::new();
+        let mut alice = Session::new();
+        alice.insert("user", "alice").unwrap();
+        let alice_raw = memory_store.store_session(alice).await.unwrap().unwrap();
+
+        let server_handler = SessionHandler::builder(memory_store, secret)
+            .save_unchanged(false)
+            .store_error_policy(StoreErrorPolicy::FailClosed)
+            .build()
+            .unwrap();
+        let alice_signed = server_handler.build_cookie(false, alice_raw);
+        let service = Service::new(Router::new().hoop(server_handler).get(whoami));
+
+        // 1. Standalone legacy CookieStore token degrades to anonymous instead of HTTP 503.
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!("{}={}", legacy_signed.name(), legacy_signed.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "anonymous");
+
+        // 2. Shadowing legacy CookieStore token does not block a valid server session cookie.
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!(
+                    "{}={}; {}={}",
+                    legacy_signed.name(),
+                    legacy_signed.value(),
+                    alice_signed.name(),
+                    alice_signed.value()
+                ),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "alice");
     }
 }
