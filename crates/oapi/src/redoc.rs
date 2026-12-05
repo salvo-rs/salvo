@@ -8,7 +8,7 @@ use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 use std::borrow::Cow;
 
-use crate::html::{description_meta, escape_html, json_string, keywords_meta};
+use crate::html::{description_meta, escape_html, json_string, keywords_meta, sri_attrs};
 
 const INDEX_TMPL: &str = r#"
 <!DOCTYPE html>
@@ -29,7 +29,7 @@ const INDEX_TMPL: &str = r#"
 
   <body>
     <div id="redoc-container"></div>
-    <script src="{{lib_url}}"></script>
+    <script src="{{lib_url}}"{{sri_attrs}}></script>
     <script>
       Redoc.init(
         {{spec_url}},
@@ -53,6 +53,8 @@ pub struct ReDoc {
     pub description: Option<Cow<'static, str>>,
     /// The lib url path.
     pub lib_url: Cow<'static, str>,
+    /// Optional Subresource Integrity hash (e.g. `"sha384-..."`) for `lib_url`.
+    pub integrity: Option<Cow<'static, str>>,
     /// The spec url path.
     pub spec_url: Cow<'static, str>,
 }
@@ -76,6 +78,7 @@ impl ReDoc {
             keywords: None,
             description: None,
             lib_url: "https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js".into(),
+            integrity: None,
             spec_url: spec_url.into(),
         }
     }
@@ -108,6 +111,16 @@ impl ReDoc {
         self
     }
 
+    /// Set the Subresource Integrity (`integrity`) hash for the external `lib_url` script.
+    ///
+    /// Pair this with a version-pinned [`Self::lib_url`] so browsers verify the CDN bundle
+    /// with `integrity="..." crossorigin="anonymous"`.
+    #[must_use]
+    pub fn integrity(mut self, integrity: impl Into<Cow<'static, str>>) -> Self {
+        self.integrity = Some(integrity.into());
+        self
+    }
+
     /// Consumes the [`ReDoc`] and returns [`Router`] with the [`ReDoc`] as handler.
     pub fn into_router(self, path: impl Into<String>) -> Router {
         Router::with_path(path.into()).goal(self)
@@ -127,12 +140,38 @@ impl Handler for ReDoc {
             .as_ref()
             .map(|s| description_meta(s))
             .unwrap_or_default();
+        let sri = sri_attrs(self.integrity.as_deref());
         let html = INDEX_TMPL
             .replacen("{{spec_url}}", &json_string(&self.spec_url), 1)
             .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
+            .replacen("{{sri_attrs}}", &sri, 1)
             .replacen("{{description}}", &description, 1)
             .replacen("{{keywords}}", &keywords, 1)
             .replacen("{{title}}", &escape_html(&self.title), 1);
         res.render(Text::Html(html));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo_core::test::{ResponseExt, TestClient};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn redoc_renders_subresource_integrity_when_configured() {
+        let doc = ReDoc::new("/openapi.json")
+            .lib_url("https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js")
+            .integrity("sha384-redocdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(doc))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(
+            r#"<script src="https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js" integrity="sha384-redocdigest" crossorigin="anonymous"></script>"#
+        ));
     }
 }

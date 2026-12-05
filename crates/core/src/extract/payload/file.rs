@@ -70,7 +70,9 @@ impl<'ex> Extractible<'ex> for FormFile {
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        panic!("query parameter cannot be extracted from request")
+        Err(ParseError::other(
+            "form file cannot be extracted without a field name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -122,7 +124,9 @@ impl<'ex> Extractible<'ex> for FormFiles {
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        panic!("query parameter cannot be extracted from request")
+        Err(ParseError::other(
+            "form file cannot be extracted without a field name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -138,5 +142,18 @@ impl<'ex> Extractible<'ex> for FormFiles {
                 .map(FormFile::new)
                 .collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extract_without_arg_returns_error_instead_of_panicking() {
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        assert!(FormFile::extract(&mut req, &mut depot).await.is_err());
+        assert!(FormFiles::extract(&mut req, &mut depot).await.is_err());
     }
 }

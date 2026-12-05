@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 
-use crate::html::{description_meta, escape_html, keywords_meta, style_text};
+use crate::html::{description_meta, escape_html, keywords_meta, sri_attrs, style_text};
 
 const INDEX_TMPL: &str = r#"
 <!DOCTYPE html>
@@ -27,7 +27,7 @@ const INDEX_TMPL: &str = r#"
 
   <body>{{header}}
     <script id="api-reference" data-url="{{spec_url}}"></script>
-    <script src="{{lib_url}}"></script>
+    <script src="{{lib_url}}"{{sri_attrs}}></script>
   </body>
 </html>
 "#;
@@ -48,6 +48,8 @@ pub struct Scalar {
     pub header: Option<Cow<'static, str>>,
     /// The lib url path.
     pub lib_url: Cow<'static, str>,
+    /// Optional Subresource Integrity hash (e.g. `"sha384-..."`) for `lib_url`.
+    pub integrity: Option<Cow<'static, str>>,
     /// The spec url path.
     pub spec_url: Cow<'static, str>,
 }
@@ -72,6 +74,7 @@ impl Scalar {
             style: Some(Cow::from(DEFAULT_STYLE)),
             header: None,
             lib_url: "https://cdn.jsdelivr.net/npm/@scalar/api-reference".into(),
+            integrity: None,
             spec_url: spec_url.into(),
         }
     }
@@ -104,6 +107,16 @@ impl Scalar {
         self
     }
 
+    /// Set the Subresource Integrity (`integrity`) hash for the external `lib_url` script.
+    ///
+    /// Pair this with a version-pinned [`Self::lib_url`] so browsers verify the CDN bundle
+    /// with `integrity="..." crossorigin="anonymous"`.
+    #[must_use]
+    pub fn integrity(mut self, integrity: impl Into<Cow<'static, str>>) -> Self {
+        self.integrity = Some(integrity.into());
+        self
+    }
+
     /// Consumes the [`Scalar`] and returns [`Router`] with the [`Scalar`] as handler.
     pub fn into_router(self, path: impl Into<String>) -> Router {
         Router::with_path(path.into()).goal(self)
@@ -128,8 +141,10 @@ impl Handler for Scalar {
             .map(|s| style_text(s))
             .unwrap_or_default();
         let header = self.header.as_deref().map(escape_html).unwrap_or_default();
+        let sri = sri_attrs(self.integrity.as_deref());
         let html = INDEX_TMPL
             .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
+            .replacen("{{sri_attrs}}", &sri, 1)
             .replacen("{{spec_url}}", &escape_html(&self.spec_url), 1)
             .replacen("{{header}}", &header, 1)
             .replacen("{{style}}", &style, 1)
@@ -275,5 +290,23 @@ mod tests {
         assert!(html.contains("<\\/style><script>alert(1)<\\/script>"));
         assert!(!html.contains(r#"<img src=x onerror=alert(1)>"#));
         assert!(!html.contains("</style><script>alert(1)</script>"));
+        assert!(!html.contains("integrity="));
+    }
+
+    #[tokio::test]
+    async fn scalar_renders_subresource_integrity_when_configured() {
+        let scalar = Scalar::new("/openapi.json")
+            .lib_url("https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0")
+            .integrity("sha384-testdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(scalar))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(
+            r#"<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0" integrity="sha384-testdigest" crossorigin="anonymous"></script>"#
+        ));
     }
 }
