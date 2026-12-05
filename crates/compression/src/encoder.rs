@@ -46,7 +46,8 @@ impl CompressionLevel {
     #[cfg(feature = "brotli")]
     fn into_brotli(self) -> BrotliEncoder<Writer> {
         let quality = match self {
-            Self::Fastest | Self::Default => 0,
+            Self::Fastest => 0,
+            Self::Default => 4,
             Self::Minsize => 11,
             Self::Precise(quality) => quality.min(11),
         };
@@ -61,7 +62,8 @@ impl CompressionLevel {
     #[cfg(feature = "deflate")]
     fn into_deflate(self) -> ZlibEncoder<Writer> {
         let compression = match self {
-            Self::Fastest | Self::Default => flate2::Compression::fast(),
+            Self::Fastest => flate2::Compression::fast(),
+            Self::Default => flate2::Compression::default(),
             Self::Minsize => flate2::Compression::best(),
             Self::Precise(quality) => flate2::Compression::new(quality.min(10)),
         };
@@ -71,7 +73,8 @@ impl CompressionLevel {
     #[cfg(feature = "gzip")]
     fn into_gzip(self) -> GzEncoder<Writer> {
         let compression = match self {
-            Self::Fastest | Self::Default => flate2::Compression::fast(),
+            Self::Fastest => flate2::Compression::fast(),
+            Self::Default => flate2::Compression::default(),
             Self::Minsize => flate2::Compression::best(),
             Self::Precise(quality) => flate2::Compression::new(quality.min(10)),
         };
@@ -81,7 +84,8 @@ impl CompressionLevel {
     #[cfg(feature = "zstd")]
     fn into_zstd(self) -> ZstdEncoder<'static, Writer> {
         let quality = match self {
-            Self::Fastest | Self::Default => 1,
+            Self::Fastest => 1,
+            Self::Default => 3,
             Self::Minsize => 21,
             Self::Precise(quality) => quality.min(21) as i32,
         };
@@ -261,5 +265,24 @@ mod tests {
         let mut decompressed = String::new();
         decoder.read_to_string(&mut decompressed).unwrap();
         assert_eq!(decompressed, "hello");
+    }
+
+    #[cfg(feature = "brotli")]
+    #[test]
+    fn default_level_compresses_better_than_fastest_uncompressed_mode() {
+        let sample: Vec<u8> = "salvo web framework compression benchmark payload "
+            .bytes()
+            .cycle()
+            .take(16 * 1024)
+            .collect();
+        let mut fastest = Encoder::new(CompressionAlgo::Brotli, CompressionLevel::Fastest);
+        fastest.write(&sample).unwrap();
+        let fastest_out = fastest.finish().unwrap();
+
+        let mut default = Encoder::new(CompressionAlgo::Brotli, CompressionLevel::Default);
+        default.write(&sample).unwrap();
+        let default_out = default.finish().unwrap();
+
+        assert!(default_out.len() < fastest_out.len());
     }
 }
