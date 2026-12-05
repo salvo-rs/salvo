@@ -30,7 +30,7 @@ use salvo_core::Depot;
 use salvo_core::http::header::{AGE, CACHE_CONTROL};
 use salvo_core::http::headers::{Date, HeaderMapExt};
 use salvo_core::http::uri::Uri;
-use salvo_core::http::{HeaderMap, HeaderValue};
+use salvo_core::http::{HeaderMap, HeaderValue, StatusCode};
 use salvo_core::hyper::Request as HyperRequest;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -50,6 +50,7 @@ pub(super) type HyperClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>
 const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const OIDC_CONFIG_MAX_BYTES: usize = 64 * 1024;
 const OIDC_JWKS_MAX_BYTES: usize = 1024 * 1024;
+const OIDC_DISCOVERY_MAX_AGE: Duration = Duration::from_secs(3600);
 // Freshness is independent from refresh admission. Sequential unknown kids and
 // responses requiring per-use validation must not amplify provider traffic.
 const OIDC_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
@@ -99,6 +100,7 @@ fn resolve_or_else<T, E>(
 pub struct OidcDecoder {
     issuer: String,
     http_client: HyperClient,
+    jwks_uri: Arc<RwLock<Option<(Uri, Instant)>>>,
     cache: Arc<RwLock<JwkSetStore>>,
     cache_state: Arc<CacheState>,
     notifier: Arc<Notify>,
@@ -255,6 +257,7 @@ where
         let decoder = OidcDecoder {
             issuer,
             http_client,
+            jwks_uri: Arc::new(RwLock::new(None)),
             cache,
             cache_state,
             notifier: Arc::new(Notify::new()),
@@ -319,14 +322,29 @@ impl OidcDecoder {
         }
         Ok(config)
     }
-    async fn jwks_uri(&self) -> Result<String, JwtAuthError> {
-        Ok(self.get_config().await?.jwks_uri)
+    async fn discover_jwks_uri(&self) -> Result<Uri, JwtAuthError> {
+        let uri = self.get_config().await?.jwks_uri.parse::<Uri>()?;
+        *self.jwks_uri.write().await = Some((uri.clone(), Instant::now()));
+        Ok(uri)
     }
 
-    /// Triggers an HTTP Request to get a fresh `JwkSet`
-    async fn get_jwks(&self) -> Result<JwkSetFetch, JwtAuthError> {
-        let uri = self.jwks_uri().await?.parse::<Uri>()?;
-        // Get the jwks endpoint
+    async fn resolve_jwks_uri(&self) -> Result<(Uri, bool), JwtAuthError> {
+        {
+            let cached = self.jwks_uri.read().await;
+            if let Some((uri, fetched_at)) = cached.as_ref()
+                && fetched_at.elapsed() < OIDC_DISCOVERY_MAX_AGE
+            {
+                return Ok((uri.clone(), true));
+            }
+        }
+        Ok((self.discover_jwks_uri().await?, false))
+    }
+
+    async fn fetch_jwks_response(
+        &self,
+        uri: Uri,
+    ) -> Result<(salvo_core::hyper::Response<salvo_core::hyper::body::Incoming>, Instant), JwtAuthError>
+    {
         tracing::debug!("Requesting JWKS From Uri: {uri}");
         let request_started = Instant::now();
         let mut request = HyperRequest::new(Full::new(Bytes::new()));
@@ -337,6 +355,13 @@ impl OidcDecoder {
         let res = timeout(OIDC_HTTP_TIMEOUT, self.http_client.request(request))
             .await
             .map_err(|_| JwtAuthError::OidcHttpTimeout)??;
+        Ok((res, request_started))
+    }
+
+    /// Triggers an HTTP Request to get a fresh `JwkSet`
+    async fn get_jwks(&self) -> Result<JwkSetFetch, JwtAuthError> {
+        let (uri, from_cache) = self.resolve_jwks_uri().await?;
+        let (res, request_started) = self.fetch_jwks_request_with_fallback(uri, from_cache).await?;
         if !res.status().is_success() {
             return Err(JwtAuthError::OidcHttpStatus(res.status()));
         }
@@ -357,6 +382,22 @@ impl OidcDecoder {
             initial_age,
             restrictions,
         })
+    }
+
+    async fn fetch_jwks_request_with_fallback(
+        &self,
+        uri: Uri,
+        from_cache: bool,
+    ) -> Result<(salvo_core::hyper::Response<salvo_core::hyper::body::Incoming>, Instant), JwtAuthError>
+    {
+        let (res, started) = self.fetch_jwks_response(uri.clone()).await?;
+        if from_cache && matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            let refreshed = self.discover_jwks_uri().await?;
+            if refreshed != uri {
+                return self.fetch_jwks_response(refreshed).await;
+            }
+        }
+        Ok((res, started))
     }
 
     /// Triggers an immediate update from the JWKS URL
@@ -417,43 +458,66 @@ impl OidcDecoder {
             read.restrictions.revalidate || read.restrictions.no_store
         };
         if requires_validation {
-            return self.revalidate_for_use(kid).await;
+            return self.revalidate_for_use(kid, false).await;
         }
-        // Check to see if we have the kid
-        if let Ok(Some(key)) = self.get_kid(kid).await {
-            // if we have it, then return it
-            Ok(key)
-        } else {
-            // The initiating lookup owns this refresh, so it can use a validated
-            // transient key even if the response switches to no-cache/no-store.
-            match self.revalidate_for_use(kid).await {
-                Ok(key) => Ok(key),
-                Err(error) => {
-                    // Another lookup may own the shared refresh. Cacheable
-                    // responses can be reused by waiters; per-use responses cannot.
-                    self.wait_update().await;
-                    self.get_kid(kid).await.ok().flatten().ok_or(error)
+        // Distinguish a missing kid in a still-usable cache from an expired cache:
+        // unauthenticated unknown-kid probes use a dedicated miss cooldown so they
+        // cannot starve scheduled refreshes when the cache's max-age expires.
+        match self.get_kid(kid).await {
+            Ok(Some(key)) => Ok(key),
+            lookup => {
+                let is_miss = matches!(lookup, Ok(None));
+                // The initiating lookup owns this refresh, so it can use a validated
+                // transient key even if the response switches to no-cache/no-store.
+                match self.revalidate_for_use(kid, is_miss).await {
+                    Ok(key) => Ok(key),
+                    Err(error) => {
+                        // Another lookup may own the shared refresh. Cacheable
+                        // responses can be reused by waiters; per-use responses cannot.
+                        self.wait_update().await;
+                        self.get_kid(kid).await.ok().flatten().ok_or(error)
+                    }
                 }
             }
         }
     }
 
-    async fn revalidate_for_use(&self, kid: &str) -> Result<Arc<DecodingInfo>, JwtAuthError> {
-        if !self
-            .cache_state
-            .begin_revalidation_after(self.revalidation_interval)
-        {
+    async fn revalidate_for_use(
+        &self,
+        kid: &str,
+        is_miss: bool,
+    ) -> Result<Arc<DecodingInfo>, JwtAuthError> {
+        let claimed = if is_miss {
+            self.cache_state
+                .begin_miss_revalidation_after(self.revalidation_interval)
+        } else {
+            self.cache_state
+                .begin_revalidation_after(self.revalidation_interval)
+        };
+        if !claimed {
             return Err(JwtAuthError::CacheError);
         }
         // A cancelled validation must release the claim, too.
-        struct Claim<'a>(&'a CacheState, &'a Notify);
+        struct Claim<'a> {
+            state: &'a CacheState,
+            notifier: &'a Notify,
+            is_miss: bool,
+        }
         impl Drop for Claim<'_> {
             fn drop(&mut self) {
-                self.0.finish_revalidation();
-                self.1.notify_waiters();
+                if self.is_miss {
+                    self.state.finish_miss_revalidation();
+                } else {
+                    self.state.finish_revalidation();
+                }
+                self.notifier.notify_waiters();
             }
         }
-        let _claim = Claim(&self.cache_state, &self.notifier);
+        let _claim = Claim {
+            state: &self.cache_state,
+            notifier: &self.notifier,
+            is_miss,
+        };
         let fetch = match self.get_jwks().await {
             Ok(fetch) => fetch,
             Err(error) => {
@@ -1387,5 +1451,169 @@ mod tests {
                 .as_ref()
                 .is_some_and(|iss| !iss.contains("https://issuer.example"))
         );
+    }
+
+    #[test]
+    fn transient_upstream_error_classification_distinguishes_token_errors() {
+        assert!(JwtAuthError::OidcHttpTimeout.is_transient_upstream_error());
+        assert!(
+            JwtAuthError::OidcHttpStatus(StatusCode::SERVICE_UNAVAILABLE)
+                .is_transient_upstream_error()
+        );
+        assert!(
+            JwtAuthError::OidcHttpStatus(StatusCode::TOO_MANY_REQUESTS)
+                .is_transient_upstream_error()
+        );
+        assert!(!JwtAuthError::OidcHttpStatus(StatusCode::NOT_FOUND).is_transient_upstream_error());
+        assert!(!JwtAuthError::MissingKid.is_transient_upstream_error());
+        assert!(!JwtAuthError::InvalidJwk.is_transient_upstream_error());
+    }
+
+    #[tokio::test]
+    async fn discovery_uri_is_cached_and_rediscovered_on_404_jwks_rotation() {
+        let _ = crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let jwks_path = Arc::new(std::sync::RwLock::new("/jwks-v1".to_owned()));
+        let discovery_hits = Arc::new(AtomicUsize::new(0));
+        let jwks_hits = Arc::new(AtomicUsize::new(0));
+        let (srv_issuer, srv_path, srv_disc, srv_jwks) = (
+            issuer.clone(),
+            Arc::clone(&jwks_path),
+            Arc::clone(&discovery_hits),
+            Arc::clone(&jwks_hits),
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (issuer, path, disc_hits, jwks_hits) = (
+                    srv_issuer.clone(),
+                    Arc::clone(&srv_path),
+                    Arc::clone(&srv_disc),
+                    Arc::clone(&srv_jwks),
+                );
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: salvo_core::hyper::Request<_>| {
+                        let req_path = req.uri().path().to_owned();
+                        let current_jwks_path = path.read().unwrap().clone();
+                        let (status, body) = if req_path == "/.well-known/openid-configuration" {
+                            disc_hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                json!({
+                                    "issuer": issuer,
+                                    "jwks_uri": format!("{issuer}{current_jwks_path}")
+                                })
+                                .to_string(),
+                            )
+                        } else if req_path == current_jwks_path {
+                            jwks_hits.fetch_add(1, Ordering::SeqCst);
+                            let kid = if req_path == "/jwks-v2" { "v2" } else { "v1" };
+                            (
+                                StatusCode::OK,
+                                json!({"keys":[{"kty":"oct","kid":kid,"alg":"HS256","k":"c2VjcmV0"}]})
+                                    .to_string(),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, String::new())
+                        };
+                        async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(CACHE_CONTROL, "max-age=1, must-revalidate")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let decoder = OidcDecoder::builder(&issuer)
+            .audience("test-client")
+            .allow_symmetric_jwks(true)
+            .http_client(test_http_client())
+            .build()
+            .await
+            .unwrap()
+            .revalidation_interval(Duration::ZERO);
+        assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+        // Refreshing JWKS after cache expiry reuses the cached jwks_uri without re-hitting discovery.
+        decoder.cache_state.set_response_age(Duration::from_secs(3));
+        assert!(decoder.get_kid_retry("v1").await.is_ok());
+        assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 2);
+
+        // When the IdP moves jwks_uri and returns 404 on the old endpoint, discovery refreshes automatically.
+        *jwks_path.write().unwrap() = "/jwks-v2".to_owned();
+        decoder.cache_state.set_response_age(Duration::from_secs(3));
+        assert!(decoder.get_kid_retry("v2").await.is_ok());
+        assert_eq!(discovery_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_miss_cooldown_does_not_starve_expired_cache_refresh() {
+        let _ = crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = json!({"issuer":issuer,"jwks_uri":format!("{issuer}/jwks")}).to_string();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let discovery = discovery.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: salvo_core::hyper::Request<_>| {
+                        let body = if req.uri().path() == "/jwks" {
+                            json!({"keys":[{"kty":"oct","kid":"valid","alg":"HS256","k":"c2VjcmV0"}]})
+                                .to_string()
+                        } else {
+                            discovery.clone()
+                        };
+                        async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header(CACHE_CONTROL, "max-age=60, must-revalidate")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let decoder = OidcDecoder::builder(&issuer)
+            .audience("test-client")
+            .allow_symmetric_jwks(true)
+            .http_client(test_http_client())
+            .build()
+            .await
+            .unwrap()
+            .revalidation_interval(Duration::from_secs(3600));
+
+        // Unauthenticated unknown-kid probe consumes the miss refresh budget while cache is fresh.
+        assert!(decoder.get_kid_retry("attacker-unknown-kid").await.is_err());
+
+        // When the cache subsequently expires, legitimate revalidation still has its own budget.
+        decoder
+            .cache_state
+            .set_response_age(Duration::from_secs(120));
+        assert!(
+            decoder.get_kid_retry("valid").await.is_ok(),
+            "unknown-kid probes must not starve expired-cache revalidation"
+        );
+        server.abort();
     }
 }
