@@ -1,13 +1,16 @@
 //! Compress the body of a response.
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::{Error as IoError, Result as IoResult};
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, Stream};
 use salvo_core::BoxedError;
 use salvo_core::http::body::{Body, BytesFrame, HyperBody, ResBody};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use super::{CompressionAlgo, CompressionLevel, Encoder};
@@ -17,39 +20,96 @@ use super::{CompressionAlgo, CompressionLevel, Encoder};
 const MAX_CHUNK_SIZE_ENCODE_IN_PLACE: usize = 16 * 1024;
 
 type Encoded = (Option<Encoder>, Bytes);
+type EncodingFuture = Pin<Box<dyn Future<Output = IoResult<Encoded>> + Send>>;
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle alone detaches its task. Abort queued work
+        // when the response is no longer needed; a blocking task that has
+        // already started keeps its semaphore permit until it finishes.
+        self.0.abort();
+    }
+}
+
+fn default_blocking_capacity() -> Arc<Semaphore> {
+    static CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    CAPACITY
+        .get_or_init(|| {
+            let permits = std::thread::available_parallelism()
+                .map_or(2, |n| n.get().saturating_mul(2).clamp(2, 64));
+            Arc::new(Semaphore::new(permits))
+        })
+        .clone()
+}
+
+fn spawn_bounded_encoding(
+    capacity: Arc<Semaphore>,
+    work: impl FnOnce() -> IoResult<Encoded> + Send + 'static,
+) -> EncodingFuture {
+    if let Ok(permit) = capacity.clone().try_acquire_owned() {
+        let mut task = AbortOnDrop(spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        }));
+        return Box::pin(async move {
+            (&mut task.0)
+                .await
+                .map_err(|e| IoError::other(format!("blocking compression task failed: {e}")))?
+        });
+    }
+    Box::pin(async move {
+        let permit = capacity
+            .acquire_owned()
+            .await
+            .map_err(|e| IoError::other(format!("compression semaphore closed: {e}")))?;
+        let mut task = AbortOnDrop(spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        }));
+        (&mut task.0)
+            .await
+            .map_err(|e| IoError::other(format!("blocking compression task failed: {e}")))?
+    })
+}
 
 pub(super) struct EncodeStream<B> {
     encoder: Option<Encoder>,
     body: B,
     eof: bool,
-    offload: bool,
+    always_offload: bool,
+    offload_finish: bool,
+    capacity: Arc<Semaphore>,
     trailers: Option<BytesFrame>,
     pending_frame: Option<BytesFrame>,
     input_finished: bool,
-    encoding: Option<JoinHandle<IoResult<Encoded>>>,
-}
-
-impl<B> Drop for EncodeStream<B> {
-    fn drop(&mut self) {
-        if let Some(encoding) = &self.encoding {
-            // Dropping a JoinHandle alone detaches its task. Abort queued work
-            // when the response is no longer needed; a blocking task that has
-            // already started must still finish on its worker thread.
-            encoding.abort();
-        }
-    }
+    encoding: Option<EncodingFuture>,
 }
 
 impl<B> EncodeStream<B> {
     #[allow(unused_variables)]
     pub(super) fn new(algo: CompressionAlgo, level: CompressionLevel, body: B) -> Self {
+        Self::with_capacity(algo, level, body, default_blocking_capacity())
+    }
+
+    #[allow(unreachable_code, unused_variables)]
+    pub(super) fn with_capacity(
+        algo: CompressionAlgo,
+        level: CompressionLevel,
+        body: B,
+        capacity: Arc<Semaphore>,
+    ) -> Self {
+        let always_offload = matches!(
+            level,
+            CompressionLevel::Minsize | CompressionLevel::Precise(_)
+        );
         Self {
             body,
             eof: false,
-            offload: matches!(
-                level,
-                CompressionLevel::Minsize | CompressionLevel::Precise(_)
-            ),
+            always_offload,
+            offload_finish: always_offload,
+            capacity,
             trailers: None,
             pending_frame: None,
             input_finished: false,
@@ -62,9 +122,10 @@ impl<B> EncodeStream<B> {
         let Some(mut encoder) = self.encoder.take() else {
             return Err(IoError::other("compression encoder is unavailable"));
         };
-        self.offload |= chunk.len() >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE;
-        if self.offload {
-            self.encoding = Some(spawn_blocking(move || {
+        let offload_chunk = self.always_offload || chunk.len() >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE;
+        self.offload_finish |= offload_chunk;
+        if offload_chunk {
+            self.encoding = Some(spawn_bounded_encoding(self.capacity.clone(), move || {
                 encoder.write(&chunk)?;
                 // Flushing may perform most of the compression work (especially
                 // for Brotli), so keep it in the blocking task with write().
@@ -84,8 +145,10 @@ impl<B> EncodeStream<B> {
         let Some(encoder) = self.encoder.take() else {
             return Err(IoError::other("compression encoder is unavailable"));
         };
-        if self.offload {
-            self.encoding = Some(spawn_blocking(move || Ok((None, encoder.finish()?))));
+        if self.offload_finish {
+            self.encoding = Some(spawn_bounded_encoding(self.capacity.clone(), move || {
+                Ok((None, encoder.finish()?))
+            }));
             Ok(None)
         } else {
             self.eof = true;
@@ -152,15 +215,12 @@ macro_rules! impl_stream {
                         return Poll::Ready(this.trailers.take().map(Ok));
                     }
                     if let Some(encoding) = &mut this.encoding {
-                        let result = ready!(Pin::new(encoding).poll(cx));
-                        // Never poll a completed JoinHandle again, including on error.
+                        let result = ready!(encoding.as_mut().poll(cx));
+                        // Never poll a completed encoding future again, including on error.
                         this.encoding = None;
-                        let result = result.map_err(|e| {
-                            IoError::other(format!("blocking compression task failed: {e}"))
-                        });
                         let (encoder, chunk) = match result {
-                            Ok(Ok(encoded)) => encoded,
-                            Ok(Err(error)) | Err(error) => return this.fail(error),
+                            Ok(encoded) => encoded,
+                            Err(error) => return this.fail(error),
                         };
                         this.eof = encoder.is_none();
                         this.encoder = encoder;
@@ -431,13 +491,13 @@ mod tests {
                 let input = Bytes::from(vec![b'a'; length]);
                 let mut stream = EncodeStream::new(algo, level, None::<Bytes>);
                 assert!(stream.write_chunk(input.clone()).unwrap().is_none());
-                let (encoder, bytes) = stream.encoding.take().unwrap().await.unwrap().unwrap();
+                let (encoder, bytes) = stream.encoding.take().unwrap().await.unwrap();
                 // The blocking job must return flushed bytes, not leave flush
                 // for the async task after joining it.
                 assert!(!bytes.is_empty());
                 stream.encoder = encoder;
                 assert!(stream.finish_encoding().unwrap().is_none());
-                let (encoder, tail) = stream.encoding.take().unwrap().await.unwrap().unwrap();
+                let (encoder, tail) = stream.encoding.take().unwrap().await.unwrap();
                 assert!(encoder.is_none());
                 let mut compressed = bytes.to_vec();
                 compressed.extend_from_slice(&tail);
@@ -471,7 +531,9 @@ mod tests {
     async fn blocking_task_error_is_emitted_once() {
         for algo in algorithms() {
             let mut stream = EncodeStream::new(algo, CompressionLevel::Default, None::<Bytes>);
-            stream.encoding = Some(spawn_blocking(|| panic!("compression task failed")));
+            stream.encoding = Some(spawn_bounded_encoding(default_blocking_capacity(), || {
+                panic!("compression task failed")
+            }));
             assert!(stream.next().await.unwrap().is_err());
             assert!(stream.next().await.is_none());
         }
@@ -542,10 +604,13 @@ mod tests {
                 let mut stream = EncodeStream::new(algo, CompressionLevel::Default, None::<Bytes>);
                 // Observe whether the owned task runs without doing unnecessary
                 // compression. Both chunk and finalization work use this slot.
-                stream.encoding = Some(spawn_blocking(move || {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    Ok((None, input))
-                }));
+                stream.encoding = Some(spawn_bounded_encoding(
+                    default_blocking_capacity(),
+                    move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Ok((None, input))
+                    },
+                ));
                 drop(stream);
 
                 release.send(()).unwrap();
@@ -597,5 +662,46 @@ mod tests {
         let mut decompressed = String::new();
         decoder.read_to_string(&mut decompressed).unwrap();
         assert_eq!(decompressed, "");
+    }
+
+    #[tokio::test]
+    async fn semaphore_bounds_concurrent_blocking_tasks_and_small_chunks_stay_inline() {
+        for algo in algorithms() {
+            // After a >=16 KiB chunk at Default level, small subsequent chunks must run inline
+            // rather than spawning blocking tasks on every small chunk.
+            let mut stream = EncodeStream::new(algo, CompressionLevel::Default, None::<Bytes>);
+            assert!(
+                stream
+                    .write_chunk(Bytes::from(vec![b'x'; 32 * 1024]))
+                    .unwrap()
+                    .is_none()
+            );
+            let (encoder, _) = stream.encoding.take().unwrap().await.unwrap();
+            stream.encoder = encoder;
+            let inline = stream
+                .write_chunk(Bytes::from_static(b"small tail"))
+                .unwrap();
+            assert!(inline.is_some());
+            assert!(stream.encoding.is_none());
+
+            // With capacity = 1 and that permit held, a second blocking job must wait on the
+            // semaphore without spawning onto the blocking pool until the permit is released.
+            let capacity = Arc::new(Semaphore::new(1));
+            let held = capacity.clone().acquire_owned().await.unwrap();
+            let started = Arc::new(AtomicUsize::new(0));
+            let started_clone = started.clone();
+            let mut task = spawn_bounded_encoding(capacity, move || {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                Ok((None, Bytes::from_static(b"done")))
+            });
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(started.load(Ordering::SeqCst), 0);
+            drop(held);
+            let (_, out) = task.await.unwrap();
+            assert_eq!(out, Bytes::from_static(b"done"));
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+        }
     }
 }

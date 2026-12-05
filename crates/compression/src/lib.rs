@@ -398,9 +398,14 @@ impl Compression {
                 return None;
             }
             if let Ok(content_type) = content_type.parse::<Mime>() {
+                // Exclude `text/event-stream` from `text/*` wildcards so Server-Sent
+                // Events are not buffered by codecs unless explicitly configured.
                 if !self.content_types.iter().any(|citem| {
                     citem.type_() == content_type.type_()
-                        && (citem.subtype() == "*" || citem.subtype() == content_type.subtype())
+                        && ((citem.subtype() == "*"
+                            && !(content_type.type_() == mime::TEXT
+                                && content_type.subtype() == mime::EVENT_STREAM))
+                            || citem.subtype() == content_type.subtype())
                 }) {
                     return None;
                 }
@@ -2028,5 +2033,34 @@ mod tests {
             assert!(!comp_handler.force_priority);
             assert_eq!(comp_handler.content_types.len(), 1);
         }
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn sse_event_stream_is_excluded_by_default_wildcard_unless_explicitly_enabled() {
+        #[handler]
+        async fn sse_endpoint(res: &mut Response) {
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            res.body(ResBody::Once(bytes::Bytes::from(
+                "data: ping\n\n".repeat(200),
+            )));
+        }
+
+        let default_router = Router::with_hoop(Compression::new()).get(sse_endpoint);
+        let res = TestClient::get("http://127.0.0.1:5801/")
+            .add_header(ACCEPT_ENCODING, "gzip", true)
+            .send(default_router)
+            .await;
+        assert!(res.headers().get(CONTENT_ENCODING).is_none());
+
+        let opt_in_router =
+            Router::with_hoop(Compression::new().content_types(&[mime::TEXT_EVENT_STREAM]))
+                .get(sse_endpoint);
+        let res = TestClient::get("http://127.0.0.1:5801/")
+            .add_header(ACCEPT_ENCODING, "gzip", true)
+            .send(opt_in_router)
+            .await;
+        assert_eq!(res.headers()[CONTENT_ENCODING], "gzip");
     }
 }
