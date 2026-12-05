@@ -47,6 +47,17 @@ pub(crate) fn description_meta(value: &str) -> String {
     meta_tag("description", value)
 }
 
+#[cfg(any(test, feature = "scalar", feature = "rapidoc", feature = "redoc"))]
+pub(crate) fn sri_attrs(integrity: Option<&str>) -> String {
+    match integrity.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => format!(
+            r#" integrity="{}" crossorigin="anonymous""#,
+            escape_html(value)
+        ),
+        None => String::new(),
+    }
+}
+
 fn meta_tag(name: &str, value: &str) -> String {
     format!(
         "<meta name=\"{}\" content=\"{}\">",
@@ -89,6 +100,16 @@ mod tests {
         assert_eq!(
             keywords_meta("a,<b>"),
             r#"<meta name="keywords" content="a,&lt;b&gt;">"#
+        );
+    }
+
+    #[test]
+    fn test_sri_attrs_formats_and_escapes_hash() {
+        assert_eq!(sri_attrs(None), "");
+        assert_eq!(sri_attrs(Some("   ")), "");
+        assert_eq!(
+            sri_attrs(Some(r#"sha384-abc" onload="alert(1)"#)),
+            r#" integrity="sha384-abc&quot; onload=&quot;alert(1)" crossorigin="anonymous""#
         );
     }
 }

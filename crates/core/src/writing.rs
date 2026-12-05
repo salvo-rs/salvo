@@ -5,6 +5,9 @@ mod redirect;
 mod seek;
 mod text;
 
+use std::borrow::Cow;
+
+use bytes::Bytes;
 use http::header::{AsHeaderName, IntoHeaderName};
 use http::{HeaderMap, StatusCode};
 pub use json::Json;
@@ -146,6 +149,57 @@ impl Scribe for String {
         let _ = res.write_body(self);
     }
 }
+impl Scribe for Cow<'static, str> {
+    #[inline]
+    fn render(self, res: &mut Response) {
+        try_set_header(
+            &mut res.headers,
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        match self {
+            Cow::Borrowed(s) => {
+                let _ = res.write_body(s);
+            }
+            Cow::Owned(s) => {
+                let _ = res.write_body(s);
+            }
+        }
+    }
+}
+impl Scribe for Bytes {
+    #[inline]
+    fn render(self, res: &mut Response) {
+        try_set_header(
+            &mut res.headers,
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let _ = res.write_body(self);
+    }
+}
+impl Scribe for Vec<u8> {
+    #[inline]
+    fn render(self, res: &mut Response) {
+        try_set_header(
+            &mut res.headers,
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let _ = res.write_body(self);
+    }
+}
+impl Scribe for &'static [u8] {
+    #[inline]
+    fn render(self, res: &mut Response) {
+        try_set_header(
+            &mut res.headers,
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let _ = res.write_body(Bytes::from_static(self));
+    }
+}
 impl Scribe for std::convert::Infallible {
     #[inline]
     fn render(self, _res: &mut Response) {}
@@ -222,5 +276,46 @@ mod tests {
             res.headers().get("content-type").unwrap(),
             "text/plain; charset=utf-8"
         );
+    }
+
+    #[tokio::test]
+    async fn test_write_binary_and_cow_scribes() {
+        #[handler]
+        async fn get_bytes() -> super::Bytes {
+            super::Bytes::from_static(b"raw-bytes")
+        }
+        #[handler]
+        async fn get_vec() -> Vec<u8> {
+            b"vec-bytes".to_vec()
+        }
+        #[handler]
+        async fn get_slice() -> &'static [u8] {
+            b"slice-bytes"
+        }
+        #[handler]
+        async fn get_cow() -> Option<super::Cow<'static, str>> {
+            Some(super::Cow::Borrowed("cow-str"))
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_path("bytes").get(get_bytes))
+                .push(Router::with_path("vec").get(get_vec))
+                .push(Router::with_path("slice").get(get_slice))
+                .push(Router::with_path("cow").get(get_cow)),
+        );
+
+        for (path, expected, expected_ct) in [
+            ("bytes", "raw-bytes", "application/octet-stream"),
+            ("vec", "vec-bytes", "application/octet-stream"),
+            ("slice", "slice-bytes", "application/octet-stream"),
+            ("cow", "cow-str", "text/plain; charset=utf-8"),
+        ] {
+            let mut res = TestClient::get(format!("http://127.0.0.1:8698/{path}"))
+                .send(&service)
+                .await;
+            assert_eq!(res.take_string().await.unwrap(), expected);
+            assert_eq!(res.headers().get("content-type").unwrap(), expected_ct);
+        }
     }
 }

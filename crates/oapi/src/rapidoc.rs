@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 
-use crate::html::{description_meta, escape_html, keywords_meta};
+use crate::html::{description_meta, escape_html, keywords_meta, sri_attrs};
 
 const INDEX_TMPL: &str = r#"
 <!doctype html>
@@ -19,7 +19,7 @@ const INDEX_TMPL: &str = r#"
     {{keywords}}
     {{description}}
     <meta charset="utf-8">
-    <script type="module" src="{{lib_url}}"></script>
+    <script type="module" src="{{lib_url}}"{{sri_attrs}}></script>
   </head>
   <body>
     <rapi-doc spec-url="{{spec_url}}"></rapi-doc>
@@ -39,6 +39,8 @@ pub struct RapiDoc {
     pub description: Option<Cow<'static, str>>,
     /// The lib url path.
     pub lib_url: Cow<'static, str>,
+    /// Optional Subresource Integrity hash (e.g. `"sha384-..."`) for `lib_url`.
+    pub integrity: Option<Cow<'static, str>>,
     /// The spec url path.
     pub spec_url: Cow<'static, str>,
 }
@@ -61,6 +63,7 @@ impl RapiDoc {
             keywords: None,
             description: None,
             lib_url: "https://unpkg.com/rapidoc/dist/rapidoc-min.js".into(),
+            integrity: None,
             spec_url: spec_url.into(),
         }
     }
@@ -93,6 +96,16 @@ impl RapiDoc {
         self
     }
 
+    /// Set the Subresource Integrity (`integrity`) hash for the external `lib_url` script.
+    ///
+    /// Pair this with a version-pinned [`Self::lib_url`] so browsers verify the CDN bundle
+    /// with `integrity="..." crossorigin="anonymous"`.
+    #[must_use]
+    pub fn integrity(mut self, integrity: impl Into<Cow<'static, str>>) -> Self {
+        self.integrity = Some(integrity.into());
+        self
+    }
+
     /// Consumes the [`RapiDoc`] and returns [`Router`] with the [`RapiDoc`] as handler.
     pub fn into_router(self, path: impl Into<String>) -> Router {
         Router::with_path(path.into()).goal(self)
@@ -112,12 +125,38 @@ impl Handler for RapiDoc {
             .as_ref()
             .map(|s| description_meta(s))
             .unwrap_or_default();
+        let sri = sri_attrs(self.integrity.as_deref());
         let html = INDEX_TMPL
             .replacen("{{spec_url}}", &escape_html(&self.spec_url), 1)
             .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
+            .replacen("{{sri_attrs}}", &sri, 1)
             .replacen("{{description}}", &description, 1)
             .replacen("{{keywords}}", &keywords, 1)
             .replacen("{{title}}", &escape_html(&self.title), 1);
         res.render(Text::Html(html));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo_core::test::{ResponseExt, TestClient};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn rapidoc_renders_subresource_integrity_when_configured() {
+        let doc = RapiDoc::new("/openapi.json")
+            .lib_url("https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js")
+            .integrity("sha384-rapidocdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(doc))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(
+            r#"<script type="module" src="https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js" integrity="sha384-rapidocdigest" crossorigin="anonymous"></script>"#
+        ));
     }
 }

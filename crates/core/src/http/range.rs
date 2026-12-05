@@ -1,5 +1,8 @@
 use crate::http::ParseError;
 
+const MAX_RANGES: usize = 128;
+const MAX_RANGE_SEGMENTS: usize = 256;
+
 /// A normalized, satisfiable byte range from an HTTP `Range` header.
 ///
 /// The range covers `start..start + length`: `start` is zero-based and
@@ -24,10 +27,10 @@ impl HttpRange {
     /// absolute offsets.
     ///
     /// An empty header, or one containing only empty comma-separated members,
-    /// produces an empty vector. A malformed non-empty range, or a header whose
-    /// non-empty ranges do not overlap the representation, returns
-    /// [`ParseError::InvalidRange`]. If at least one range is satisfiable, other
-    /// non-overlapping ranges are ignored.
+    /// produces an empty vector. A malformed non-empty range, a header specifying
+    /// more than 128 byte ranges, or a header whose non-empty ranges do not overlap
+    /// the representation, returns [`ParseError::InvalidRange`]. If at least one
+    /// range is satisfiable, other non-overlapping ranges are ignored.
     ///
     /// # Example
     ///
@@ -58,84 +61,92 @@ impl HttpRange {
         // practice.
         let size_sig = size.min(i64::MAX as u64) as i64;
         let mut no_overlap = false;
+        let mut segment_count = 0usize;
+        let mut non_empty_count = 0usize;
+        let mut ranges = Vec::new();
 
-        let all_ranges: Vec<Option<Self>> = ranges_header
-            .split(',')
-            .map(|x| x.trim())
-            .filter(|x| !x.is_empty())
-            .map(|ra| {
-                let mut start_end_iter = ra.split('-');
+        for raw_segment in ranges_header.split(',') {
+            segment_count += 1;
+            if segment_count > MAX_RANGE_SEGMENTS {
+                return Err(ParseError::InvalidRange);
+            }
+            let ra = raw_segment.trim();
+            if ra.is_empty() {
+                continue;
+            }
+            non_empty_count += 1;
+            if non_empty_count > MAX_RANGES {
+                return Err(ParseError::InvalidRange);
+            }
 
-                let start_str = start_end_iter.next().ok_or(())?.trim();
-                let end_str = start_end_iter.next().ok_or(())?.trim();
-                if start_end_iter.next().is_some() {
-                    return Err(());
+            let mut start_end_iter = ra.split('-');
+            let start_str = start_end_iter
+                .next()
+                .ok_or(ParseError::InvalidRange)?
+                .trim();
+            let end_str = start_end_iter
+                .next()
+                .ok_or(ParseError::InvalidRange)?
+                .trim();
+            if start_end_iter.next().is_some() {
+                return Err(ParseError::InvalidRange);
+            }
+
+            if start_str.is_empty() {
+                // If no start is specified, end specifies the
+                // range start relative to the end of the file.
+                let mut length: i64 = end_str.parse().map_err(|_| ParseError::InvalidRange)?;
+
+                // A suffix length of zero (e.g. `bytes=-0`) selects no bytes
+                // and is unsatisfiable per RFC 7233; treat it like a range
+                // that does not overlap the representation.
+                if length <= 0 || size_sig == 0 {
+                    no_overlap = true;
+                    continue;
                 }
 
-                if start_str.is_empty() {
-                    // If no start is specified, end specifies the
-                    // range start relative to the end of the file.
-                    let mut length: i64 = end_str.parse().map_err(|_| ())?;
+                if length > size_sig {
+                    length = size_sig;
+                }
 
-                    // A suffix length of zero (e.g. `bytes=-0`) selects no bytes
-                    // and is unsatisfiable per RFC 7233; treat it like a range
-                    // that does not overlap the representation.
-                    if length <= 0 {
-                        no_overlap = true;
-                        return Ok(None);
-                    }
+                ranges.push(Self {
+                    start: (size_sig - length) as u64,
+                    length: length as u64,
+                });
+            } else {
+                let start: i64 = start_str.parse().map_err(|_| ParseError::InvalidRange)?;
 
-                    if size_sig == 0 {
-                        no_overlap = true;
-                        return Ok(None);
-                    }
+                if start < 0 {
+                    return Err(ParseError::InvalidRange);
+                }
+                if start >= size_sig {
+                    no_overlap = true;
+                    continue;
+                }
 
-                    if length > size_sig {
-                        length = size_sig;
-                    }
-
-                    Ok(Some(Self {
-                        start: (size_sig - length) as u64,
-                        length: length as u64,
-                    }))
+                let length = if end_str.is_empty() {
+                    // If no end is specified, range extends to end of the file.
+                    size_sig - start
                 } else {
-                    let start: i64 = start_str.parse().map_err(|_| ())?;
+                    let mut end: i64 = end_str.parse().map_err(|_| ParseError::InvalidRange)?;
 
-                    if start < 0 {
-                        return Err(());
-                    }
-                    if start >= size_sig {
-                        no_overlap = true;
-                        return Ok(None);
+                    if start > end {
+                        return Err(ParseError::InvalidRange);
                     }
 
-                    let length = if end_str.is_empty() {
-                        // If no end is specified, range extends to end of the file.
-                        size_sig - start
-                    } else {
-                        let mut end: i64 = end_str.parse().map_err(|_| ())?;
+                    if end >= size_sig {
+                        end = size_sig - 1;
+                    }
 
-                        if start > end {
-                            return Err(());
-                        }
+                    end - start + 1
+                };
 
-                        if end >= size_sig {
-                            end = size_sig - 1;
-                        }
-
-                        end - start + 1
-                    };
-
-                    Ok(Some(Self {
-                        start: start as u64,
-                        length: length as u64,
-                    }))
-                }
-            })
-            .collect::<Result<_, _>>()
-            .map_err(|_| ParseError::InvalidRange)?;
-
-        let ranges: Vec<Self> = all_ranges.into_iter().flatten().collect();
+                ranges.push(Self {
+                    start: start as u64,
+                    length: length as u64,
+                });
+            }
+        }
 
         if no_overlap && ranges.is_empty() {
             return Err(ParseError::InvalidRange);
@@ -161,6 +172,24 @@ mod tests {
         // Parsing stays strict; response writers decide to ignore unknown units.
         assert!(matches!(
             HttpRange::parse("items=2-3", 10),
+            Err(ParseError::InvalidRange)
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_excessive_multi_range_headers() {
+        let ok_128 = format!("bytes={}", vec!["0-0"; 128].join(","));
+        assert_eq!(HttpRange::parse(&ok_128, 10).unwrap().len(), 128);
+
+        let too_many = format!("bytes={}", vec!["0-0"; 129].join(","));
+        assert!(matches!(
+            HttpRange::parse(&too_many, 10),
+            Err(ParseError::InvalidRange)
+        ));
+
+        let comma_flood = format!("bytes={}", ",".repeat(300));
+        assert!(matches!(
+            HttpRange::parse(&comma_flood, 10),
             Err(ParseError::InvalidRange)
         ));
     }
