@@ -356,7 +356,7 @@ impl HyperHandler {
                     path_state = PathState::from_borrowed_path(&path);
                     matched = state
                         .router
-                        .detect_with_method(&mut req, &mut path_state, Some(&Method::GET))
+                        .detect_head_fallback(&mut req, &mut path_state)
                         .await;
                 }
                 allowed = if matched.is_none() {
@@ -1242,6 +1242,72 @@ mod tests {
             Some(StatusCode::METHOD_NOT_ALLOWED)
         );
         assert_eq!(post_only_head.headers().get("allow").unwrap(), "POST");
+    }
+
+    #[tokio::test]
+    async fn head_fallback_evaluates_fn_custom_and_composite_filters() {
+        use crate::http::Method;
+        use crate::routing::{Filter, PathState, filters};
+
+        #[derive(Debug)]
+        struct CustomAsyncHeaderFilter(&'static str);
+
+        #[crate::async_trait]
+        impl Filter for CustomAsyncHeaderFilter {
+            async fn filter(&self, req: &mut Request, _path: &mut PathState<'_>) -> bool {
+                req.method() == Method::HEAD && req.headers().contains_key(self.0)
+            }
+        }
+
+        #[handler]
+        async fn get_only(req: &mut Request, res: &mut Response) {
+            res.headers_mut()
+                .insert("x-seen-method", req.method().as_str().parse().unwrap());
+            res.render("body");
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(
+                    Router::with_path("fn-filter")
+                        .filter_fn(|req, _| {
+                            req.method() == Method::HEAD && req.headers().contains_key("x-allow")
+                        })
+                        .get(get_only),
+                )
+                .push(
+                    Router::with_filter(filters::path("composite").and(filters::get()).and_then(
+                        |req, _| {
+                            req.method() == Method::HEAD && req.headers().contains_key("x-allow")
+                        },
+                    ))
+                    .goal(get_only),
+                )
+                .push(
+                    Router::with_path("custom-async")
+                        .filter(CustomAsyncHeaderFilter("x-allow"))
+                        .get(get_only),
+                ),
+        );
+
+        for path in ["fn-filter", "composite", "custom-async"] {
+            let mut ok_res = TestClient::head(format!("http://localhost/{path}"))
+                .add_header("x-allow", "1", true)
+                .send(&service)
+                .await;
+            assert_eq!(ok_res.status_code, Some(StatusCode::OK), "path={path}");
+            assert_eq!(ok_res.headers().get("x-seen-method").unwrap(), "HEAD");
+            assert_eq!(ok_res.take_string().await.unwrap(), "");
+
+            let rejected = TestClient::head(format!("http://localhost/{path}"))
+                .send(&service)
+                .await;
+            assert_eq!(
+                rejected.status_code,
+                Some(StatusCode::NOT_FOUND),
+                "path={path}"
+            );
+        }
     }
 
     #[tokio::test]

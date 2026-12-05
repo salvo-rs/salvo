@@ -1139,7 +1139,7 @@ mod tests {
     async fn idle_server_reaps_completed_connection_tasks_without_new_arrivals() {
         use std::time::Duration;
 
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         use crate::conn::Acceptor;
 
@@ -1163,6 +1163,11 @@ mod tests {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
+        // Wait until the server reads the request, panics inside the handler, and drops
+        // the server-side stream before dropping `client` (avoiding an early TCP RST
+        // before hyper reads the request under heavy CI load).
+        let mut sink = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read(&mut sink)).await;
         drop(client);
 
         // Without sending a second connection or stopping the server, the accept loop
