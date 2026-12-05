@@ -85,6 +85,16 @@ async fn download() -> Result<NamedFile, Infallible> {
     unreachable!("schema registration check only")
 }
 
+#[endpoint]
+async fn json_or_file() -> Result<Json<ItemPayload>, NamedFile> {
+    unreachable!("schema registration check only")
+}
+
+#[endpoint]
+async fn file_or_json() -> Result<NamedFile, Json<ItemPayload>> {
+    unreachable!("schema registration check only")
+}
+
 #[handler]
 async fn handler_destructure(
     PathParam(id): PathParam<u32>,
@@ -105,6 +115,8 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/bounce").get(bounce))
         .push(Router::with_path("/bounce-permanent").get(bounce_permanent))
         .push(Router::with_path("/download").get(download))
+        .push(Router::with_path("/json-or-file").get(json_or_file))
+        .push(Router::with_path("/file-or-json").get(file_or_json))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
     let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
@@ -212,10 +224,26 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(bounce_perm_op["responses"].get("303").is_none());
     let download_op = &spec["paths"]["/download"]["get"];
     assert_eq!(
-        download_op["responses"]["200"]["content"]["application/octet-stream"]["schema"]["format"],
+        download_op["responses"]["200"]["content"]["*/*"]["schema"]["format"],
         "binary"
     );
     assert!(download_op["responses"]["404"].is_object());
+
+    // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
+    // preserve both `application/json` and `*/*` on `200` regardless of branch order.
+    for path in ["/json-or-file", "/file-or-json"] {
+        let mixed_op = &spec["paths"][path]["get"];
+        assert_eq!(
+            mixed_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/endpoint_handler_parity.ItemPayload",
+            "path={path}"
+        );
+        assert_eq!(
+            mixed_op["responses"]["200"]["content"]["*/*"]["schema"]["format"], "binary",
+            "path={path}"
+        );
+        assert!(mixed_op["responses"]["404"].is_object(), "path={path}");
+    }
 
     // Verify runtime behavior of destructured #[endpoint] and #[handler].
     let service = Service::new(router);

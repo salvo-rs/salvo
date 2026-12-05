@@ -44,15 +44,33 @@ pub trait EndpointOutRegister {
     fn register(components: &mut Components, operation: &mut Operation);
 }
 
+fn merge_response(
+    operation: &mut Operation,
+    code: &str,
+    response: impl Into<crate::RefOr<Response>>,
+) {
+    let response = response.into();
+    match operation.responses.get_mut(code) {
+        Some(existing) => crate::operation::merge_into_response(existing, response),
+        None => {
+            operation.responses.insert(code, response);
+        }
+    }
+}
+
+fn merge_responses(operation: &mut Operation, responses: crate::Responses) {
+    for (code, response) in responses {
+        merge_response(operation, &code, response);
+    }
+}
+
 impl<C> EndpointOutRegister for writing::Json<C>
 where
     C: ToSchema,
 {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation
-            .responses
-            .insert("200", Self::to_response(components));
+        merge_response(operation, "200", Self::to_response(components));
     }
 }
 impl<T, E> EndpointOutRegister for Result<T, E>
@@ -72,7 +90,7 @@ where
 {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation.responses.insert("200", Response::new("Ok"));
+        merge_response(operation, "200", Response::new("Ok"));
         E::register(components, operation);
     }
 }
@@ -80,9 +98,7 @@ where
 impl EndpointOutRegister for StatusError {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation
-            .responses
-            .append(&mut Self::to_responses(components));
+        merge_responses(operation, Self::to_responses(components));
     }
 }
 
@@ -97,7 +113,7 @@ where
         if let Some(problem_default) = responses.remove("default") {
             operation.record_problem_response(problem_default);
         }
-        operation.responses.append(&mut responses);
+        merge_responses(operation, responses);
     }
 }
 impl EndpointOutRegister for StatusCode {
@@ -127,32 +143,30 @@ impl EndpointOutRegister for StatusCode {
             Self::PERMANENT_REDIRECT,
             Self::TOO_EARLY,
         ] {
-            operation.responses.insert(
+            merge_response(
+                operation,
                 code.as_str(),
                 Response::new(
                     code.canonical_reason()
                         .unwrap_or("No further explanation is available."),
                 ),
-            )
+            );
         }
-        operation
-            .responses
-            .append(&mut StatusError::to_responses(components));
+        merge_responses(operation, StatusError::to_responses(components));
     }
 }
 impl EndpointOutRegister for salvo_core::Error {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation
-            .responses
-            .append(&mut Self::to_responses(components));
+        merge_responses(operation, Self::to_responses(components));
     }
 }
 
 impl EndpointOutRegister for &str {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation.responses.insert(
+        merge_response(
+            operation,
             "200",
             Response::new("Ok").add_content("text/plain", String::to_schema(components)),
         );
@@ -161,7 +175,8 @@ impl EndpointOutRegister for &str {
 impl EndpointOutRegister for String {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation.responses.insert(
+        merge_response(
+            operation,
             "200",
             Response::new("Ok").add_content("text/plain", Self::to_schema(components)),
         );
@@ -170,7 +185,8 @@ impl EndpointOutRegister for String {
 impl EndpointOutRegister for &String {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation.responses.insert(
+        merge_response(
+            operation,
             "200",
             Response::new("Ok").add_content("text/plain", String::to_schema(components)),
         );
@@ -218,7 +234,7 @@ where
             response = response.add_content(media_type, crate::Content::new(text_schema.clone()));
         }
         response = response.add_content("application/json", crate::Content::new(json_schema));
-        operation.responses.insert("200", response);
+        merge_response(operation, "200", response);
     }
 }
 
@@ -240,7 +256,8 @@ impl EndpointOutRegister for writing::Redirect {
             StatusCode::TEMPORARY_REDIRECT,
             StatusCode::PERMANENT_REDIRECT,
         ] {
-            operation.responses.insert(
+            merge_response(
+                operation,
                 code.as_str(),
                 Response::new(code.canonical_reason().unwrap_or("Redirect"))
                     .add_header("Location", location.clone()),
@@ -251,21 +268,19 @@ impl EndpointOutRegister for writing::Redirect {
 
 impl EndpointOutRegister for salvo_core::fs::NamedFile {
     fn register(_components: &mut Components, operation: &mut Operation) {
+        // `NamedFile` infers `Content-Type` from the file path at runtime (or uses an
+        // explicit builder MIME type), so advertise a wildcard `*/*` binary payload and
+        // merge into any existing `200` / `404` responses instead of overwriting them.
         let binary_schema = crate::Schema::from(
             crate::Object::with_type(crate::BasicType::String)
                 .format(crate::SchemaFormat::KnownFormat(crate::KnownFormat::Binary)),
         );
-        operation.responses.insert(
+        merge_response(
+            operation,
             "200",
-            Response::new("Ok").add_content(
-                "application/octet-stream",
-                crate::Content::new(binary_schema),
-            ),
+            Response::new("Ok").add_content("*/*", crate::Content::new(binary_schema)),
         );
-        operation
-            .responses
-            .entry("404".to_owned())
-            .or_insert_with(|| Response::new("Not Found").into());
+        merge_response(operation, "404", Response::new("Not Found"));
     }
 }
 
