@@ -85,6 +85,32 @@ pub trait Filter: Debug + Send + Sync + 'static {
     ) -> Option<bool> {
         None
     }
+
+    /// Synchronous fast path for [`Self::filter_for_method`].
+    ///
+    /// Returns `Some(probe_result)` when probing can complete without allocating
+    /// a boxed future, or `None` when [`Self::filter_for_method`] must be awaited.
+    #[doc(hidden)]
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        None
+    }
+
+    /// Synchronously evaluate this filter when possible.
+    ///
+    /// Built-in filters override this method so [`Router`](crate::routing::Router)
+    /// can match requests without allocating per-filter futures. Custom
+    /// asynchronous filters keep the default `None`, causing the router to fall
+    /// back to [`Self::filter`].
+    #[inline]
+    fn filter_sync(&self, _req: &mut Request, _path: &mut PathState<'_>) -> Option<bool> {
+        None
+    }
     /// Create a new filter use `And` filter.
     ///
     /// Restores path matching state if either filter fails. Mutations to the
@@ -162,6 +188,11 @@ impl<F> Filter for FnFilter<F>
 where
     F: for<'a> Fn(&mut Request, &mut PathState<'a>) -> bool + Send + Sync + 'static,
 {
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, path: &mut PathState<'_>) -> Option<bool> {
+        Some(self.0(req, path))
+    }
+
     #[inline]
     async fn filter(&self, req: &mut Request, path: &mut PathState<'_>) -> bool {
         self.0(req, path)

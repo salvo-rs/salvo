@@ -228,11 +228,15 @@ impl Router {
             {
                 // These built-ins ignore the hypothetical method. A path with
                 // an opaque character checker returns None without invoking it.
-                if filter
-                    .filter_for_method(req, path_state, &Method::GET)
-                    .await
-                    != Some(true)
-                {
+                let matched = match filter.filter_for_method_sync(req, path_state, &Method::GET) {
+                    Some(res) => res,
+                    None => {
+                        filter
+                            .filter_for_method(req, path_state, &Method::GET)
+                            .await
+                    }
+                };
+                if matched != Some(true) {
                     return Some(false);
                 }
             } else {
@@ -334,9 +338,15 @@ impl Router {
     ) -> bool {
         for filter in &self.filters {
             let matched = if let Some(method) = method {
-                filter.filter_for_method(req, path_state, method).await == Some(true)
+                match filter.filter_for_method_sync(req, path_state, method) {
+                    Some(res) => res == Some(true),
+                    None => filter.filter_for_method(req, path_state, method).await == Some(true),
+                }
             } else {
-                filter.filter(req, path_state).await
+                match filter.filter_sync(req, path_state) {
+                    Some(matched) => matched,
+                    None => filter.filter(req, path_state).await,
+                }
             };
             if !matched {
                 return false;

@@ -21,6 +21,40 @@ where
         self.second.collect_methods(methods);
     }
 
+    fn filter_for_method_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+        method: &Method,
+    ) -> Option<Option<bool>> {
+        let checkpoint = state.checkpoint();
+        match self.first.filter_for_method_sync(req, state, method) {
+            Some(Some(true)) => Some(Some(true)),
+            Some(None) => {
+                state.rollback(checkpoint);
+                Some(None)
+            }
+            Some(Some(false)) => {
+                state.rollback(checkpoint);
+                match self.second.filter_for_method_sync(req, state, method) {
+                    Some(Some(true)) => Some(Some(true)),
+                    Some(other) => {
+                        state.rollback(checkpoint);
+                        Some(other)
+                    }
+                    None => {
+                        state.rollback(checkpoint);
+                        None
+                    }
+                }
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
     async fn filter_for_method(
         &self,
         req: &mut Request,
@@ -39,6 +73,32 @@ where
             state.rollback(checkpoint);
         }
         second
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, state: &mut PathState<'_>) -> Option<bool> {
+        let checkpoint = state.checkpoint();
+        match self.first.filter_sync(req, state) {
+            Some(true) => Some(true),
+            Some(false) => {
+                state.rollback(checkpoint);
+                match self.second.filter_sync(req, state) {
+                    Some(true) => Some(true),
+                    Some(false) => {
+                        state.rollback(checkpoint);
+                        Some(false)
+                    }
+                    None => {
+                        state.rollback(checkpoint);
+                        None
+                    }
+                }
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
     }
 
     #[inline]
@@ -69,6 +129,27 @@ where
     T: Filter,
     F: for<'a> Fn(&mut Request, &mut PathState<'a>) -> bool + Send + Sync + 'static,
 {
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, state: &mut PathState<'_>) -> Option<bool> {
+        let checkpoint = state.checkpoint();
+        match self.filter.filter_sync(req, state) {
+            Some(true) => Some(true),
+            Some(false) => {
+                state.rollback(checkpoint);
+                if (self.callback)(req, state) {
+                    Some(true)
+                } else {
+                    state.rollback(checkpoint);
+                    Some(false)
+                }
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
     #[inline]
     async fn filter(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
         let checkpoint = state.checkpoint();
@@ -109,6 +190,23 @@ where
         self.second.collect_methods(methods);
     }
 
+    fn filter_for_method_sync(
+        &self,
+        req: &mut Request,
+        state: &mut PathState<'_>,
+        method: &Method,
+    ) -> Option<Option<bool>> {
+        let checkpoint = state.checkpoint();
+        let matched = match self.first.filter_for_method_sync(req, state, method) {
+            Some(Some(true)) => self.second.filter_for_method_sync(req, state, method),
+            other => other,
+        };
+        if matched != Some(Some(true)) {
+            state.rollback(checkpoint);
+        }
+        matched
+    }
+
     async fn filter_for_method(
         &self,
         req: &mut Request,
@@ -118,6 +216,19 @@ where
         let checkpoint = state.checkpoint();
         let matched = match self.first.filter_for_method(req, state, method).await {
             Some(true) => self.second.filter_for_method(req, state, method).await,
+            other => other,
+        };
+        if matched != Some(true) {
+            state.rollback(checkpoint);
+        }
+        matched
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, state: &mut PathState<'_>) -> Option<bool> {
+        let checkpoint = state.checkpoint();
+        let matched = match self.first.filter_sync(req, state) {
+            Some(true) => self.second.filter_sync(req, state),
             other => other,
         };
         if matched != Some(true) {
@@ -150,6 +261,29 @@ where
     T: Filter,
     F: for<'a> Fn(&mut Request, &mut PathState<'a>) -> bool + Send + Sync + 'static,
 {
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, state: &mut PathState<'_>) -> Option<bool> {
+        let checkpoint = state.checkpoint();
+        match self.filter.filter_sync(req, state) {
+            Some(true) => {
+                if (self.callback)(req, state) {
+                    Some(true)
+                } else {
+                    state.rollback(checkpoint);
+                    Some(false)
+                }
+            }
+            Some(false) => {
+                state.rollback(checkpoint);
+                Some(false)
+            }
+            None => {
+                state.rollback(checkpoint);
+                None
+            }
+        }
+    }
+
     #[inline]
     async fn filter(&self, req: &mut Request, state: &mut PathState<'_>) -> bool {
         let checkpoint = state.checkpoint();
@@ -250,5 +384,41 @@ mod tests {
 
         assert!(!filters::path("{id}/missing").detect(&mut state));
         assert_eq!(state, before);
+    }
+
+    #[tokio::test]
+    async fn sync_fallback_to_async_filter_rolls_back_intermediate_captures() {
+        #[derive(Debug, Clone, Copy)]
+        struct AsyncOnly(bool);
+
+        #[crate::async_trait]
+        impl Filter for AsyncOnly {
+            async fn filter(&self, _req: &mut crate::Request, _path: &mut PathState<'_>) -> bool {
+                self.0
+            }
+        }
+
+        let router = crate::Router::new()
+            .push(
+                crate::Router::with_filter(filters::path("{id}/sub").and(AsyncOnly(true)))
+                    .get(crate::handler::empty()),
+            )
+            .push(
+                crate::Router::with_filter(
+                    filters::path("{wrong}/nope").or(filters::path("{right}").and(AsyncOnly(true))),
+                )
+                .get(crate::handler::empty()),
+            );
+
+        let mut req = TestClient::get("http://localhost/42/sub").build();
+        let mut state = PathState::from_borrowed_path("/42/sub");
+        assert!(router.detect(&mut req, &mut state).await.is_some());
+        assert_eq!(state.params["id"], "42");
+
+        let mut req = TestClient::get("http://localhost/ok").build();
+        let mut state = PathState::from_borrowed_path("/ok");
+        assert!(router.detect(&mut req, &mut state).await.is_some());
+        assert!(!state.params.contains_key("wrong"));
+        assert_eq!(state.params["right"], "ok");
     }
 }

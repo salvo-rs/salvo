@@ -14,7 +14,7 @@ use crate::fuse::FuseConfig;
 #[derive(Debug)]
 pub struct BodyTimeout {
     duration: std::time::Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     armed: bool,
 }
 
@@ -22,9 +22,7 @@ impl BodyTimeout {
     fn new(duration: std::time::Duration) -> Self {
         Self {
             duration,
-            sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(
-                86400 * 365,
-            ))),
+            sleep: None,
             armed: false,
         }
     }
@@ -34,11 +32,20 @@ impl BodyTimeout {
             Poll::Pending => {
                 if !self.armed {
                     self.armed = true;
-                    self.sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + self.duration);
+                    let deadline = tokio::time::Instant::now() + self.duration;
+                    match &mut self.sleep {
+                        Some(sleep) => sleep.as_mut().reset(deadline),
+                        None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+                    }
                 }
-                if self.sleep.as_mut().poll(cx).is_ready() {
+                if self
+                    .sleep
+                    .as_mut()
+                    .expect("sleep initialized when armed")
+                    .as_mut()
+                    .poll(cx)
+                    .is_ready()
+                {
                     // Fail only this request body. On HTTP/2 and HTTP/3 the error ends the
                     // offending stream (RST_STREAM) while sibling streams multiplexed over
                     // the same connection keep running; on HTTP/1 the connection carries a
@@ -56,7 +63,10 @@ impl BodyTimeout {
             ready => {
                 // A frame that arrives after the deadline already elapsed must still time out,
                 // or a client dribbling each chunk just past the deadline evades the limit.
-                if self.armed && self.sleep.as_mut().poll(cx).is_ready() {
+                if self.armed
+                    && let Some(sleep) = &mut self.sleep
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
                     self.armed = false;
                     return Poll::Ready(Some(Err(IoError::new(
                         ErrorKind::TimedOut,

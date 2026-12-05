@@ -390,7 +390,6 @@ impl FilePart {
         let storage =
             tokio::task::spawn_blocking(move || -> std::io::Result<Arc<TemporaryUpload>> {
                 writer.file.write_all(&buffered)?;
-                writer.file.sync_all()?;
                 let UploadWriter { file, storage } = writer;
                 drop(file);
                 Ok(storage)

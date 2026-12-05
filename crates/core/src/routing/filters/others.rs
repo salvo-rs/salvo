@@ -19,6 +19,11 @@ impl MethodFilter {
 #[async_trait]
 impl Filter for MethodFilter {
     #[inline]
+    fn filter_sync(&self, req: &mut Request, _state: &mut PathState<'_>) -> Option<bool> {
+        Some(req.method() == self.0)
+    }
+
+    #[inline]
     async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
         req.method() == self.0
     }
@@ -29,6 +34,16 @@ impl Filter for MethodFilter {
 
     fn collect_methods(&self, methods: &mut Vec<Method>) {
         methods.push(self.0.clone());
+    }
+
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+        method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(Some(method == self.0))
     }
 
     async fn filter_for_method(
@@ -80,19 +95,9 @@ impl SchemeFilter {
     }
 }
 
-#[async_trait]
-impl Filter for SchemeFilter {
-    async fn filter_for_method(
-        &self,
-        req: &mut Request,
-        state: &mut PathState<'_>,
-        _method: &Method,
-    ) -> Option<bool> {
-        Some(self.filter(req, state).await)
-    }
-
+impl SchemeFilter {
     #[inline]
-    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+    fn matches_request(&self, req: &Request) -> bool {
         if req.has_explicit_scheme() {
             req.scheme() == &self.scheme
         } else {
@@ -101,6 +106,38 @@ impl Filter for SchemeFilter {
                 .map(|s| s == &self.scheme)
                 .unwrap_or(self.fallback)
         }
+    }
+}
+
+#[async_trait]
+impl Filter for SchemeFilter {
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(Some(self.matches_request(req)))
+    }
+
+    async fn filter_for_method(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, _state: &mut PathState<'_>) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+        self.matches_request(req)
     }
     #[inline]
     fn info(&self) -> FilterInfo {
@@ -166,19 +203,9 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
-#[async_trait]
-impl Filter for HostFilter {
-    async fn filter_for_method(
-        &self,
-        req: &mut Request,
-        state: &mut PathState<'_>,
-        _method: &Method,
-    ) -> Option<bool> {
-        Some(self.filter(req, state).await)
-    }
-
+impl HostFilter {
     #[inline]
-    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+    fn matches_request(&self, req: &Request) -> bool {
         // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
         // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
         #[cfg(feature = "fix-http1-request-uri")]
@@ -192,6 +219,38 @@ impl Filter for HostFilter {
         // Host names are case-insensitive (RFC 9110 section 4.2.3).
         host.map(|h| split_host_port(h).0.eq_ignore_ascii_case(&self.host))
             .unwrap_or(self.fallback)
+    }
+}
+
+#[async_trait]
+impl Filter for HostFilter {
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(Some(self.matches_request(req)))
+    }
+
+    async fn filter_for_method(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, _state: &mut PathState<'_>) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+        self.matches_request(req)
     }
     #[inline]
     fn info(&self) -> FilterInfo {
@@ -239,19 +298,9 @@ impl PortFilter {
     }
 }
 
-#[async_trait]
-impl Filter for PortFilter {
-    async fn filter_for_method(
-        &self,
-        req: &mut Request,
-        state: &mut PathState<'_>,
-        _method: &Method,
-    ) -> Option<bool> {
-        Some(self.filter(req, state).await)
-    }
-
+impl PortFilter {
     #[inline]
-    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+    fn matches_request(&self, req: &Request) -> bool {
         // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
         // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
         #[cfg(feature = "fix-http1-request-uri")]
@@ -266,6 +315,38 @@ impl Filter for PortFilter {
             .and_then(|p| p.parse::<u16>().ok())
             .map(|p| p == self.port)
             .unwrap_or(self.fallback)
+    }
+}
+
+#[async_trait]
+impl Filter for PortFilter {
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(Some(self.matches_request(req)))
+    }
+
+    async fn filter_for_method(
+        &self,
+        req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, _state: &mut PathState<'_>) -> Option<bool> {
+        Some(self.matches_request(req))
+    }
+
+    #[inline]
+    async fn filter(&self, req: &mut Request, _state: &mut PathState<'_>) -> bool {
+        self.matches_request(req)
     }
     #[inline]
     fn info(&self) -> FilterInfo {
