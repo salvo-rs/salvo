@@ -81,6 +81,14 @@ impl CsrfStore for SessionStore {
             .and_then(|s| s.split_once('.').map(|(t, p)| (t.to_owned(), p.to_owned())))?;
         cipher.verify_async(&token, &proof).await.then_some((token, proof))
     }
+    async fn load_verified<C: CsrfCipher>(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        cipher: &C,
+    ) -> Option<(String, String)> {
+        self.load(req, depot, cipher).await
+    }
     async fn save(
         &self,
         _req: &mut Request,

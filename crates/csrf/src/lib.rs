@@ -195,6 +195,29 @@ pub trait CsrfStore: Send + Sync + 'static {
         depot: &mut Depot,
         cipher: &C,
     ) -> impl Future<Output = Option<(String, String)>> + Send;
+
+    /// Load a `(token, proof)` pair verified against `cipher`.
+    ///
+    /// The default implementation calls [`Self::load`] and checks any returned pair with
+    /// [`CsrfCipher::verify_async`], treating invalid or obsolete proofs as missing. Stores whose
+    /// [`Self::load`] implementation already verifies candidates against `cipher` (such as
+    /// `CookieStore` and `SessionStore`) can override this method to avoid redundant cipher
+    /// verification.
+    fn load_verified<C: CsrfCipher>(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        cipher: &C,
+    ) -> impl Future<Output = Option<(String, String)>> + Send {
+        async move {
+            let (token, proof) = self.load(req, depot, cipher).await?;
+            cipher
+                .verify_async(&token, &proof)
+                .await
+                .then_some((token, proof))
+        }
+    }
+
     /// Save the `(token, proof)` pair to the store.
     fn save(
         &self,
@@ -352,6 +375,17 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[async_trait]
 impl<C: CsrfCipher, S: CsrfStore> Handler for Csrf<C, S> {
     async fn handle(
@@ -362,12 +396,15 @@ impl<C: CsrfCipher, S: CsrfStore> Handler for Csrf<C, S> {
         ctrl: &mut FlowCtrl,
     ) {
         let skipped = self.skipper.skipped(req, depot);
-        match self.store.load(req, depot, &self.cipher).await {
-            Some((current_token, proof)) => {
+        match self.store.load_verified(req, depot, &self.cipher).await {
+            Some((current_token, _proof)) => {
                 if !skipped {
                     if let Some(token) = self.find_token(req).await {
                         tracing::debug!("csrf token found in request");
-                        if !self.cipher.verify_async(&token, &proof).await {
+                        // `store.load_verified` already verified `(current_token, proof)` against
+                        // the cipher; comparing tokens in constant time avoids running an
+                        // expensive second cipher verification (such as bcrypt) on unsafe requests.
+                        if !constant_time_eq(token.as_bytes(), current_token.as_bytes()) {
                             tracing::debug!(
                                 "rejecting request due to invalid or expired csrf token"
                             );
@@ -461,6 +498,58 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(accepted.status_code, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn unsafe_request_verifies_stored_proof_once_and_ignores_shadowing_invalid_cookie() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCipher(Arc<AtomicUsize>);
+        impl CsrfCipher for CountingCipher {
+            fn verify(&self, token: &str, proof: &str) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                token == "valid-token" && proof == "valid-proof"
+            }
+            fn generate(&self) -> (String, String) {
+                ("valid-token".into(), "valid-proof".into())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            Router::new()
+                .hoop(Csrf::new(
+                    CountingCipher(calls.clone()),
+                    CookieStore::new(),
+                    HeaderFinder::new("x-csrf-token"),
+                ))
+                .post(post_index),
+        );
+
+        // A valid request verifies the stored proof once during `store.load`
+        // rather than invoking cipher verification twice.
+        let ok = TestClient::post("http://localhost/")
+            .add_header("cookie", "salvo.csrf=valid-token.valid-proof", true)
+            .add_header("x-csrf-token", "valid-token", true)
+            .send(&service)
+            .await;
+        assert_eq!(ok.status_code, Some(StatusCode::OK));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A trailing invalid sibling-domain cookie does not shadow an earlier valid cookie.
+        calls.store(0, Ordering::SeqCst);
+        let unshadowed = TestClient::post("http://localhost/")
+            .add_header(
+                "cookie",
+                "salvo.csrf=valid-token.valid-proof; salvo.csrf=bogus.bogus",
+                true,
+            )
+            .add_header("x-csrf-token", "valid-token", true)
+            .send(&service)
+            .await;
+        assert_eq!(unshadowed.status_code, Some(StatusCode::OK));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[handler]

@@ -142,7 +142,7 @@ impl CsrfStore for CookieStore {
     ) -> Option<(String, String)> {
         self.validate_prefix(self.cookie_is_secure(req)).ok()?;
         let parsed;
-        let cookie = if self.name.starts_with("__Host-") {
+        if self.name.starts_with("__Host-") {
             // The general cookie jar decodes percent escapes in names. Browsers
             // enforce prefixes on the original name, so an encoded alias must
             // never replace a genuinely prefixed cookie in this store.
@@ -162,15 +162,70 @@ impl CsrfStore for CookieStore {
                 return None;
             }
             parsed = Cookie::parse_encoded(raw).ok()?;
-            &parsed
-        } else {
-            req.cookie(&self.name)?
-        };
+            let (token, proof) = parsed.value().split_once('.')?;
+            return cipher
+                .verify_async(token, proof)
+                .await
+                .then(|| (token.into(), proof.into()));
+        }
+
+        // Check raw Cookie header entries matching `self.name` so an invalid
+        // sibling-domain cookie appearing later in the header cannot overwrite a
+        // valid cookie in `CookieJar`, while bounding duplicate entries to prevent
+        // expensive cipher verification amplification on forged Cookie headers.
+        const MAX_COOKIE_CANDIDATES: usize = 4;
+
+        let mut matching_cookies = 0usize;
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
+            let Ok(header) = header.to_str() else {
+                continue;
+            };
+            for raw in header.split(';').map(str::trim) {
+                let Ok(candidate) = Cookie::parse_encoded(raw) else {
+                    continue;
+                };
+                if candidate.name() != self.name {
+                    continue;
+                }
+                matching_cookies += 1;
+                if matching_cookies > MAX_COOKIE_CANDIDATES {
+                    return None;
+                }
+                if let Some((token, proof)) = candidate.value().split_once('.') {
+                    candidates.push((token.to_owned(), proof.to_owned()));
+                }
+            }
+        }
+        if matching_cookies > 0 {
+            for (idx, (token, proof)) in candidates.iter().enumerate() {
+                if candidates[..idx]
+                    .iter()
+                    .any(|(prev_t, prev_p)| prev_t == token && prev_p == proof)
+                {
+                    continue;
+                }
+                if cipher.verify_async(token, proof).await {
+                    return Some((token.clone(), proof.clone()));
+                }
+            }
+            return None;
+        }
+
+        let cookie = req.cookie(&self.name)?;
         let (token, proof) = cookie.value().split_once('.')?;
         cipher
             .verify_async(token, proof)
             .await
             .then(|| (token.into(), proof.into()))
+    }
+    async fn load_verified<C: CsrfCipher>(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        cipher: &C,
+    ) -> Option<(String, String)> {
+        self.load(req, depot, cipher).await
     }
     async fn save(
         &self,
@@ -403,5 +458,57 @@ mod tests {
 
         let cookie = res.cookies().get("test_cookie").unwrap();
         assert_eq!(cookie.secure(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn duplicate_cookie_verification_is_bounded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCipher(Arc<AtomicUsize>);
+        impl CsrfCipher for CountingCipher {
+            fn verify(&self, token: &str, proof: &str) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                proof == format!("proof-{token}")
+            }
+            fn generate(&self) -> (String, String) {
+                ("tok".into(), "proof-tok".into())
+            }
+        }
+
+        let store = CookieStore::new();
+        let verifications = Arc::new(AtomicUsize::new(0));
+        let cipher = CountingCipher(verifications.clone());
+
+        // Excessive duplicate cookies (> 4) must be rejected before running any cipher checks.
+        let flooded: String = (0..20)
+            .map(|i| format!("salvo.csrf=tok{i}.badproof{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", &flooded, true)
+            .build();
+        assert!(store.load(&mut req, &mut Depot::new(), &cipher).await.is_none());
+        assert_eq!(verifications.load(Ordering::SeqCst), 0);
+
+        // Identical duplicate pairs within the cap are deduplicated so cipher runs once.
+        let repeated = "salvo.csrf=tok0.bad; salvo.csrf=tok0.bad; salvo.csrf=tok0.bad";
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", repeated, true)
+            .build();
+        assert!(store.load(&mut req, &mut Depot::new(), &cipher).await.is_none());
+        assert_eq!(verifications.load(Ordering::SeqCst), 1);
+
+        // Up to 4 distinct candidates still unshadow a valid cookie and bound worst-case work.
+        verifications.store(0, Ordering::SeqCst);
+        let unshadow = "salvo.csrf=bad1.wrong; salvo.csrf=good.proof-good; salvo.csrf=bad2.wrong";
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", unshadow, true)
+            .build();
+        assert_eq!(
+            store.load(&mut req, &mut Depot::new(), &cipher).await,
+            Some(("good".into(), "proof-good".into()))
+        );
+        assert_eq!(verifications.load(Ordering::SeqCst), 2);
     }
 }

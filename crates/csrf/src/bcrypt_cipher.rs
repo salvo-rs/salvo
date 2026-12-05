@@ -1,6 +1,8 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, OnceLock};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::Semaphore;
 
 use super::CsrfCipher;
@@ -9,12 +11,25 @@ use super::CsrfCipher;
 ///
 /// Middleware uses bounded blocking tasks, shared across all bcrypt ciphers in this process.
 /// The synchronous [`CsrfCipher::generate`] and [`CsrfCipher::verify`] methods remain blocking.
-/// Prefer a keyed HMAC/AEAD cipher for high-throughput applications.
-#[derive(Debug, Clone)]
+/// Prefer [`BcryptCipher::with_secret`] (or [`HmacCipher`](crate::HmacCipher) / AEAD ciphers) when
+/// using non-`__Host-` cookies so an attacker able to inject a sibling-domain cookie cannot
+/// precompute a self-consistent `(token, proof)` pair offline.
+#[derive(Clone)]
 pub struct BcryptCipher {
     cost: u32,
     token_size: usize,
+    secret: Option<[u8; 32]>,
 }
+
+impl Debug for BcryptCipher {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BcryptCipher")
+            .field("cost", &self.cost)
+            .field("token_size", &self.token_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for BcryptCipher {
     fn default() -> Self {
         Self::new()
@@ -22,21 +37,52 @@ impl Default for BcryptCipher {
 }
 
 impl BcryptCipher {
-    /// Create a new `BcryptCipher`.
+    /// Create a new unkeyed `BcryptCipher`.
+    ///
+    /// When paired with [`CookieStore`](crate::CookieStore), prefer [`CookieStore::host_prefixed`]
+    /// or [`BcryptCipher::with_secret`] to bind proofs to a server secret.
     #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self {
             cost: 8,
             token_size: 32,
+            secret: None,
         }
+    }
+
+    /// Create a new `BcryptCipher` keyed with a 32-byte server secret.
+    #[inline]
+    #[must_use]
+    pub fn with_secret(secret: [u8; 32]) -> Self {
+        Self {
+            cost: 8,
+            token_size: 32,
+            secret: Some(secret),
+        }
+    }
+
+    /// Sets a 32-byte server secret mixed into every generated and verified bcrypt input.
+    #[inline]
+    #[must_use]
+    pub fn secret(mut self, secret: [u8; 32]) -> Self {
+        assert!(
+            self.token_size <= 40,
+            "keyed BcryptCipher token_size must be at most 40 so secret + token fits within 72 bytes"
+        );
+        self.secret = Some(secret);
+        self
     }
 
     /// Sets the length of the token.
     #[inline]
     #[must_use]
     pub fn token_size(mut self, token_size: usize) -> Self {
-        assert!((8..=72).contains(&token_size), "length must be between 8 and 72");
+        let max_len = if self.secret.is_some() { 40 } else { 72 };
+        assert!(
+            (8..=max_len).contains(&token_size),
+            "length must be between 8 and {max_len}"
+        );
         self.token_size = token_size;
         self
     }
@@ -103,16 +149,32 @@ impl CsrfCipher for BcryptCipher {
             return false;
         }
 
-        bcrypt::verify(&token_bytes, &proof).unwrap_or(false)
+        let input = self.bcrypt_input(&token_bytes);
+        bcrypt::verify(&input, &proof).unwrap_or(false)
     }
     fn generate(&self) -> (String, String) {
         let token = self.random_bytes(self.token_size);
+        let input = self.bcrypt_input(&token);
         // bcrypt output never contains `+`; only `/` needs URL-safe rewriting.
-        let proof = bcrypt::hash(&token, self.cost)
+        let proof = bcrypt::hash(&input, self.cost)
             .expect("bcrypt hash failed")
             .replace('/', "_");
 
         (URL_SAFE_NO_PAD.encode(token), proof)
+    }
+}
+
+impl BcryptCipher {
+    fn bcrypt_input(&self, token: &[u8]) -> Vec<u8> {
+        match &self.secret {
+            Some(secret) => {
+                let mut buf = Vec::with_capacity(secret.len() + token.len());
+                buf.extend_from_slice(secret);
+                buf.extend_from_slice(token);
+                buf
+            }
+            None => token.to_vec(),
+        }
     }
 }
 
@@ -268,5 +330,24 @@ mod tests {
         // dependency's ASCII hash parser.
         let non_ascii = format!("{}é", &proof[..58]);
         assert!(!cipher.verify(&token, &non_ascii));
+    }
+
+    #[test]
+    fn keyed_bcrypt_cipher_rejects_unkeyed_or_wrong_secret_proofs_and_hides_secret() {
+        let keyed = BcryptCipher::with_secret([0u8; 32]).cost(4);
+        let other = BcryptCipher::with_secret([1u8; 32]).cost(4);
+        let unkeyed = BcryptCipher::new().cost(4);
+
+        let debug = format!("{keyed:?}");
+        assert!(debug.contains("token_size"));
+        assert!(!debug.contains("secret"));
+
+        let (token, keyed_proof) = keyed.generate();
+        assert!(keyed.verify(&token, &keyed_proof));
+        assert!(!other.verify(&token, &keyed_proof));
+        assert!(!unkeyed.verify(&token, &keyed_proof));
+
+        let (unkeyed_token, unkeyed_proof) = unkeyed.generate();
+        assert!(!keyed.verify(&unkeyed_token, &unkeyed_proof));
     }
 }
