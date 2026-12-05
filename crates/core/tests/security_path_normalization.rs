@@ -108,7 +108,7 @@ async fn normalized_paths_keep_method_discovery_and_unknown_paths() {
             Some(StatusCode::METHOD_NOT_ALLOWED),
             "{path}"
         );
-        assert_eq!(res.headers()["allow"], "GET, POST");
+        assert_eq!(res.headers()["allow"], "GET, HEAD, POST");
     }
     let res = service
         .handle(request(Method::DELETE, "/other/../missing"))

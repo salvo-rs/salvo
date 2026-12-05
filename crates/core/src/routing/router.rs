@@ -34,6 +34,12 @@ enum DetectMode<'a> {
     HeadFallback,
 }
 
+fn include_implicit_head(methods: &mut Vec<Method>) {
+    if methods.contains(&Method::GET) && !methods.contains(&Method::HEAD) {
+        methods.push(Method::HEAD);
+    }
+}
+
 struct DetectFrame<'a> {
     router: &'a Router,
     next_child: usize,
@@ -213,6 +219,7 @@ impl Router {
             if let Some((parent, _)) = stack.last() {
                 parent.rollback(&mut path_state);
             } else {
+                include_implicit_head(&mut allowed);
                 allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
                 allowed.dedup();
                 return Some(allowed);
@@ -290,6 +297,9 @@ impl Router {
                 allowed.push(method);
             }
         }
+        include_implicit_head(&mut allowed);
+        allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        allowed.dedup();
         allowed
     }
 

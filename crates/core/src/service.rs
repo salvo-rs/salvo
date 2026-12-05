@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
         assert_eq!(
             response.headers().get("allow").unwrap(),
-            "GET, POST, PROPFIND"
+            "GET, HEAD, POST, PROPFIND"
         );
         let response = TestClient::get("http://localhost/items")
             .send(&service)
@@ -790,7 +790,7 @@ mod tests {
                 "items",
                 "missing",
                 StatusCode::METHOD_NOT_ALLOWED,
-                Some("GET"),
+                Some("GET, HEAD"),
             ),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -842,7 +842,7 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD");
         let response = TestClient::put("https://other.example:8080/files/12")
             .send(&service)
             .await;
@@ -867,7 +867,7 @@ mod tests {
             .send(Router::with_filter(filter).goal(method_probe_goal))
             .await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET, POST");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD, POST");
     }
 
     #[tokio::test]
@@ -952,7 +952,7 @@ mod tests {
             );
         let response = TestClient::delete("http://localhost/a").send(router).await;
         assert_eq!(response.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
-        assert_eq!(response.headers().get("allow").unwrap(), "GET");
+        assert_eq!(response.headers().get("allow").unwrap(), "GET, HEAD");
     }
 
     #[tokio::test]
@@ -1242,6 +1242,18 @@ mod tests {
             Some(StatusCode::METHOD_NOT_ALLOWED)
         );
         assert_eq!(post_only_head.headers().get("allow").unwrap(), "POST");
+
+        let post_to_get_only = TestClient::post("http://localhost/implicit/42")
+            .send(&service)
+            .await;
+        assert_eq!(
+            post_to_get_only.status_code,
+            Some(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(
+            post_to_get_only.headers().get("allow").unwrap(),
+            "GET, HEAD"
+        );
     }
 
     #[tokio::test]
