@@ -91,10 +91,13 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(create_op["responses"].get("418").is_none());
 
     // Option<JsonBody<...>> / Option<FormFile> mark requestBody required=false;
-    // Option<Text<String>> registers both 200 and 404.
+    // Option<Text<String>> registers all Text media types on 200 plus 404.
     let maybe_op = &spec["paths"]["/maybe"]["post"];
     assert_eq!(maybe_op["requestBody"]["required"], false);
-    assert!(maybe_op["responses"]["200"].is_object());
+    assert!(maybe_op["responses"]["200"]["content"]["text/plain"].is_object());
+    assert!(maybe_op["responses"]["200"]["content"]["text/html"].is_object());
+    assert!(maybe_op["responses"]["200"]["content"]["application/json"].is_object());
+    assert!(maybe_op["responses"]["200"]["content"]["application/xml"].is_object());
     assert!(maybe_op["responses"]["404"].is_object());
 
     let upload_op = &spec["paths"]["/maybe-upload"]["post"];

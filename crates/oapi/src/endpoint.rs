@@ -198,12 +198,24 @@ impl<C> EndpointOutRegister for writing::Text<C>
 where
     C: AsRef<str>,
 {
-    #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        operation.responses.insert(
-            "200",
-            Response::new("Ok").add_content("text/plain", String::to_schema(components)),
-        );
+        let schema = String::to_schema(components);
+        let mut response = Response::new("Ok");
+        for media_type in [
+            "text/plain",
+            "text/html",
+            "application/json",
+            "application/xml",
+            "text/javascript",
+            "text/css",
+            "text/csv",
+            "application/atom+xml",
+            "application/rss+xml",
+            "application/rdf+xml",
+        ] {
+            response = response.add_content(media_type, crate::Content::new(schema.clone()));
+        }
+        operation.responses.insert("200", response);
     }
 }
 
