@@ -75,6 +75,11 @@ async fn bounce() -> Redirect {
     Redirect::other("/next")
 }
 
+#[endpoint(status_codes(301, 399))]
+async fn bounce_permanent() -> Redirect {
+    Redirect::with_status_code(StatusCode::MOVED_PERMANENTLY, "/next").unwrap()
+}
+
 #[endpoint]
 async fn download() -> Result<NamedFile, Infallible> {
     unreachable!("schema registration check only")
@@ -98,6 +103,7 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/maybe").post(maybe_item))
         .push(Router::with_path("/maybe-upload").post(maybe_upload))
         .push(Router::with_path("/bounce").get(bounce))
+        .push(Router::with_path("/bounce-permanent").get(bounce_permanent))
         .push(Router::with_path("/download").get(download))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
@@ -168,9 +174,17 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     // Option<Text<String>> registers all Text media types on 200 plus 404.
     let maybe_op = &spec["paths"]["/maybe"]["post"];
     assert_eq!(maybe_op["requestBody"]["required"], false);
-    assert!(maybe_op["responses"]["200"]["content"]["text/plain"].is_object());
+    assert_eq!(
+        maybe_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
     assert!(maybe_op["responses"]["200"]["content"]["text/html"].is_object());
-    assert!(maybe_op["responses"]["200"]["content"]["application/json"].is_object());
+    // `Text::Json` writes raw JSON (objects, arrays, scalars), so its schema must be unconstrained.
+    assert!(
+        maybe_op["responses"]["200"]["content"]["application/json"]["schema"]
+            .get("type")
+            .is_none()
+    );
     assert!(maybe_op["responses"]["200"]["content"]["application/xml"].is_object());
     assert!(maybe_op["responses"]["404"].is_object());
 
@@ -187,9 +201,15 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
             .is_none()
     );
 
-    // Redirect registers 3xx responses with Location header; NamedFile registers binary 200 + 404.
+    // Redirect registers 3xx responses (including 301/303) with Location header and
+    // preserves Location on custom 3xx codes filtered via `status_codes(...)`.
     let bounce_op = &spec["paths"]["/bounce"]["get"];
+    assert!(bounce_op["responses"]["301"]["headers"]["Location"].is_object());
     assert!(bounce_op["responses"]["303"]["headers"]["Location"].is_object());
+    let bounce_perm_op = &spec["paths"]["/bounce-permanent"]["get"];
+    assert!(bounce_perm_op["responses"]["301"]["headers"]["Location"].is_object());
+    assert!(bounce_perm_op["responses"]["399"]["headers"]["Location"].is_object());
+    assert!(bounce_perm_op["responses"].get("303").is_none());
     let download_op = &spec["paths"]["/download"]["get"];
     assert_eq!(
         download_op["responses"]["200"]["content"]["application/octet-stream"]["schema"]["format"],

@@ -28,6 +28,7 @@ impl PartialEq for AutoOperationId {
 pub(crate) struct StatusTupleResponse {
     pub(crate) tuple: Option<RefOr<Response>>,
     pub(crate) problem: Option<RefOr<Response>>,
+    pub(crate) redirect: Option<RefOr<Response>>,
     pub(crate) auto_default: Option<RefOr<Response>>,
 }
 impl PartialEq for StatusTupleResponse {
@@ -354,6 +355,10 @@ impl Operation {
         self.merge_auto_default_response(response);
     }
 
+    pub(crate) fn record_redirect_response(&mut self, response: RefOr<Response>) {
+        merge_response_slot(&mut self.status_tuple_response.redirect, response);
+    }
+
     fn merge_auto_default_response(&mut self, response: RefOr<Response>) {
         let can_track_auto = match (
             self.responses.get("default"),
@@ -392,13 +397,15 @@ impl Operation {
 
         let tuple_template = self.status_tuple_response.tuple.take();
         let problem_template = self.status_tuple_response.problem.take();
+        let redirect_template = self.status_tuple_response.redirect.take();
         self.status_tuple_response.auto_default = None;
 
-        if tuple_template.is_some() || problem_template.is_some() {
+        if tuple_template.is_some() || problem_template.is_some() || redirect_template.is_some() {
             let mut tuple_materialized = false;
             let mut problem_materialized = false;
             for code in status_codes {
                 let is_err = code.is_client_error() || code.is_server_error();
+                let is_redir = code.is_redirection();
                 if let Some(existing) = self.responses.get_mut(code.as_str()) {
                     if is_err && let Some(prob) = &problem_template {
                         merge_into_response(existing, prob.clone());
@@ -411,13 +418,16 @@ impl Operation {
                     merge_response_slot(&mut entry, template.clone());
                     tuple_materialized = true;
                 }
+                if is_redir && let Some(redir) = &redirect_template {
+                    merge_response_slot(&mut entry, redir.clone());
+                }
                 if is_err && let Some(prob) = &problem_template {
                     merge_response_slot(&mut entry, prob.clone());
                     problem_materialized = true;
                 }
                 if let Some(mut entry) = entry {
                     if let RefOr::Type(res) = &mut entry
-                        && res.description == "Response"
+                        && matches!(res.description.as_str(), "Response" | "Redirect")
                         && let Some(reason) = code.canonical_reason()
                     {
                         res.description = reason.into();

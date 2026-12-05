@@ -201,12 +201,12 @@ where
     C: AsRef<str>,
 {
     fn register(components: &mut Components, operation: &mut Operation) {
-        let schema = String::to_schema(components);
+        let text_schema = String::to_schema(components);
+        let json_schema = serde_json::Value::to_schema(components);
         let mut response = Response::new("Ok");
         for media_type in [
             "text/plain",
             "text/html",
-            "application/json",
             "application/xml",
             "text/javascript",
             "text/css",
@@ -215,8 +215,9 @@ where
             "application/rss+xml",
             "application/rdf+xml",
         ] {
-            response = response.add_content(media_type, crate::Content::new(schema.clone()));
+            response = response.add_content(media_type, crate::Content::new(text_schema.clone()));
         }
+        response = response.add_content("application/json", crate::Content::new(json_schema));
         operation.responses.insert("200", response);
     }
 }
@@ -224,9 +225,18 @@ where
 impl EndpointOutRegister for writing::Redirect {
     fn register(_components: &mut Components, operation: &mut Operation) {
         let location = crate::Header::default().description("Redirect target URI.");
+        operation.record_redirect_response(
+            Response::new("Redirect")
+                .add_header("Location", location.clone())
+                .into(),
+        );
         for code in [
+            StatusCode::MULTIPLE_CHOICES,
+            StatusCode::MOVED_PERMANENTLY,
             StatusCode::FOUND,
             StatusCode::SEE_OTHER,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::USE_PROXY,
             StatusCode::TEMPORARY_REDIRECT,
             StatusCode::PERMANENT_REDIRECT,
         ] {
@@ -272,6 +282,9 @@ where
         #[cfg(feature = "rfc9457")]
         if let Some(problem_from_inner) = inner.status_tuple_response.problem.take() {
             operation.record_problem_response(problem_from_inner);
+        }
+        if let Some(redirect_from_inner) = inner.status_tuple_response.redirect.take() {
+            operation.record_redirect_response(redirect_from_inner);
         }
         let _ = inner.responses.remove("default");
         if let Some(mut response) = inner.responses.remove("200") {
