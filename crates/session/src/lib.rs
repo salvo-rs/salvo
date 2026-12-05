@@ -82,7 +82,10 @@ pub use saysion::{CookieStore, MemoryStore, Session, SessionStore};
 
 /// Key for store data in depot.
 pub const SESSION_KEY: &str = "::salvo::session";
+const REPLACED_SESSIONS_KEY: &str = "::salvo::session::replaced";
 const BASE64_DIGEST_LEN: usize = 44;
+const MAX_SIGNATURE_CHECKS: usize = 32;
+const MAX_STORE_LOADS: usize = 4;
 
 /// Trait for `Depot` to get and set session.
 pub trait SessionDepotExt {
@@ -99,6 +102,16 @@ pub trait SessionDepotExt {
 impl SessionDepotExt for Depot {
     #[inline]
     fn set_session(&mut self, session: Session) -> &mut Self {
+        if let Some(previous) = self.take_session()
+            && previous.id() != session.id()
+        {
+            match self.get_mut::<Vec<Session>>(REPLACED_SESSIONS_KEY) {
+                Ok(replaced) => replaced.push(previous),
+                Err(_) => {
+                    self.insert(REPLACED_SESSIONS_KEY, vec![previous]);
+                }
+            }
+        }
         self.insert(SESSION_KEY, session);
         self
     }
@@ -420,10 +433,8 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let cookie = req.cookies().get(&self.cookie_name);
-        let cookie_value = cookie.and_then(|cookie| self.verify_signature(cookie.value()).ok());
-
-        let loaded = match self.load(cookie_value).await {
+        depot.remove(REPLACED_SESSIONS_KEY);
+        let loaded = match self.load_from_request(req).await {
             Ok(session) => session,
             Err(error) => {
                 tracing::error!(error = ?error, "load session error");
@@ -434,6 +445,7 @@ where
                 None
             }
         };
+        let loaded_id = loaded.as_ref().map(|session| session.id().to_owned());
         let is_new = loaded.is_none();
         let mut session = loaded.unwrap_or_default();
         if let Some(ttl) = self.session_ttl {
@@ -445,14 +457,24 @@ where
             }
         }
 
-        depot.set_session(session);
+        depot.insert(SESSION_KEY, session);
 
         ctrl.call_next(req, depot, res).await;
         if ctrl.is_ceased() {
             return;
         }
 
-        let session = depot.take_session().expect("session should exist in depot");
+        let replaced_sessions = depot
+            .remove(REPLACED_SESSIONS_KEY)
+            .and_then(|v| v.downcast::<Vec<Session>>().ok())
+            .map(|v| *v)
+            .unwrap_or_default();
+        let Some(session) = depot.take_session() else {
+            let _ = self
+                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .await;
+            return;
+        };
         if session.is_destroyed() {
             if let Err(e) = self.store.destroy_session(session).await {
                 tracing::error!(error = ?e, "unable to destroy session");
@@ -461,12 +483,24 @@ where
                     return;
                 }
             }
+            if !self
+                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .await
+            {
+                return;
+            }
             let secure_cookie =
                 self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
             res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
         } else if self.save_unchanged || session.data_changed() {
             match self.store.store_session(session).await {
                 Ok(cookie_value) => {
+                    if !self
+                        .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                        .await
+                    {
+                        return;
+                    }
                     if let Some(cookie_value) = cookie_value {
                         let secure_cookie = self.same_site_policy == SameSite::None
                             || self.secure_cookie_policy.is_secure(req);
@@ -481,6 +515,10 @@ where
                     }
                 }
             }
+        } else {
+            let _ = self
+                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), res, ctrl)
+                .await;
         }
     }
 }
@@ -501,6 +539,85 @@ where
         };
 
         Ok(session.and_then(Session::validate))
+    }
+
+    async fn load_from_request(&self, req: &Request) -> saysion::Result<Option<Session>> {
+        if !req.headers().contains_key(salvo_core::http::header::COOKIE) {
+            let cookie_value = req
+                .cookies()
+                .get(&self.cookie_name)
+                .and_then(|cookie| self.verify_signature(cookie.value()).ok());
+            return self.load(cookie_value).await;
+        }
+
+        let mut signature_checks = 0usize;
+        let mut store_loads = 0usize;
+        for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
+            let Ok(header) = header.to_str() else {
+                continue;
+            };
+            for pair in header.split(';').map(str::trim) {
+                let Ok(cookie) = Cookie::parse(pair) else {
+                    continue;
+                };
+                // Keep cookie names as exact wire identifiers so percent-encoded names
+                // cannot alias `__Host-` or `__Secure-` session cookies.
+                if cookie.name() != self.cookie_name {
+                    continue;
+                }
+                let raw_value = cookie.value();
+                let decoded_storage;
+                let candidate_value = if raw_value.contains('%') {
+                    let Ok(decoded) = Cookie::parse_encoded(format!("v={raw_value}")) else {
+                        continue;
+                    };
+                    decoded_storage = decoded;
+                    decoded_storage.value()
+                } else {
+                    raw_value
+                };
+
+                signature_checks += 1;
+                if let Ok(verified) = self.verify_signature(candidate_value) {
+                    store_loads += 1;
+                    if let Some(session) = self.load(Some(verified)).await? {
+                        return Ok(Some(session));
+                    }
+                    if store_loads >= MAX_STORE_LOADS {
+                        return Ok(None);
+                    }
+                }
+                if signature_checks >= MAX_SIGNATURE_CHECKS {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn destroy_replaced_loaded(
+        &self,
+        replaced_sessions: Vec<Session>,
+        loaded_id: Option<&str>,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) -> bool {
+        let Some(loaded_id) = loaded_id else {
+            return true;
+        };
+        for replaced in replaced_sessions {
+            if replaced.id() == loaded_id {
+                if let Err(e) = self.store.destroy_session(replaced).await {
+                    tracing::error!(error = ?e, "unable to destroy replaced session");
+                    if self.store_error_policy == StoreErrorPolicy::FailClosed {
+                        Self::store_unavailable(res, ctrl);
+                        return false;
+                    }
+                }
+                break;
+            }
+        }
+        true
     }
 
     fn store_unavailable(res: &mut Response, ctrl: &mut FlowCtrl) {
@@ -566,7 +683,7 @@ where
         }
 
         if let Some(cookie_domain) = self.cookie_domain.clone() {
-            cookie.set_domain(cookie_domain)
+            cookie.set_domain(cookie_domain);
         }
 
         self.sign_cookie(&mut cookie);
@@ -582,7 +699,7 @@ where
             .build();
 
         if let Some(cookie_domain) = self.cookie_domain.clone() {
-            cookie.set_domain(cookie_domain)
+            cookie.set_domain(cookie_domain);
         }
 
         cookie
@@ -1357,5 +1474,115 @@ mod tests {
     #[test]
     fn test_base64_digest_len() {
         assert_eq!(BASE64_DIGEST_LEN, 44);
+    }
+
+    #[tokio::test]
+    async fn shadowed_invalid_or_expired_cookies_do_not_hide_valid_session() {
+        #[handler]
+        async fn whoami(depot: &mut Depot) -> String {
+            depot
+                .session()
+                .and_then(|session| session.get::<String>("user"))
+                .unwrap_or_else(|| "anonymous".to_owned())
+        }
+
+        let store = MemoryStore::new();
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let handler = SessionHandler::builder(store.clone(), secret)
+            .cookie_name("__Host-session")
+            .build()
+            .unwrap();
+
+        let mut valid_session = Session::new();
+        valid_session.insert("user", "alice").unwrap();
+        let valid_raw = store.store_session(valid_session).await.unwrap().unwrap();
+        let valid_cookie = handler.build_cookie(true, valid_raw.clone());
+
+        let mut expired_session = Session::new();
+        expired_session.expire_in(Duration::ZERO);
+        let expired_raw = store.store_session(expired_session).await.unwrap().unwrap();
+        let expired_cookie = handler.build_cookie(true, expired_raw);
+
+        let service = Service::new(Router::new().hoop(handler).get(whoami));
+
+        for header_val in [
+            format!(
+                "__Host-session=forged; __Host-session={}",
+                valid_cookie.value()
+            ),
+            format!(
+                "__Host-session={}; __Host-session=forged",
+                valid_cookie.value()
+            ),
+            format!(
+                "__Host-session={}; __Host-session={}",
+                expired_cookie.value(),
+                valid_cookie.value()
+            ),
+            // Percent-encoded cookie names must not alias `__Host-session`.
+            format!(
+                "__%48ost-session={}; __Host-session=forged",
+                valid_cookie.value()
+            ),
+        ] {
+            let is_encoded_name_test = header_val.starts_with("__%48ost");
+            let mut res = TestClient::get("https://localhost/")
+                .add_header(COOKIE, header_val, true)
+                .send(&service)
+                .await;
+            let body = res.take_string().await.unwrap();
+            if is_encoded_name_test {
+                assert_eq!(body, "anonymous");
+            } else {
+                assert_eq!(body, "alice");
+                assert!(
+                    store
+                        .load_session(valid_raw.clone())
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "valid session must remain intact in store"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn set_session_destroys_replaced_persisted_session_in_store() {
+        #[handler]
+        async fn rotate_on_login(depot: &mut Depot) -> &'static str {
+            let mut fresh = Session::new();
+            fresh.insert("user", "bob").unwrap();
+            depot.set_session(fresh);
+            "logged-in"
+        }
+
+        let store = MemoryStore::new();
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let handler = SessionHandler::builder(store.clone(), secret)
+            .build()
+            .unwrap();
+
+        let mut pre_login = Session::new();
+        pre_login.insert("anon", true).unwrap();
+        let pre_login_raw = store.store_session(pre_login).await.unwrap().unwrap();
+        let pre_login_cookie = handler.build_cookie(false, pre_login_raw.clone());
+
+        let service = Service::new(Router::new().hoop(handler).post(rotate_on_login));
+        let res = TestClient::post("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!("{}={}", pre_login_cookie.name(), pre_login_cookie.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert!(res.headers().contains_key(SET_COOKIE));
+        assert!(
+            store.load_session(pre_login_raw).await.unwrap().is_none(),
+            "replaced pre-login session must be destroyed from the store"
+        );
+        assert_eq!(store.count().await, 1);
     }
 }

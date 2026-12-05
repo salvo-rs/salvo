@@ -312,6 +312,30 @@ pub enum JwtAuthError {
     MissingKid,
 }
 
+impl JwtAuthError {
+    /// Returns `true` when validation failed due to a transient OIDC discovery or JWKS
+    /// upstream transport/server failure rather than a malformed or rejected token.
+    ///
+    /// Applications using [`JwtAuth::force_passed`] can inspect this via
+    /// [`JwtAuthDepotExt::jwt_auth_error_typed`] to return `503 Service Unavailable`
+    /// instead of `401 Unauthorized` when desired.
+    #[cfg(feature = "oidc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "oidc")))]
+    #[must_use]
+    pub fn is_transient_upstream_error(&self) -> bool {
+        match self {
+            Self::ClientError(_)
+            | Self::Hyper(_)
+            | Self::OidcHttpTimeout
+            | Self::OidcBodyRead(_) => true,
+            Self::OidcHttpStatus(status) => {
+                status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Possible states of JWT authentication.
 ///
 /// The middleware sets this state in the depot after processing a request.

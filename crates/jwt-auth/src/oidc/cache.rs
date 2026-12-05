@@ -210,6 +210,7 @@ pub struct CacheState {
     is_revalidating: AtomicBool,
     is_error: AtomicBool,
     last_revalidation: Mutex<Option<Instant>>,
+    last_miss_revalidation: Mutex<Option<Instant>>,
 }
 
 impl CacheState {
@@ -225,6 +226,7 @@ impl CacheState {
             is_revalidating: AtomicBool::new(false),
             is_error: AtomicBool::new(false),
             last_revalidation: Mutex::new(None),
+            last_miss_revalidation: Mutex::new(None),
         }
     }
     /// Check is the cache is error
@@ -290,6 +292,18 @@ impl CacheState {
         true
     }
 
+    pub(super) fn begin_miss_revalidation_after(&self, interval: Duration) -> bool {
+        let mut last = self
+            .last_miss_revalidation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|last| last.elapsed() < interval) || !self.begin_revalidation() {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
     /// Mark the cache as no longer revalidating.
     pub fn finish_revalidation(&self) {
         let mut last = self
@@ -299,6 +313,17 @@ impl CacheState {
         if last.is_some() {
             // Start the cooldown after the attempt, including failed attempts,
             // so a slow or failing provider cannot be polled without a break.
+            *last = Some(Instant::now());
+        }
+        self.is_revalidating.store(false, Ordering::Release);
+    }
+
+    pub(super) fn finish_miss_revalidation(&self) {
+        let mut last = self
+            .last_miss_revalidation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some() {
             *last = Some(Instant::now());
         }
         self.is_revalidating.store(false, Ordering::Release);
