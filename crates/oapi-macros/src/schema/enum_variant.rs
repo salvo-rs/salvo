@@ -3,7 +3,6 @@ use std::marker::PhantomData;
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
-use salvo_core::cfg_feature;
 use syn::parse_quote;
 
 use crate::feature::Feature;
@@ -43,34 +42,35 @@ where
     }
 }
 
-cfg_feature! {
-    #![feature ="repr"]
-    pub(crate) struct ReprVariant<'r, T: ToTokens> {
-        pub(crate) value: T,
-        pub(crate) type_path: &'r syn::TypePath,
+#[cfg(feature = "repr")]
+#[cfg_attr(docsrs, doc(cfg(feature = "repr")))]
+pub(crate) struct ReprVariant<'r, T: ToTokens> {
+    pub(crate) value: T,
+    pub(crate) type_path: &'r syn::TypePath,
+}
+
+#[cfg(feature = "repr")]
+#[cfg_attr(docsrs, doc(cfg(feature = "repr")))]
+impl<T> Variant for ReprVariant<'_, T>
+where
+    T: ToTokens,
+{
+    fn to_tokens(&self) -> TokenStream {
+        self.value.to_token_stream()
     }
 
-    impl<T> Variant for ReprVariant<'_, T>
-    where
-        T: ToTokens,
-    {
-        fn to_tokens(&self) -> TokenStream {
-            self.value.to_token_stream()
-        }
-
-        fn get_type(&self) -> (TokenStream, TokenStream) {
+    fn get_type(&self) -> (TokenStream, TokenStream) {
         let schema_type = SchemaType {
-                    path: &self.type_path.path,
-                    nullable: false,
-                };
-            (
-                match schema_type.try_to_token_stream() {
-                    Ok(stream) => stream,
-                    Err(diag) => diag.emit_as_item_tokens(),
-                },
-                self.type_path.to_token_stream(),
-            )
-        }
+            path: &self.type_path.path,
+            nullable: false,
+        };
+        (
+            match schema_type.try_to_token_stream() {
+                Ok(stream) => stream,
+                Err(diag) => diag.emit_as_item_tokens(),
+            },
+            self.type_path.to_token_stream(),
+        )
     }
 }
 

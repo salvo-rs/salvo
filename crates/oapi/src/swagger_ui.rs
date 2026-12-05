@@ -529,4 +529,30 @@ mod tests {
         assert_eq!(config["persistAuthorization"], true);
         assert_eq!(config["urls"][0]["name"], "only");
     }
+
+    #[test]
+    fn embedded_dist_serves_referenced_assets_without_unused_bundles() {
+        let config = Config::new(["/openapi.json"]);
+        for required in [
+            "index.html",
+            "swagger-ui.css",
+            "swagger-ui-bundle.js",
+            "swagger-ui-standalone-preset.js",
+            "oauth2-redirect.html",
+            "oauth2-redirect.js",
+        ] {
+            assert!(
+                serve(required, "Docs", "", "", &config).unwrap().is_some(),
+                "missing required Swagger UI asset: {required}"
+            );
+        }
+        for unreferenced in ["swagger-ui-es-bundle.js", "swagger-ui.js"] {
+            assert!(
+                serve(unreferenced, "Docs", "", "", &config)
+                    .unwrap()
+                    .is_none(),
+                "unused bundle should not be embedded: {unreferenced}"
+            );
+        }
+    }
 }
