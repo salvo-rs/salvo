@@ -227,6 +227,44 @@ impl<'de> FlatParser<'de> {
         Self { input, start }
     }
 }
+fn unescape_flat_item(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl<'de> FlatParser<'de> {
+    fn slice_or_unescape(&self, start: usize, end: usize, trim_end: bool) -> Option<Cow<'de, str>> {
+        let raw = self.input.get(start..end)?;
+        let raw = if trim_end { raw.trim_end() } else { raw };
+        if raw.contains('\\') {
+            return Some(Cow::Owned(unescape_flat_item(raw)));
+        }
+        match &self.input {
+            Cow::Borrowed(borrowed) => {
+                let slice = borrowed.get(start..end)?;
+                Some(Cow::Borrowed(if trim_end {
+                    slice.trim_end()
+                } else {
+                    slice
+                }))
+            }
+            Cow::Owned(_) => Some(Cow::Owned(raw.to_owned())),
+        }
+    }
+}
+
 impl<'de> Iterator for FlatParser<'de> {
     type Item = CowValue<'de>;
 
@@ -246,11 +284,11 @@ impl<'de> Iterator for FlatParser<'de> {
                 if c == '\\' {
                     in_escape = true;
                 } else if c == delimiter {
-                    let item = self.input.get(item_start?..current)?.to_owned();
+                    let item = self.slice_or_unescape(item_start?, current, false)?;
                     // Resume at the separator rather than skipping an assumed
                     // one-byte separator after the closing quote.
                     self.start = current + c.len_utf8();
-                    return Some(CowValue(Cow::Owned(item)));
+                    return Some(CowValue(item));
                 }
                 continue;
             }
@@ -270,9 +308,9 @@ impl<'de> Iterator for FlatParser<'de> {
                 item_start = Some(current);
             }
             if matches!(c, ',' | ']') {
-                let item = self.input.get(item_start?..current)?.trim_end().to_owned();
+                let item = self.slice_or_unescape(item_start?, current, true)?;
                 self.start = current + c.len_utf8();
-                return Some(CowValue(Cow::Owned(item)));
+                return Some(CowValue(item));
             }
             in_escape = c == '\\';
         }
@@ -321,5 +359,12 @@ mod tests {
         assert_eq!(iter.next().unwrap().0, "2");
         assert_eq!(iter.next().unwrap().0, "3");
         assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn test_flat_parser_unescapes_backslash_sequences() {
+        let parser = super::FlatParser::new(r#"["a\"b", 'c\'d', "e\\f", g\,h]"#.into());
+        let items: Vec<_> = parser.map(|v| v.0.into_owned()).collect();
+        assert_eq!(items, vec![r#"a"b"#, "c'd", r#"e\f"#, "g,h"]);
     }
 }

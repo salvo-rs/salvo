@@ -89,7 +89,9 @@ where
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        panic!("query parameter cannot be extracted from request")
+        Err(ParseError::other(
+            "query parameter cannot be extracted without a parameter name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -115,7 +117,9 @@ where
     }
     #[allow(refining_impl_trait)]
     async fn extract(_req: &'ex mut Request, _depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        panic!("query parameter cannot be extracted from request")
+        Err(ParseError::other(
+            "query parameter cannot be extracted without a parameter name",
+        ))
     }
     #[allow(refining_impl_trait)]
     async fn extract_with_arg(
@@ -193,11 +197,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn test_required_query_param_extract() {
         let mut req = Request::new();
         let mut depot = Depot::new();
-        let _ = QueryParam::<String, true>::extract(&mut req, &mut depot).await;
+        assert!(
+            QueryParam::<String, true>::extract(&mut req, &mut depot)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -231,11 +238,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn test_query_param_extract() {
         let mut req = Request::new();
         let mut depot = Depot::new();
-        let _ = QueryParam::<String, false>::extract(&mut req, &mut depot).await;
+        assert!(
+            QueryParam::<String, false>::extract(&mut req, &mut depot)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
