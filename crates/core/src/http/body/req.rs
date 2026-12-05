@@ -300,16 +300,144 @@ cfg_feature! {
             Done,
         }
 
+        pub(super) trait H3RequestStream {
+            type Error: Into<BoxedError>;
+
+            fn poll_recv_data(
+                &mut self,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<impl Buf + use<Self>>, Self::Error>>;
+
+            fn poll_recv_trailers(
+                &mut self,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>>;
+
+            fn stop_sending(&mut self, error_code: Code);
+        }
+
+        impl<S, B> H3RequestStream for salvo_http3::server::RequestStream<S, B>
+        where
+            S: RecvStream,
+            B: Buf,
+        {
+            type Error = salvo_http3::error::StreamError;
+
+            fn poll_recv_data(
+                &mut self,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<impl Buf + use<S, B>>, Self::Error>> {
+                Self::poll_recv_data(self, cx)
+            }
+
+            fn poll_recv_trailers(
+                &mut self,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>> {
+                Self::poll_recv_trailers(self, cx)
+            }
+
+            fn stop_sending(&mut self, error_code: Code) {
+                Self::stop_sending(self, error_code);
+            }
+        }
+
+        pub(super) struct H3BodyState<R: H3RequestStream> {
+            inner: R,
+            state: ReceiveState,
+            // Bytes still expected according to the request's `content-length`.
+            remaining: Option<u64>,
+        }
+
+        impl<R: H3RequestStream> H3BodyState<R> {
+            pub(super) fn new(inner: R, remaining: Option<u64>) -> Self {
+                Self {
+                    inner,
+                    state: ReceiveState::Data,
+                    remaining,
+                }
+            }
+
+            /// Ends the body of a request whose content does not match its
+            /// `content-length`; such a message is malformed (RFC 9114 section 4.1.2).
+            fn malformed(&mut self, message: &'static str) -> BoxedError {
+                self.state = ReceiveState::Done;
+                self.inner.stop_sending(Code::H3_MESSAGE_ERROR);
+                std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
+            }
+
+            pub(super) fn poll_frame(
+                &mut self,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, BoxedError>>> {
+                if matches!(self.state, ReceiveState::Data) {
+                    match ready!(self.inner.poll_recv_data(cx)) {
+                        Ok(Some(mut buf)) => {
+                            let data = buf.copy_to_bytes(buf.remaining());
+                            if let Some(remaining) = self.remaining {
+                                let Some(remaining) = remaining.checked_sub(data.len() as u64)
+                                else {
+                                    return Poll::Ready(Some(Err(self.malformed(
+                                        "request content is longer than its content-length",
+                                    ))));
+                                };
+                                self.remaining = Some(remaining);
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                        Ok(None) if self.remaining.is_some_and(|remaining| remaining > 0) => {
+                            return Poll::Ready(Some(Err(self.malformed(
+                                "request content is shorter than its content-length",
+                            ))));
+                        }
+                        // End of DATA can mean a trailing HEADERS section, not
+                        // the end of the HTTP message. Keep polling trailers
+                        // across Pending so their fields and errors are retained.
+                        Ok(None) => self.state = ReceiveState::Trailers,
+                        Err(error) => {
+                            self.state = ReceiveState::Done;
+                            return Poll::Ready(Some(Err(error.into())));
+                        }
+                    }
+                }
+                if matches!(self.state, ReceiveState::Trailers) {
+                    let trailers = ready!(self.inner.poll_recv_trailers(cx));
+                    self.state = ReceiveState::Done;
+                    return Poll::Ready(match trailers {
+                        Ok(Some(trailers)) => Some(Ok(Frame::trailers(trailers))),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(error.into())),
+                    });
+                }
+                Poll::Ready(None)
+            }
+
+            pub(super) fn is_end_stream(&self) -> bool {
+                matches!(self.state, ReceiveState::Done)
+            }
+
+            pub(super) fn size_hint(&self) -> SizeHint {
+                match self.remaining {
+                    Some(_) if matches!(self.state, ReceiveState::Done) => SizeHint::with_exact(0),
+                    Some(remaining) => SizeHint::with_exact(remaining),
+                    None => SizeHint::default(),
+                }
+            }
+        }
+
+        impl<R: H3RequestStream> Drop for H3BodyState<R> {
+            fn drop(&mut self) {
+                self.inner.stop_sending(Code::H3_NO_ERROR);
+            }
+        }
+
         /// HTTP/3 request body.
         pub struct H3ReqBody<S, B>
         where
             S: RecvStream + Send + Unpin,
             B: Buf + Send + Unpin,
         {
-            inner: salvo_http3::server::RequestStream<S, B>,
-            state: ReceiveState,
-            // Bytes still expected according to the request's `content-length`.
-            remaining: Option<u64>,
+            inner: H3BodyState<salvo_http3::server::RequestStream<S, B>>,
         }
         impl<S, B> Debug for H3ReqBody<S, B>
         where
@@ -327,7 +455,9 @@ cfg_feature! {
         {
             /// Creates a new `H3ReqBody` instance.
             pub fn new(inner: salvo_http3::server::RequestStream<S, B>) -> Self {
-                Self { inner, state: ReceiveState::Data, remaining: None }
+                Self {
+                    inner: H3BodyState::new(inner, None),
+                }
             }
 
             /// Sets the length announced by the request's `content-length` field.
@@ -337,22 +467,8 @@ cfg_feature! {
             /// longer or shorter. Without it the length is unknown.
             #[must_use]
             pub fn content_length(mut self, length: Option<u64>) -> Self {
-                self.remaining = length;
+                self.inner.remaining = length;
                 self
-            }
-        }
-
-        impl<S, B> H3ReqBody<S, B>
-        where
-            S: RecvStream + Send + Unpin,
-            B: Buf + Send + Unpin,
-        {
-            /// Ends the body of a request whose content does not match its
-            /// `content-length`; such a message is malformed (RFC 9114 section 4.1.2).
-            fn malformed(&mut self, message: &'static str) -> BoxedError {
-                self.state = ReceiveState::Done;
-                self.inner.stop_sending(Code::H3_MESSAGE_ERROR);
-                std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
             }
         }
 
@@ -368,69 +484,15 @@ cfg_feature! {
                 mut self: Pin<&mut Self>,
                 cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                let this = &mut *self;
-                if matches!(this.state, ReceiveState::Data) {
-                    match ready!(this.inner.poll_recv_data(cx)) {
-                        Ok(Some(buf)) => {
-                            let data = Bytes::copy_from_slice(buf.chunk());
-                            if let Some(remaining) = this.remaining {
-                                let Some(remaining) = remaining.checked_sub(data.len() as u64)
-                                else {
-                                    return Poll::Ready(Some(Err(this.malformed(
-                                        "request content is longer than its content-length",
-                                    ))));
-                                };
-                                this.remaining = Some(remaining);
-                            }
-                            return Poll::Ready(Some(Ok(Frame::data(data))));
-                        }
-                        Ok(None) if this.remaining.is_some_and(|remaining| remaining > 0) => {
-                            return Poll::Ready(Some(Err(this.malformed(
-                                "request content is shorter than its content-length",
-                            ))));
-                        }
-                        // End of DATA can mean a trailing HEADERS section, not
-                        // the end of the HTTP message. Keep polling trailers
-                        // across Pending so their fields and errors are retained.
-                        Ok(None) => this.state = ReceiveState::Trailers,
-                        Err(error) => {
-                            this.state = ReceiveState::Done;
-                            return Poll::Ready(Some(Err(error.into())));
-                        }
-                    }
-                }
-                if matches!(this.state, ReceiveState::Trailers) {
-                    let trailers = ready!(this.inner.poll_recv_trailers(cx));
-                    this.state = ReceiveState::Done;
-                    return Poll::Ready(match trailers {
-                        Ok(Some(trailers)) => Some(Ok(Frame::trailers(trailers))),
-                        Ok(None) => None,
-                        Err(error) => Some(Err(error.into())),
-                    });
-                }
-                Poll::Ready(None)
+                self.inner.poll_frame(cx)
             }
 
             fn is_end_stream(&self) -> bool {
-                matches!(self.state, ReceiveState::Done)
+                self.inner.is_end_stream()
             }
 
             fn size_hint(&self) -> SizeHint {
-                match self.remaining {
-                    Some(_) if matches!(self.state, ReceiveState::Done) => SizeHint::with_exact(0),
-                    Some(remaining) => SizeHint::with_exact(remaining),
-                    None => SizeHint::default(),
-                }
-            }
-        }
-
-        impl<S, B> Drop for H3ReqBody<S, B>
-        where
-            S: RecvStream + Send + Unpin,
-            B: Buf + Send + Unpin,
-        {
-            fn drop(&mut self) {
-                self.inner.stop_sending(Code::H3_NO_ERROR);
+                self.inner.size_hint()
             }
         }
 
@@ -551,5 +613,109 @@ mod tests {
             Poll::Ready(Some(Err(error))) => assert_eq!(error.kind(), ErrorKind::TimedOut),
             _ => panic!("a late body frame must time out"),
         }
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn h3_body_reads_all_segments_of_multi_chunk_data_buffers() {
+        use std::collections::VecDeque;
+        use std::future::poll_fn;
+        use std::sync::{Arc, Mutex};
+
+        use bytes::Buf;
+        use salvo_http3::error::Code;
+
+        struct SegmentedStream<B> {
+            data: VecDeque<B>,
+            trailers: Option<http::HeaderMap>,
+            stopped: Arc<Mutex<Vec<Code>>>,
+        }
+
+        impl<B: Buf> h3::H3RequestStream for SegmentedStream<B> {
+            type Error = IoError;
+
+            fn poll_recv_data(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<impl Buf + use<B>>, Self::Error>> {
+                Poll::Ready(Ok(self.data.pop_front()))
+            }
+
+            fn poll_recv_trailers(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>> {
+                Poll::Ready(Ok(self.trailers.take()))
+            }
+
+            fn stop_sending(&mut self, error_code: Code) {
+                self.stopped.lock().unwrap().push(error_code);
+            }
+        }
+
+        let first = Bytes::from_static(b"hel").chain(Bytes::from_static(b"lo "));
+        assert_eq!(first.chunk(), b"hel");
+        assert_eq!(first.remaining(), 6);
+        let second = Bytes::from_static(b"wor").chain(Bytes::from_static(b"ld"));
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-digest", "ok".parse().unwrap());
+
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let mut state = h3::H3BodyState::new(
+            SegmentedStream {
+                data: VecDeque::from([first, second]),
+                trailers: Some(trailers),
+                stopped: stopped.clone(),
+            },
+            Some(11),
+        );
+
+        let frame1 = poll_fn(|cx| state.poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(&frame1[..], b"hello ");
+
+        let frame2 = poll_fn(|cx| state.poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(&frame2[..], b"world");
+
+        let trailer_frame = poll_fn(|cx| state.poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailer_frame["x-digest"], "ok");
+        assert!(poll_fn(|cx| state.poll_frame(cx)).await.is_none());
+        drop(state);
+        assert_eq!(*stopped.lock().unwrap(), [Code::H3_NO_ERROR]);
+
+        // Also ensure trailing chunks inside a multi-chunk Buf count against Content-Length.
+        let overflow = Bytes::from_static(b"ab").chain(Bytes::from_static(b"cd"));
+        let stopped_overflow = Arc::new(Mutex::new(Vec::new()));
+        let mut short_limit = h3::H3BodyState::new(
+            SegmentedStream {
+                data: VecDeque::from([overflow]),
+                trailers: None,
+                stopped: stopped_overflow.clone(),
+            },
+            Some(3),
+        );
+        let err = poll_fn(|cx| short_limit.poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("request content is longer than its content-length")
+        );
+        assert_eq!(stopped_overflow.lock().unwrap()[0], Code::H3_MESSAGE_ERROR);
     }
 }
