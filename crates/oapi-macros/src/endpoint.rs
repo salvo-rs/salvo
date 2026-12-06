@@ -5,7 +5,7 @@ use syn::spanned::Spanned;
 use syn::{Expr, Ident, ImplItem, Item, Lit, Pat, ReturnType, Signature, Type};
 
 use crate::doc_comment::CommentAttributes;
-use crate::shared::{cfg_attributes, fresh_binding, reserved_identifiers};
+use crate::shared::{cfg_attributes, extract_arg_name, fresh_binding, reserved_identifiers};
 use crate::{
     Array, DiagLevel, DiagResult, Diagnostic, InputType, Operation, omit_type_path_lifetimes,
     parse_input_type, unwrapped_type,
@@ -110,6 +110,7 @@ fn metadata_inner(
             let components = &mut components;
             let operation = &mut operation;
             #(#modifiers)*
+            operation.finalize_responses_with_components(components, status_codes);
         }}
     });
     let allow_deprecated = attr
@@ -137,14 +138,7 @@ fn metadata_inner(
             operation.assign_auto_operation_id(#auto_operation_id);
         }
         if !status_codes.is_empty() {
-            let responses = ::std::ops::DerefMut::deref_mut(&mut operation.responses);
-            responses.retain(|k,_| {
-                if let Ok(code) = <#salvo::http::StatusCode as ::std::str::FromStr>::from_str(k) {
-                    status_codes.contains(&code)
-                } else {
-                    true
-                }
-            });
+            operation.retain_status_codes(status_codes);
         }
         // Keep manual/untyped responses valid without inferring a body shape.
         if operation.responses.is_empty() {
@@ -499,12 +493,17 @@ fn handle_fn(
                 ));
             }
             InputType::NoReference(pat) => {
-                if let (Pat::Ident(ident), Type::Path(ty)) = (&*pat.pat, unwrapped_type(&pat.ty)) {
-                    let id = ident.ident.clone();
+                if let (Some(idv), Type::Path(ty)) =
+                    (extract_arg_name(&pat.pat), unwrapped_type(&pat.ty))
+                {
+                    let id = match &*pat.pat {
+                        Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => {
+                            ident.ident.clone()
+                        }
+                        _ => fresh_binding("__macro_gen_arg", &mut reserved),
+                    };
                     call_args.push(id.clone());
-                    let ty = omit_type_path_lifetimes(ty);
-                    let idv = ident.ident.unraw().to_string();
-                    let idv = idv.trim_start_matches('_');
+                    let ty = omit_type_path_lifetimes(&ty);
                     extract_ts.push(quote!{
                         let #id: #ty = match <#ty as #salvo::Extractible>::extract_with_arg(#__macro_gen_req, #__macro_gen_depot, #idv).await {
                             Ok(#__macro_gen_data) => {

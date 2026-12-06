@@ -90,7 +90,8 @@ impl TryToTokens for ToResponse<'_> {
             }
             impl #impl_generics #oapi::oapi::EndpointOutRegister for #ident #ty_generics #where_clause {
                 fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation) {
-                    operation.responses.insert("200", <Self as #oapi::oapi::ToResponse>::to_response(components))
+                    let response = <Self as #oapi::oapi::ToResponse>::to_response(components);
+                    operation.merge_response(components, "200", response);
                 }
             }
         });
@@ -194,7 +195,8 @@ impl TryToTokens for ToResponses<'_> {
             }
             impl #impl_generics #oapi::oapi::EndpointOutRegister for #ident #ty_generics #where_clause {
                 fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation) {
-                    operation.responses.append(&mut <Self as #oapi::oapi::ToResponses>::to_responses(components));
+                    let responses = <Self as #oapi::oapi::ToResponses>::to_responses(components);
+                    operation.merge_responses(components, responses);
                 }
             }
         });

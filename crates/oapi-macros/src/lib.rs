@@ -351,14 +351,7 @@ mod tests {
                         operation.assign_auto_operation_id(::salvo::oapi::naming::assign_name::<hello>(::salvo::oapi::naming::NameRule::Auto));
                     }
                     if !status_codes.is_empty() {
-                        let responses = ::std::ops::DerefMut::deref_mut(&mut operation.responses);
-                        responses.retain(|k, _| {
-                            if let Ok(code) = <::salvo::http::StatusCode as ::std::str::FromStr>::from_str(k) {
-                                status_codes.contains(&code)
-                            } else {
-                                true
-                            }
-                        });
+                        operation.retain_status_codes(status_codes);
                     }
                     if operation.responses.is_empty() {
                         operation.responses.insert("default", ::salvo::oapi::Response::new("Response"));
@@ -528,9 +521,8 @@ mod tests {
                 }
                 impl ::salvo::oapi::EndpointOutRegister for User {
                     fn register(components: &mut ::salvo::oapi::Components, operation: &mut ::salvo::oapi::Operation) {
-                        operation
-                            .responses
-                            .insert("200", <Self as ::salvo::oapi::ToResponse>::to_response(components))
+                        let response = <Self as ::salvo::oapi::ToResponse>::to_response(components);
+                        operation.merge_response(components, "200", response);
                     }
                 }
             } .to_string()
@@ -619,9 +611,8 @@ mod tests {
                 }
                 impl ::salvo::oapi::EndpointOutRegister for UserResponses {
                     fn register(components: &mut ::salvo::oapi::Components, operation: &mut ::salvo::oapi::Operation) {
-                        operation
-                            .responses
-                            .append(&mut <Self as ::salvo::oapi::ToResponses>::to_responses(components));
+                        let responses = <Self as ::salvo::oapi::ToResponses>::to_responses(components);
+                        operation.merge_responses(components, responses);
                     }
                 }
             }

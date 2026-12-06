@@ -61,6 +61,47 @@ where
     }
 }
 
+impl<T, const REQUIRED: bool> EndpointArgRegister for Option<CookieParam<T, REQUIRED>>
+where
+    T: ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        CookieParam::<T, false>::register(components, operation, arg);
+    }
+}
+
+impl<T, const REQUIRED: bool> EndpointArgRegister for Option<HeaderParam<T, REQUIRED>>
+where
+    T: ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        HeaderParam::<T, false>::register(components, operation, arg);
+    }
+}
+
+impl<T> EndpointArgRegister for Option<PathParam<T>>
+where
+    T: ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let parameter = Parameter::new(arg)
+            .location(ParameterIn::Path)
+            .description(format!("Get parameter `{arg}` from request url path."))
+            .schema(T::to_schema(components))
+            .required(false);
+        operation.parameters.insert(parameter);
+    }
+}
+
+impl<T, const REQUIRED: bool> EndpointArgRegister for Option<QueryParam<T, REQUIRED>>
+where
+    T: ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        QueryParam::<T, false>::register(components, operation, arg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_json_diff::assert_json_eq;
