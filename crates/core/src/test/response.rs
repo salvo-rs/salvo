@@ -125,7 +125,7 @@ impl ResponseExt for Response {
                 }
             }
         }
-        let (text, _, _) = charset.decode(&full);
+        let (text, ..) = charset.decode(&full);
         if let Cow::Owned(s) = text {
             return Ok(s);
         }

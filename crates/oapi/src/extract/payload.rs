@@ -1,6 +1,9 @@
 //! Request body extractors for the API operation.
 
-pub use salvo_core::extract::{FormBody, FormFile, FormFiles, JsonBody};
+pub use salvo_core::extract::{FormBody, JsonBody};
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub use salvo_core::extract::{FormFile, FormFiles};
 use serde::Deserialize;
 
 use crate::endpoint::EndpointArgRegister;
@@ -97,6 +100,8 @@ fn register_form_schema<'a>(
     Some(request_body)
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for FormFile {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -117,6 +122,8 @@ impl EndpointArgRegister for FormFile {
     }
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for FormFiles {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -199,6 +206,8 @@ where
     }
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for Option<FormFile> {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -217,6 +226,8 @@ impl EndpointArgRegister for Option<FormFile> {
     }
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for Option<FormFiles> {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -287,6 +298,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_file_fields_accumulate_and_remain_required() {
         let mut components = Components::new();
@@ -306,6 +318,7 @@ mod tests {
         assert_eq!(body["required"], true);
     }
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_form_and_files_merge_in_either_parameter_order() {
         #[derive(Deserialize)]
@@ -362,6 +375,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_schema_preserves_external_and_cyclic_references() {
         let mut components = Components::new();
@@ -477,6 +491,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn optional_form_body_merged_with_required_file_keeps_form_fields_optional() {
         #[derive(Deserialize)]
