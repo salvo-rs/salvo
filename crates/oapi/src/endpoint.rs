@@ -308,6 +308,8 @@ where
     fn register(components: &mut Components, operation: &mut Operation) {
         let mut inner = Operation::new();
         T::register(components, &mut inner);
+        let default_was_auto = inner.status_tuple_response.auto_default.is_some()
+            && inner.responses.get("default") == inner.status_tuple_response.auto_default.as_ref();
         if let Some(tuple_from_inner) = inner.status_tuple_response.tuple.take() {
             operation.record_tuple_response(components, tuple_from_inner);
         }
@@ -318,7 +320,14 @@ where
         if let Some(redirect_from_inner) = inner.status_tuple_response.redirect.take() {
             operation.record_redirect_response(components, redirect_from_inner);
         }
-        let _ = inner.responses.remove("default");
+        if let Some(untracked_default) = inner.status_tuple_response.untracked_default.take() {
+            operation.record_tuple_response(components, untracked_default);
+        }
+        if let Some(default_response) = inner.responses.remove("default")
+            && !default_was_auto
+        {
+            operation.record_tuple_response(components, default_response);
+        }
         if let Some(mut response) = inner.responses.remove("200") {
             if let crate::RefOr::Type(res) = &mut response
                 && res.description == "Ok"

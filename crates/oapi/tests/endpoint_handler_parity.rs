@@ -9,7 +9,10 @@ use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
 use salvo_oapi::extract::{FormFile, JsonBody, PathParam, QueryParam};
 use salvo_oapi::schema::{AnyOf, BasicType, Discriminator, Object, Schema, SchemaType};
-use salvo_oapi::{Components, OpenApi, RefOr, ToResponse, ToSchema, endpoint};
+use salvo_oapi::{
+    Components, EndpointOutRegister, OpenApi, Operation, RefOr, ToResponse, ToResponses, ToSchema,
+    endpoint,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -41,6 +44,37 @@ struct CustomItemResponse {
 impl Scribe for CustomItemResponse {
     fn render(self, res: &mut Response) {
         res.render(Json(self));
+    }
+}
+
+/// Custom default response contract.
+#[derive(Debug, Deserialize, Serialize, ToResponses)]
+#[salvo(response(status_code = "default", description = "Custom default response"))]
+struct CustomDefaultItemResponse {
+    id: u64,
+}
+
+impl Scribe for CustomDefaultItemResponse {
+    fn render(self, res: &mut Response) {
+        res.render(Json(self));
+    }
+}
+
+struct ManualDefaultResponse(String);
+
+impl Scribe for ManualDefaultResponse {
+    fn render(self, res: &mut Response) {
+        res.render(self.0);
+    }
+}
+
+impl EndpointOutRegister for ManualDefaultResponse {
+    fn register(components: &mut Components, operation: &mut Operation) {
+        let schema = String::to_schema(components);
+        operation.responses.insert(
+            "default",
+            salvo_oapi::Response::new("Manual default").add_content("text/plain", schema),
+        );
     }
 }
 
@@ -186,6 +220,27 @@ async fn explicit_override_tuple() -> (StatusCode, Json<ItemPayload>) {
     )
 }
 
+#[endpoint]
+async fn custom_default_in_tuple() -> (StatusCode, CustomDefaultItemResponse) {
+    (StatusCode::ACCEPTED, CustomDefaultItemResponse { id: 42 })
+}
+
+#[endpoint(status_codes(201))]
+async fn custom_default_in_tuple_explicit() -> (StatusCode, CustomDefaultItemResponse) {
+    (StatusCode::CREATED, CustomDefaultItemResponse { id: 42 })
+}
+
+#[endpoint]
+async fn custom_default_in_tuple_or_plain()
+-> Result<(StatusCode, CustomDefaultItemResponse), String> {
+    Ok((StatusCode::OK, CustomDefaultItemResponse { id: 42 }))
+}
+
+#[endpoint]
+async fn manual_default_in_tuple() -> (StatusCode, ManualDefaultResponse) {
+    (StatusCode::ACCEPTED, ManualDefaultResponse("ok".into()))
+}
+
 #[handler]
 async fn handler_destructure(
     PathParam(id): PathParam<u32>,
@@ -219,6 +274,16 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/ref-tuple-or-plain").get(ref_tuple_or_plain))
         .push(Router::with_path("/plain-or-ref").get(plain_or_ref_response))
         .push(Router::with_path("/explicit-override-tuple").get(explicit_override_tuple))
+        .push(Router::with_path("/custom-default-tuple").get(custom_default_in_tuple))
+        .push(
+            Router::with_path("/custom-default-tuple-explicit")
+                .get(custom_default_in_tuple_explicit),
+        )
+        .push(
+            Router::with_path("/custom-default-tuple-or-plain")
+                .get(custom_default_in_tuple_or_plain),
+        )
+        .push(Router::with_path("/manual-default-tuple").get(manual_default_in_tuple))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
     let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
@@ -496,6 +561,54 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     );
     assert!(override_op["responses"].get("default").is_none());
 
+    // `(StatusCode, CustomDefaultItemResponse)` where `CustomDefaultItemResponse` derives
+    // `ToResponses` with `status_code = "default"` preserves its payload contract in `default`,
+    // materializes into explicit `status_codes(...)`, and merges into overlapping `200` entries.
+    let custom_default_op = &spec["paths"]["/custom-default-tuple"]["get"];
+    assert_eq!(
+        custom_default_op["responses"]["default"]["description"],
+        "Custom default response"
+    );
+    assert!(
+        custom_default_op["responses"]["default"]["content"]["application/json"]["schema"]["properties"]
+            ["id"]
+            .is_object()
+    );
+
+    let custom_default_explicit_op = &spec["paths"]["/custom-default-tuple-explicit"]["get"];
+    assert!(
+        custom_default_explicit_op["responses"]["201"]["content"]["application/json"]["schema"]["properties"]
+            ["id"]
+            .is_object()
+    );
+    assert!(
+        custom_default_explicit_op["responses"]
+            .get("default")
+            .is_none()
+    );
+
+    let custom_default_or_plain_op = &spec["paths"]["/custom-default-tuple-or-plain"]["get"];
+    assert_eq!(
+        custom_default_or_plain_op["responses"]["200"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
+    assert!(
+        custom_default_or_plain_op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+            ["id"]
+            .is_object()
+    );
+    assert!(
+        custom_default_or_plain_op["responses"]["default"]["content"]["application/json"]["schema"]
+            ["properties"]["id"]
+            .is_object()
+    );
+
+    let manual_default_op = &spec["paths"]["/manual-default-tuple"]["get"];
+    assert_eq!(
+        manual_default_op["responses"]["default"]["content"]["text/plain"]["schema"]["type"],
+        "string"
+    );
+
     // Verify runtime behavior of destructured #[endpoint] and #[handler].
     let service = Service::new(router);
     let mut res = TestClient::post("http://localhost/orgs/7/items")
@@ -515,4 +628,16 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .await;
     assert_eq!(res.status_code, Some(StatusCode::OK));
     assert_eq!(res.take_string().await.unwrap(), "9:pen");
+
+    let mut res = TestClient::get("http://localhost/custom-default-tuple")
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::ACCEPTED));
+    assert_eq!(
+        res.take_json::<CustomDefaultItemResponse>()
+            .await
+            .unwrap()
+            .id,
+        42
+    );
 }

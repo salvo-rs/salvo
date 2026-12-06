@@ -29,6 +29,7 @@ pub(crate) struct StatusTupleResponse {
     pub(crate) tuple: Option<RefOr<Response>>,
     pub(crate) problem: Option<RefOr<Response>>,
     pub(crate) redirect: Option<RefOr<Response>>,
+    pub(crate) untracked_default: Option<RefOr<Response>>,
     pub(crate) auto_default: Option<RefOr<Response>>,
     pub(crate) explicit_codes: std::collections::HashSet<String>,
 }
@@ -695,6 +696,15 @@ impl Operation {
         response: R,
     ) {
         let response = response.into();
+        if code == "default" {
+            merge_response_slot(
+                &mut self.status_tuple_response.untracked_default,
+                response.clone(),
+                Some(components),
+            );
+            self.merge_auto_default_response(response, Some(components));
+            return;
+        }
         match self.responses.get_mut(code) {
             Some(existing) => merge_into_response(existing, response, Some(components)),
             None => {
@@ -750,6 +760,7 @@ impl Operation {
         let tuple_template = self.status_tuple_response.tuple.take();
         let problem_template = self.status_tuple_response.problem.take();
         let redirect_template = self.status_tuple_response.redirect.take();
+        let untracked_default = self.status_tuple_response.untracked_default.take();
         let explicit_codes = std::mem::take(&mut self.status_tuple_response.explicit_codes);
         self.status_tuple_response.auto_default = None;
 
@@ -818,7 +829,7 @@ impl Operation {
                 }
                 if let Some(mut entry) = entry {
                     if let RefOr::Type(res) = &mut entry
-                        && matches!(res.description.as_str(), "Response" | "Redirect")
+                        && matches!(res.description.as_str(), "" | "Response" | "Redirect")
                         && let Some(reason) = code.canonical_reason()
                     {
                         res.description = reason.into();
@@ -826,10 +837,46 @@ impl Operation {
                     self.responses.insert(code.as_str(), entry);
                 }
             }
+            for range_key in ["1XX", "2XX", "3XX", "4XX", "5XX"] {
+                if explicit_codes.contains(range_key) {
+                    continue;
+                }
+                let Some(existing) = self.responses.get_mut(range_key) else {
+                    continue;
+                };
+                let bodyless = range_key == "1XX";
+                let is_redir = range_key == "3XX";
+                let is_err = matches!(range_key, "4XX" | "5XX");
+                let strip_if_bodyless = |template: &RefOr<Response>| -> RefOr<Response> {
+                    if !bodyless {
+                        return template.clone();
+                    }
+                    let mut resolved = match template {
+                        RefOr::Type(res) => res.clone(),
+                        RefOr::Ref(_) => {
+                            match components.and_then(|c| resolve_response_ref(template, c)) {
+                                Some(res) => res,
+                                None => return template.clone(),
+                            }
+                        }
+                    };
+                    resolved.contents.clear();
+                    RefOr::Type(resolved)
+                };
+                if let Some(template) = &tuple_template {
+                    merge_into_response(existing, strip_if_bodyless(template), components);
+                }
+                if is_redir && let Some(redir) = &redirect_template {
+                    merge_into_response(existing, strip_if_bodyless(redir), components);
+                }
+                if is_err && let Some(prob) = &problem_template {
+                    merge_into_response(existing, strip_if_bodyless(prob), components);
+                }
+            }
             if default_is_auto {
                 let keep_tuple = tuple_template.filter(|_| !tuple_materialized);
                 let keep_problem = problem_template.filter(|_| !problem_materialized);
-                let mut remaining: Option<RefOr<Response>> = None;
+                let mut remaining: Option<RefOr<Response>> = untracked_default;
                 if let Some(t) = keep_tuple {
                     merge_response_slot(&mut remaining, t, components);
                 }
@@ -857,6 +904,7 @@ impl Operation {
         let tuple_template = self.status_tuple_response.tuple.take();
         let problem_template = self.status_tuple_response.problem.take();
         let redirect_template = self.status_tuple_response.redirect.take();
+        self.status_tuple_response.untracked_default = None;
         let explicit_codes = std::mem::take(&mut self.status_tuple_response.explicit_codes);
         self.status_tuple_response.auto_default = None;
 
