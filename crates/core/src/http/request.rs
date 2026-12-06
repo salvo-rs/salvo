@@ -26,7 +26,9 @@ use crate::conn::SocketAddr;
 use crate::extract::{Extractible, Metadata};
 use crate::fuse::TransProto;
 use crate::http::body::ReqBody;
-use crate::http::form::{FilePart, FormData, FormLimits};
+#[cfg(feature = "multipart")]
+use crate::http::form::FilePart;
+use crate::http::form::{FormData, FormLimits};
 use crate::http::{Mime, ParseError, ParseResult, Response, Version};
 use crate::routing::PathParams;
 use crate::serde::{
@@ -1330,82 +1332,86 @@ impl Request {
         }
     }
 
-    /// Gets an uploaded file by form field name.
-    ///
-    /// Returns the first file uploaded with the given field name, or `None`
-    /// if no file was uploaded with that name.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// if let Some(file) = req.file("avatar").await {
-    ///     let filename = file.name().unwrap_or("unknown");
-    ///     let content_type = file.content_type();
-    /// }
-    /// ```
-    #[inline]
-    pub async fn file(&mut self, key: &str) -> Option<&FilePart> {
-        self.try_file(key).await.ok().flatten()
-    }
+    cfg_feature! {
+        #![feature = "multipart"]
 
-    /// Tries to get an uploaded file by form field name.
-    ///
-    /// Returns a [`ParseResult`] containing `Option<&FilePart>`.
-    /// The outer result indicates if form parsing succeeded;
-    /// the inner option indicates if a file with that key exists.
-    #[inline]
-    pub async fn try_file(&mut self, key: &str) -> ParseResult<Option<&FilePart>> {
-        self.form_data().await.map(|ps| ps.files.get(key))
-    }
+        /// Gets an uploaded file by form field name.
+        ///
+        /// Returns the first file uploaded with the given field name, or `None`
+        /// if no file was uploaded with that name.
+        ///
+        /// # Examples
+        ///
+        /// ```ignore
+        /// if let Some(file) = req.file("avatar").await {
+        ///     let filename = file.name().unwrap_or("unknown");
+        ///     let content_type = file.content_type();
+        /// }
+        /// ```
+        #[inline]
+        pub async fn file(&mut self, key: &str) -> Option<&FilePart> {
+            self.try_file(key).await.ok().flatten()
+        }
 
-    /// Gets the first uploaded file from the request.
-    ///
-    /// Useful when you only expect a single file upload and don't care about the field name.
-    /// Returns `None` if no files were uploaded.
-    #[inline]
-    pub async fn first_file(&mut self) -> Option<&FilePart> {
-        self.try_first_file().await.ok().flatten()
-    }
+        /// Tries to get an uploaded file by form field name.
+        ///
+        /// Returns a [`ParseResult`] containing `Option<&FilePart>`.
+        /// The outer result indicates if form parsing succeeded;
+        /// the inner option indicates if a file with that key exists.
+        #[inline]
+        pub async fn try_file(&mut self, key: &str) -> ParseResult<Option<&FilePart>> {
+            self.form_data().await.map(|ps| ps.files.get(key))
+        }
 
-    /// Tries to get the first uploaded file from the request.
-    #[inline]
-    pub async fn try_first_file(&mut self) -> ParseResult<Option<&FilePart>> {
-        self.form_data()
-            .await
-            .map(|ps| ps.files.iter().next().map(|(_, f)| f))
-    }
+        /// Gets the first uploaded file from the request.
+        ///
+        /// Useful when you only expect a single file upload and don't care about the field name.
+        /// Returns `None` if no files were uploaded.
+        #[inline]
+        pub async fn first_file(&mut self) -> Option<&FilePart> {
+            self.try_first_file().await.ok().flatten()
+        }
 
-    /// Gets all files uploaded with the given form field name.
-    ///
-    /// HTML forms with `<input type="file" name="docs" multiple>` can upload
-    /// multiple files under the same field name. This method returns all of them.
-    ///
-    /// Returns `None` if no files were uploaded with that name.
-    #[inline]
-    pub async fn files(&mut self, key: &str) -> Option<&Vec<FilePart>> {
-        self.try_files(key).await.ok().flatten()
-    }
+        /// Tries to get the first uploaded file from the request.
+        #[inline]
+        pub async fn try_first_file(&mut self) -> ParseResult<Option<&FilePart>> {
+            self.form_data()
+                .await
+                .map(|ps| ps.files.iter().next().map(|(_, f)| f))
+        }
 
-    /// Tries to get all files uploaded with the given form field name.
-    #[inline]
-    pub async fn try_files(&mut self, key: &str) -> ParseResult<Option<&Vec<FilePart>>> {
-        self.form_data().await.map(|ps| ps.files.get_vec(key))
-    }
+        /// Gets all files uploaded with the given form field name.
+        ///
+        /// HTML forms with `<input type="file" name="docs" multiple>` can upload
+        /// multiple files under the same field name. This method returns all of them.
+        ///
+        /// Returns `None` if no files were uploaded with that name.
+        #[inline]
+        pub async fn files(&mut self, key: &str) -> Option<&Vec<FilePart>> {
+            self.try_files(key).await.ok().flatten()
+        }
 
-    /// Gets all uploaded files from the request, regardless of field name.
-    ///
-    /// Returns an empty vector if no files were uploaded.
-    #[inline]
-    pub async fn all_files(&mut self) -> Vec<&FilePart> {
-        self.try_all_files().await.unwrap_or_default()
-    }
+        /// Tries to get all files uploaded with the given form field name.
+        #[inline]
+        pub async fn try_files(&mut self, key: &str) -> ParseResult<Option<&Vec<FilePart>>> {
+            self.form_data().await.map(|ps| ps.files.get_vec(key))
+        }
 
-    /// Tries to get all uploaded files from the request.
-    #[inline]
-    pub async fn try_all_files(&mut self) -> ParseResult<Vec<&FilePart>> {
-        self.form_data()
-            .await
-            .map(|ps| ps.files.flat_iter().map(|(_, f)| f).collect())
+        /// Gets all uploaded files from the request, regardless of field name.
+        ///
+        /// Returns an empty vector if no files were uploaded.
+        #[inline]
+        pub async fn all_files(&mut self) -> Vec<&FilePart> {
+            self.try_all_files().await.unwrap_or_default()
+        }
+
+        /// Tries to get all uploaded files from the request.
+        #[inline]
+        pub async fn try_all_files(&mut self) -> ParseResult<Vec<&FilePart>> {
+            self.form_data()
+                .await
+                .map(|ps| ps.files.flat_iter().map(|(_, f)| f).collect())
+        }
     }
 
     /// Get request payload as raw bytes with the default size limit.
@@ -1910,6 +1916,7 @@ fn same_form_content_type(left: &HeaderMap, right: &HeaderMap) -> bool {
         let mime = value.parse::<Mime>().ok()?;
         Some((value, mime))
     }
+    #[cfg_attr(not(feature = "multipart"), allow(unused_variables))]
     let (Some((left_value, left_mime)), Some((right_value, right_mime))) =
         (parse(left), parse(right))
     else {
@@ -1921,6 +1928,7 @@ fn same_form_content_type(left: &HeaderMap, right: &HeaderMap) -> bool {
     if right_mime.subtype() == mime::WWW_FORM_URLENCODED {
         return false;
     }
+    #[cfg(feature = "multipart")]
     if left_mime.type_() == mime::MULTIPART && right_mime.type_() == mime::MULTIPART {
         return multra::parse_boundary(left_value)
             .ok()
@@ -2157,44 +2165,47 @@ mod tests {
         assert_eq!(req.query_or_form::<String>("q").await.unwrap(), "rust");
         assert_eq!(req.form_or_query::<String>("q").await.unwrap(), "firefox");
 
-        let mut req: Request = TestClient::post("http://127.0.0.1:8698/hello?q=rust")
-            .add_header(
-                "content-type",
-                "multipart/form-data; boundary=----WebKitFormBoundary0mkL0yrNNupCojyz",
-                true,
-            )
-            .body(
-                "------WebKitFormBoundary0mkL0yrNNupCojyz\r\n\
+        #[cfg(feature = "multipart")]
+        {
+            let mut req: Request = TestClient::post("http://127.0.0.1:8698/hello?q=rust")
+                .add_header(
+                    "content-type",
+                    "multipart/form-data; boundary=----WebKitFormBoundary0mkL0yrNNupCojyz",
+                    true,
+                )
+                .body(
+                    "------WebKitFormBoundary0mkL0yrNNupCojyz\r\n\
 Content-Disposition: form-data; name=\"money\"\r\n\r\nsh*t\r\n\
 ------WebKitFormBoundary0mkL0yrNNupCojyz\r\n\
 Content-Disposition: form-data; name=\"file1\"; filename=\"err.txt\"\r\n\
 Content-Type: text/plain\r\n\r\n\
 file content\r\n\
 ------WebKitFormBoundary0mkL0yrNNupCojyz--\r\n",
-            )
-            .build();
-        assert_eq!(req.form::<String>("money").await.unwrap(), "sh*t");
-        let file = req.file("file1").await.unwrap();
-        assert_eq!(file.name().unwrap(), "err.txt");
-        assert_eq!(file.headers().get("content-type").unwrap(), "text/plain");
-        let files = req.files("file1").await.unwrap();
-        assert_eq!(files[0].name().unwrap(), "err.txt");
+                )
+                .build();
+            assert_eq!(req.form::<String>("money").await.unwrap(), "sh*t");
+            let file = req.file("file1").await.unwrap();
+            assert_eq!(file.name().unwrap(), "err.txt");
+            assert_eq!(file.headers().get("content-type").unwrap(), "text/plain");
+            let files = req.files("file1").await.unwrap();
+            assert_eq!(files[0].name().unwrap(), "err.txt");
 
-        let mut req: Request = TestClient::post("http://127.0.0.1:8698/hello")
-            .add_header(
-                "content-type",
-                "multipart/form-data; boundary=----WebKitFormBoundaryNoPartContentType",
-                true,
-            )
-            .body(
-                "------WebKitFormBoundaryNoPartContentType\r\n\
+            let mut req: Request = TestClient::post("http://127.0.0.1:8698/hello")
+                .add_header(
+                    "content-type",
+                    "multipart/form-data; boundary=----WebKitFormBoundaryNoPartContentType",
+                    true,
+                )
+                .body(
+                    "------WebKitFormBoundaryNoPartContentType\r\n\
 Content-Disposition: form-data; name=\"file1\"; filename=\"err.txt\"\r\n\r\n\
 file content\r\n\
 ------WebKitFormBoundaryNoPartContentType--\r\n",
-            )
-            .build();
-        let file = req.file("file1").await.unwrap();
-        assert_eq!(file.name().unwrap(), "err.txt");
+                )
+                .build();
+            let file = req.file("file1").await.unwrap();
+            assert_eq!(file.name().unwrap(), "err.txt");
+        }
     }
 
     #[tokio::test]
@@ -2238,35 +2249,38 @@ file content\r\n\
 
         // Test 2: Multipart form (multipart/form-data)
         // Simulates browser submitting a form with file upload
-        let mut req = TestClient::post("http://127.0.0.1:8698/upload")
-            .add_header(
-                "content-type",
-                "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
-                true,
-            )
-            .body(
-                "------WebKitFormBoundary7MA4YWxkTrZu0gW\r\n\
+        #[cfg(feature = "multipart")]
+        {
+            let mut req = TestClient::post("http://127.0.0.1:8698/upload")
+                .add_header(
+                    "content-type",
+                    "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+                    true,
+                )
+                .body(
+                    "------WebKitFormBoundary7MA4YWxkTrZu0gW\r\n\
 Content-Disposition: form-data; name=\"title\"\r\n\r\nMy Document\r\n\
 ------WebKitFormBoundary7MA4YWxkTrZu0gW\r\n\
 Content-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n\
 Content-Type: text/plain\r\n\r\n\
 Hello World\r\n\
 ------WebKitFormBoundary7MA4YWxkTrZu0gW--\r\n",
-            )
-            .build();
+                )
+                .build();
 
-        // Access payload first - simulates middleware or logging reading the body
-        let payload = req.payload().await.unwrap();
-        assert!(!payload.is_empty());
+            // Access payload first - simulates middleware or logging reading the body
+            let payload = req.payload().await.unwrap();
+            assert!(!payload.is_empty());
 
-        // form_data() should still parse multipart data from cached payload
-        let form_data = req.form_data().await.unwrap();
-        assert_eq!(form_data.fields.get("title").unwrap(), "My Document");
+            // form_data() should still parse multipart data from cached payload
+            let form_data = req.form_data().await.unwrap();
+            assert_eq!(form_data.fields.get("title").unwrap(), "My Document");
 
-        // Verify file upload data is correctly parsed
-        let file = form_data.files.get("file").unwrap();
-        assert_eq!(file.name().unwrap(), "test.txt");
-        assert_eq!(file.content_type().unwrap(), "text/plain");
+            // Verify file upload data is correctly parsed
+            let file = form_data.files.get("file").unwrap();
+            assert_eq!(file.name().unwrap(), "test.txt");
+            assert_eq!(file.content_type().unwrap(), "text/plain");
+        }
     }
 
     #[tokio::test]
@@ -2285,6 +2299,7 @@ Hello World\r\n\
         );
     }
 
+    #[cfg(feature = "multipart")]
     #[tokio::test]
     async fn parsed_multipart_cannot_create_an_empty_payload_cache() {
         let mut req = TestClient::post("http://localhost/form")
@@ -2346,6 +2361,7 @@ Hello World\r\n\
     async fn failed_body_helpers_cannot_retry_as_empty() {
         for (content_type, body) in [
             ("application/x-www-form-urlencoded", "field=value"),
+            #[cfg(feature = "multipart")]
             (
                 "multipart/form-data; boundary=b",
                 "--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b--\r\n",
@@ -2397,6 +2413,7 @@ Hello World\r\n\
 
         for content_type in [
             "application/x-www-form-urlencoded",
+            #[cfg(feature = "multipart")]
             "multipart/form-data; boundary=b",
         ] {
             for parse_form in [false, true] {
@@ -2433,6 +2450,7 @@ Hello World\r\n\
         );
     }
 
+    #[cfg(feature = "multipart")]
     #[tokio::test]
     async fn cached_multipart_limit_failure_survives_cache_invalidation() {
         let mut req = TestClient::post("http://localhost/form")
@@ -2537,6 +2555,7 @@ Hello World\r\n\
         assert!(matches!(err, ParseError::PayloadTooLarge));
     }
 
+    #[cfg(feature = "multipart")]
     #[tokio::test]
     async fn test_form_data_payload_too_large_multipart() {
         let mut req = TestClient::post("http://127.0.0.1:8698/upload")

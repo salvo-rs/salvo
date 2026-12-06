@@ -8,8 +8,8 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use salvo_core::http::Method;
 use salvo_core::prelude::*;
-use salvo_core::test::TestClient;
 
 #[handler]
 async fn hello() -> &'static str {
@@ -19,13 +19,20 @@ async fn hello() -> &'static str {
 #[handler]
 async fn noop_hoop() {}
 
+fn build_request(method: Method, url: &str) -> Request {
+    let mut req = Request::default();
+    *req.method_mut() = method;
+    *req.uri_mut() = url.parse().expect("valid benchmark uri");
+    req
+}
+
 fn bench_dispatch(c: &mut Criterion, name: &str, service: &Service, url: &str) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("build runtime");
     c.bench_function(name, |b| {
         b.iter(|| {
-            let res = rt.block_on(async { TestClient::get(url).send(service).await });
+            let res = rt.block_on(service.handle(build_request(Method::GET, url)));
             assert_eq!(res.status_code, Some(StatusCode::OK));
             black_box(res);
         });
@@ -105,7 +112,7 @@ fn negative_routes(c: &mut Criterion) {
                 let url = format!("http://t.dev/{path}");
                 group.bench_function(format!("{count}/{multi}/{position}"), |b| {
                     b.iter(|| {
-                        let res = rt.block_on(TestClient::delete(&url).send(&service));
+                        let res = rt.block_on(service.handle(build_request(Method::DELETE, &url)));
                         assert_eq!(res.status_code, Some(status));
                         black_box(res);
                     })

@@ -1,6 +1,7 @@
 //! HTTP response.
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Display, Formatter};
+#[cfg(feature = "fs")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -14,10 +15,13 @@ pub use http::response::Parts;
 use http::version::Version;
 use mime::Mime;
 
+#[cfg(feature = "fs")]
 use crate::fs::NamedFile;
 use crate::fuse::TransProto;
+use crate::http::StatusCode;
+#[cfg(feature = "fs")]
+use crate::http::StatusError;
 pub use crate::http::body::{BodySender, BytesFrame, ResBody};
-use crate::http::{StatusCode, StatusError};
 use crate::{BoxedError, Error, Request, Scribe};
 
 type ResponseHook = Box<dyn FnOnce(&Request, &mut Response) + Send + 'static>;
@@ -669,21 +673,24 @@ impl Response {
         self.render_with_status(code, scribe);
     }
 
-    /// Attempts to send a file. If file not exists, not found error will occur.
-    ///
-    /// If you want more settings, you can use `NamedFile::builder` to create a new
-    /// [`NamedFileBuilder`](crate::fs::NamedFileBuilder).
-    pub async fn send_file<P>(&mut self, path: P, req_headers: &HeaderMap)
-    where
-        P: Into<PathBuf> + Send,
-    {
-        let path = path.into();
-        if tokio::fs::metadata(&path).await.is_err() {
-            self.render(StatusError::not_found());
-        } else {
-            match NamedFile::builder(path).build().await {
-                Ok(file) => file.send(req_headers, self).await,
-                Err(_) => self.render(StatusError::internal_server_error()),
+    cfg_feature! {
+        #![feature = "fs"]
+        /// Attempts to send a file. If file not exists, not found error will occur.
+        ///
+        /// If you want more settings, you can use `NamedFile::builder` to create a new
+        /// [`NamedFileBuilder`](crate::fs::NamedFileBuilder).
+        pub async fn send_file<P>(&mut self, path: P, req_headers: &HeaderMap)
+        where
+            P: Into<PathBuf> + Send,
+        {
+            let path = path.into();
+            if tokio::fs::metadata(&path).await.is_err() {
+                self.render(StatusError::not_found());
+            } else {
+                match NamedFile::builder(path).build().await {
+                    Ok(file) => file.send(req_headers, self).await,
+                    Err(_) => self.render(StatusError::internal_server_error()),
+                }
             }
         }
     }
