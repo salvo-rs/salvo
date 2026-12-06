@@ -1144,6 +1144,46 @@ pub struct PathFilter {
     valid: bool,
 }
 
+impl PathFilter {
+    pub(crate) fn compilable_segments(&self) -> Option<Vec<crate::routing::CompiledSegment>> {
+        use crate::routing::{CompiledSegment, WildcardMode};
+
+        if !self.valid {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.path_wisps.len());
+        for wisp in &self.path_wisps {
+            match wisp {
+                WispKind::Const(ConstWisp(lit)) => {
+                    out.push(CompiledSegment::Literal(lit.as_str().into()));
+                }
+                WispKind::Named(NamedWisp(name)) => {
+                    if name.starts_with("*+") {
+                        out.push(CompiledSegment::CatchAll {
+                            name: name.as_str().into(),
+                            mode: WildcardMode::NonEmpty,
+                        });
+                    } else if name.starts_with("*?") {
+                        out.push(CompiledSegment::CatchAll {
+                            name: name.as_str().into(),
+                            mode: WildcardMode::AtMostOne,
+                        });
+                    } else if name.starts_with('*') {
+                        out.push(CompiledSegment::CatchAll {
+                            name: name.as_str().into(),
+                            mode: WildcardMode::Any,
+                        });
+                    } else {
+                        out.push(CompiledSegment::Param(name.as_str().into()));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
 impl Debug for PathFilter {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "path:{}", &self.raw_value)
@@ -1151,6 +1191,11 @@ impl Debug for PathFilter {
 }
 #[async_trait]
 impl Filter for PathFilter {
+    #[inline]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     #[inline]
     fn can_filter_for_method_sync(&self) -> bool {
         true

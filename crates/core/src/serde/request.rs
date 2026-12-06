@@ -225,7 +225,7 @@ impl<'de> RequestDeserializer<'de> {
             }
         }
         Ok(RequestDeserializer {
-            raw_query: request.uri().query(),
+            raw_query: request.raw_uri().query(),
             params: request.params(),
             queries: request.queries(),
             headers: request.headers(),
