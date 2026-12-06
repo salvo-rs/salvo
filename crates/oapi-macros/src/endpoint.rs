@@ -198,10 +198,11 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
             let split = split_fn_generics_for_struct(vis, sig, public_attrs);
             let sdef = split.struct_def;
             let type_path = &split.type_path;
-            let (inh_impl_generics, _, inh_where_clause) = split.inherent_generics.split_for_impl();
+            let (inherent_impl_generics, _, inherent_where_clause) =
+                split.inherent_generics.split_for_impl();
             let inherent = quote! {
                 #allow_deprecated
-                impl #inh_impl_generics #type_path #inh_where_clause {
+                impl #inherent_impl_generics #type_path #inherent_where_clause {
                     #(#attrs)*
                     #sig {
                         #body
