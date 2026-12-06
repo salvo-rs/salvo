@@ -46,7 +46,6 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
     }
 }
 
-#[derive(Debug)]
 struct CraftMethodAttr {
     is_endpoint: bool,
     sub_span: Span,
@@ -520,7 +519,9 @@ mod tests {
             #[craft(endpoint)]
             fn both(&self) {}
         };
-        let err = take_method_macro(&mut duplicate).unwrap_err();
+        let Err(err) = take_method_macro(&mut duplicate) else {
+            panic!("expected duplicate craft attribute error");
+        };
         assert!(err.to_string().contains("duplicate"));
     }
 
