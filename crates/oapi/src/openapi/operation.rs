@@ -588,6 +588,62 @@ fn merge_response_slot(
     }
 }
 
+fn status_error_brief(code: salvo_core::http::StatusCode) -> Option<String> {
+    use salvo_core::http::{StatusCode, StatusError};
+    match code {
+        StatusCode::BAD_REQUEST => Some(StatusError::bad_request().brief),
+        StatusCode::UNAUTHORIZED => Some(StatusError::unauthorized().brief),
+        StatusCode::PAYMENT_REQUIRED => Some(StatusError::payment_required().brief),
+        StatusCode::FORBIDDEN => Some(StatusError::forbidden().brief),
+        StatusCode::NOT_FOUND => Some(StatusError::not_found().brief),
+        StatusCode::METHOD_NOT_ALLOWED => Some(StatusError::method_not_allowed().brief),
+        StatusCode::NOT_ACCEPTABLE => Some(StatusError::not_acceptable().brief),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            Some(StatusError::proxy_authentication_required().brief)
+        }
+        StatusCode::REQUEST_TIMEOUT => Some(StatusError::request_timeout().brief),
+        StatusCode::CONFLICT => Some(StatusError::conflict().brief),
+        StatusCode::GONE => Some(StatusError::gone().brief),
+        StatusCode::LENGTH_REQUIRED => Some(StatusError::length_required().brief),
+        StatusCode::PRECONDITION_FAILED => Some(StatusError::precondition_failed().brief),
+        StatusCode::PAYLOAD_TOO_LARGE => Some(StatusError::payload_too_large().brief),
+        StatusCode::URI_TOO_LONG => Some(StatusError::uri_too_long().brief),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => Some(StatusError::unsupported_media_type().brief),
+        StatusCode::RANGE_NOT_SATISFIABLE => Some(StatusError::range_not_satisfiable().brief),
+        StatusCode::EXPECTATION_FAILED => Some(StatusError::expectation_failed().brief),
+        StatusCode::IM_A_TEAPOT => Some(StatusError::im_a_teapot().brief),
+        StatusCode::MISDIRECTED_REQUEST => Some(StatusError::misdirected_request().brief),
+        StatusCode::UNPROCESSABLE_ENTITY => Some(StatusError::unprocessable_entity().brief),
+        StatusCode::LOCKED => Some(StatusError::locked().brief),
+        StatusCode::FAILED_DEPENDENCY => Some(StatusError::failed_dependency().brief),
+        StatusCode::UPGRADE_REQUIRED => Some(StatusError::upgrade_required().brief),
+        StatusCode::PRECONDITION_REQUIRED => Some(StatusError::precondition_required().brief),
+        StatusCode::TOO_MANY_REQUESTS => Some(StatusError::too_many_requests().brief),
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => {
+            Some(StatusError::request_header_fields_too_large().brief)
+        }
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
+            Some(StatusError::unavailable_for_legal_reasons().brief)
+        }
+        StatusCode::INTERNAL_SERVER_ERROR => Some(StatusError::internal_server_error().brief),
+        StatusCode::NOT_IMPLEMENTED => Some(StatusError::not_implemented().brief),
+        StatusCode::BAD_GATEWAY => Some(StatusError::bad_gateway().brief),
+        StatusCode::SERVICE_UNAVAILABLE => Some(StatusError::service_unavailable().brief),
+        StatusCode::GATEWAY_TIMEOUT => Some(StatusError::gateway_timeout().brief),
+        StatusCode::HTTP_VERSION_NOT_SUPPORTED => {
+            Some(StatusError::http_version_not_supported().brief)
+        }
+        StatusCode::VARIANT_ALSO_NEGOTIATES => Some(StatusError::variant_also_negotiates().brief),
+        StatusCode::INSUFFICIENT_STORAGE => Some(StatusError::insufficient_storage().brief),
+        StatusCode::LOOP_DETECTED => Some(StatusError::loop_detected().brief),
+        StatusCode::NOT_EXTENDED => Some(StatusError::not_extended().brief),
+        StatusCode::NETWORK_AUTHENTICATION_REQUIRED => {
+            Some(StatusError::network_authentication_required().brief)
+        }
+        _ => None,
+    }
+}
+
 fn is_bodyless_status(code: salvo_core::http::StatusCode) -> bool {
     use salvo_core::http::StatusCode;
     code.is_informational()
@@ -874,7 +930,6 @@ impl Operation {
         self.merge_auto_default_response(response, Some(components));
     }
 
-    #[cfg(feature = "rfc9457")]
     pub(crate) fn record_problem_response(
         &mut self,
         components: &crate::Components,
@@ -1064,11 +1119,18 @@ impl Operation {
                     problem_materialized = true;
                 }
                 if let Some(mut entry) = entry {
-                    if let RefOr::Type(res) = &mut entry
-                        && matches!(res.description.as_str(), "" | "Response" | "Redirect")
-                        && let Some(reason) = code.canonical_reason()
-                    {
-                        res.description = reason.into();
+                    if let RefOr::Type(res) = &mut entry {
+                        if res.description == "Error response" {
+                            if let Some(brief) = status_error_brief(*code)
+                                .or_else(|| code.canonical_reason().map(str::to_owned))
+                            {
+                                res.description = brief;
+                            }
+                        } else if matches!(res.description.as_str(), "" | "Response" | "Redirect")
+                            && let Some(reason) = code.canonical_reason()
+                        {
+                            res.description = reason.into();
+                        }
                     }
                     self.responses.insert(code.as_str(), entry);
                 }
@@ -1124,7 +1186,7 @@ impl Operation {
                         self.responses.insert("default", rem);
                     }
                     None => {
-                        self.responses.remove("default");
+                        crate::prop_map_remove(&mut self.responses, "default");
                     }
                 }
             }

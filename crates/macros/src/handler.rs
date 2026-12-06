@@ -1,6 +1,5 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
-use syn::ext::IdentExt;
 use syn::{Ident, ImplItem, Item, Pat, ReturnType, Signature, Type};
 
 use crate::shared::*;
@@ -18,7 +17,6 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
             let vis = &item_fn.vis;
             let sig = &mut item_fn.sig;
             let body = &item_fn.block;
-            let name = &sig.ident;
             // Only attributes applicable to the generated public type belong
             // here; function-only attributes stay on the associated method.
             let public_attrs = item_fn.attrs.iter().filter(|attr| {
@@ -30,15 +28,14 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
                 .iter()
                 .any(|attr| attr.path().is_ident("deprecated"))
                 .then(|| quote!(#[allow(deprecated)]));
-            let sdef = quote! {
-                #(#public_attrs)*
-                #[allow(non_camel_case_types)]
-                #[derive(Debug)]
-                #vis struct #name;
-            };
+            let split = split_fn_generics_for_struct(vis, sig, public_attrs);
+            let sdef = split.struct_def;
+            let type_path = &split.type_path;
+            let (inh_impl_generics, _, inh_where_clause) = split.inherent_generics.split_for_impl();
+            let (hdl_impl_generics, _, hdl_where_clause) = split.handler_generics.split_for_impl();
             let inherent = quote! {
                 #allow_deprecated
-                impl #name {
+                impl #inh_impl_generics #type_path #inh_where_clause {
                     #(#attrs)*
                     #sig {
                         #body
@@ -54,7 +51,7 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
                     #inherent
                     #allow_deprecated
                     #[#salvo::async_trait]
-                    impl #salvo::Handler for #name { #hfn }
+                    impl #hdl_impl_generics #salvo::Handler for #type_path #hdl_where_clause { #hfn }
                 },
             );
             Ok(quote! { #sdef #implementations })
@@ -103,115 +100,6 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
             "#[handler] must be applied to an `impl` block or `fn`",
         )),
     }
-}
-
-fn binding_scope(sig: &Signature, body: &syn::Block, implementations: TokenStream) -> TokenStream {
-    use syn::visit::Visit;
-
-    struct Bindings<'a> {
-        name: &'a Ident,
-        found: bool,
-    }
-    impl Bindings<'_> {
-        fn matches(&self, ident: &Ident) -> bool {
-            ident.unraw() == self.name.unraw()
-        }
-
-        fn imported_name(&self, tree: &syn::UseTree, parent: Option<&Ident>) -> bool {
-            match tree {
-                syn::UseTree::Name(item) if item.ident == "self" => {
-                    parent.is_some_and(|ident| self.matches(ident))
-                }
-                syn::UseTree::Name(item) => self.matches(&item.ident),
-                syn::UseTree::Rename(item) => self.matches(&item.rename),
-                syn::UseTree::Path(item) => self.imported_name(&item.tree, Some(&item.ident)),
-                syn::UseTree::Group(item) => item
-                    .items
-                    .iter()
-                    .any(|tree| self.imported_name(tree, parent)),
-                syn::UseTree::Glob(_) => true,
-            }
-        }
-
-        fn declares_local_name(&self, item: &Item) -> bool {
-            match item {
-                Item::Fn(item) => self.matches(&item.sig.ident),
-                Item::Const(item) => self.matches(&item.ident),
-                Item::Static(item) => self.matches(&item.ident),
-                Item::Struct(item) if !matches!(item.fields, syn::Fields::Named(_)) => {
-                    self.matches(&item.ident)
-                }
-                Item::Use(item) => self.imported_name(&item.tree, None),
-                Item::ForeignMod(item) => item.items.iter().any(|item| match item {
-                    syn::ForeignItem::Fn(item) => self.matches(&item.sig.ident),
-                    syn::ForeignItem::Static(item) => self.matches(&item.ident),
-                    _ => false,
-                }),
-                _ => false,
-            }
-        }
-    }
-    impl<'ast> Visit<'ast> for Bindings<'_> {
-        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-            self.found |= self.matches(&pattern.ident);
-            syn::visit::visit_pat_ident(self, pattern);
-        }
-
-        fn visit_block(&mut self, block: &'ast syn::Block) {
-            // Preserve existing resolution beneath local values or imports.
-            // An import's namespace cannot be resolved from its syntax alone.
-            if block
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt, syn::Stmt::Item(item) if self.declares_local_name(item)))
-            {
-                return;
-            }
-            syn::visit::visit_block(self, block);
-        }
-
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            // A nested module has its own item namespace.
-        }
-
-        fn visit_item_foreign_mod(&mut self, _: &'ast syn::ItemForeignMod) {
-            // Foreign declaration argument names do not bind values.
-        }
-
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            if item.default.is_some() {
-                syn::visit::visit_trait_item_fn(self, item);
-            }
-        }
-
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if item
-                .sig
-                .generics
-                .const_params()
-                .any(|param| self.matches(&param.ident))
-            {
-                return;
-            }
-            syn::visit::visit_item_fn(self, item);
-        }
-    }
-
-    let name = &sig.ident;
-    let mut bindings = Bindings { name, found: false };
-    bindings.visit_signature(sig);
-    bindings.visit_block(body);
-    if !bindings.found {
-        return implementations;
-    }
-    // Function names can be shadowed by bindings; unit constructors cannot.
-    // Leave the user's body/tokens intact and retain the public handler value,
-    // Self, relative paths and the endpoint's external metadata registration.
-    quote! { const _: () = {
-        #[allow(dead_code, non_snake_case)]
-        fn #name() {}
-        #implementations
-    }; }
 }
 
 fn handle_fn(

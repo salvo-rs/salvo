@@ -86,16 +86,13 @@ async fn get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         return;
     }
 
-    let file = match NamedFile::builder(storage.path)
+    let Ok(file) = NamedFile::builder(storage.path)
         .max_length(offset)
         .build()
         .await
-    {
-        Ok(file) => file,
-        Err(_) => {
-            res.status_code = Some(TusError::Internal("upload data unavailable".into()).status());
-            return;
-        }
+    else {
+        res.status_code = Some(TusError::Internal("upload data unavailable".into()).status());
+        return;
     };
     file.send(req.headers(), res).await;
     if res.body.is_stream() {

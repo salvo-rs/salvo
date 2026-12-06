@@ -18,7 +18,7 @@ pub use openapi::*;
 
 #[doc = include_str!("../docs/endpoint.md")]
 pub mod endpoint;
-pub use endpoint::{Endpoint, EndpointArgRegister, EndpointOutRegister, EndpointRegistry};
+pub use endpoint::{Endpoint, EndpointArgRegister, EndpointCreator, EndpointOutRegister};
 pub mod extract;
 mod routing;
 pub use routing::RouterExt;
@@ -179,6 +179,7 @@ pub trait ToSchema {
 pub trait ComposeSchema {
     /// Declaration identity used by generated recursive composition guards.
     #[doc(hidden)]
+    #[must_use]
     fn __compose_declaration_id() -> std::any::TypeId {
         struct ManualDeclaration;
         std::any::TypeId::of::<ManualDeclaration>()
@@ -340,7 +341,6 @@ pub mod oapi {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use inventory;
     pub use salvo_oapi_macros::__craft_endpoint;
     pub use serde_json;
 }
@@ -826,7 +826,7 @@ impl<K: ComposeSchema, V: ComposeSchema> ComposeSchema for HashMap<K, V> {
 
 impl ToSchema for StatusError {
     fn to_schema(components: &mut Components) -> RefOr<schema::Schema> {
-        let name = crate::naming::assign_name::<Self>(Default::default());
+        let name = components.assign_name::<Self>(Default::default());
         let ref_or = crate::RefOr::Ref(crate::Ref::new(format!("#/components/schemas/{name}")));
         if !components.schemas.contains_key(&name) {
             components.schemas.insert(name.clone(), ref_or.clone());
@@ -944,7 +944,7 @@ where
         } else {
             Default::default()
         };
-        let name = crate::naming::assign_name::<Self>(name_rule);
+        let name = components.assign_name::<Self>(name_rule);
         let ref_or = crate::RefOr::Ref(crate::Ref::new(format!("#/components/schemas/{name}")));
         if !components.schemas.contains_key(&name) {
             components.schemas.insert(name.clone(), ref_or.clone());
@@ -1276,58 +1276,13 @@ where
 
 impl ToResponses for StatusError {
     fn to_responses(components: &mut Components) -> Responses {
-        let mut responses = Responses::new();
-        let errors = vec![
-            Self::bad_request(),
-            Self::unauthorized(),
-            Self::payment_required(),
-            Self::forbidden(),
-            Self::not_found(),
-            Self::method_not_allowed(),
-            Self::not_acceptable(),
-            Self::proxy_authentication_required(),
-            Self::request_timeout(),
-            Self::conflict(),
-            Self::gone(),
-            Self::length_required(),
-            Self::precondition_failed(),
-            Self::payload_too_large(),
-            Self::uri_too_long(),
-            Self::unsupported_media_type(),
-            Self::range_not_satisfiable(),
-            Self::expectation_failed(),
-            Self::im_a_teapot(),
-            Self::misdirected_request(),
-            Self::unprocessable_entity(),
-            Self::locked(),
-            Self::failed_dependency(),
-            Self::upgrade_required(),
-            Self::precondition_required(),
-            Self::too_many_requests(),
-            Self::request_header_fields_too_large(),
-            Self::unavailable_for_legal_reasons(),
-            Self::internal_server_error(),
-            Self::not_implemented(),
-            Self::bad_gateway(),
-            Self::service_unavailable(),
-            Self::gateway_timeout(),
-            Self::http_version_not_supported(),
-            Self::variant_also_negotiates(),
-            Self::insufficient_storage(),
-            Self::loop_detected(),
-            Self::not_extended(),
-            Self::network_authentication_required(),
-        ];
-        for Self { code, brief, .. } in errors {
-            responses.insert(
-                code.as_str(),
-                Response::new(brief).add_content(
-                    "application/json",
-                    Content::new(Self::to_schema(components)),
-                ),
-            )
-        }
-        responses
+        Responses::new().response(
+            "default",
+            Response::new("Error response").add_content(
+                "application/json",
+                Content::new(Self::to_schema(components)),
+            ),
+        )
     }
 }
 

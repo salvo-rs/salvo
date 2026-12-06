@@ -24,6 +24,9 @@ pub struct Components {
     #[serde(skip)]
     pub(crate) composition: crate::schema::CompositionState,
 
+    #[serde(skip)]
+    pub(crate) naming: crate::naming::NameRegistry,
+
     /// Map of reusable [OpenAPI Schema Object][schema]s.
     ///
     /// [schema]: https://spec.openapis.org/oas/latest.html#schema-object
@@ -110,6 +113,7 @@ impl Clone for Components {
             // A clone is a separate document construction. Do not copy active
             // recursion markers or definitions depending on unfinished parents.
             composition: Default::default(),
+            naming: self.naming.clone(),
             schemas: self.composition.clone_schemas(&self.schemas),
             responses: self.responses.clone(),
             parameters: self.parameters.clone(),
@@ -132,6 +136,43 @@ impl Components {
     #[must_use]
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Configure the [`Namer`](crate::naming::Namer) used to derive schema and operation names
+    /// registered in this [`Components`] instance.
+    #[must_use]
+    pub fn namer(mut self, namer: impl crate::naming::Namer) -> Self {
+        self.set_namer(namer);
+        self
+    }
+
+    /// Replace the [`Namer`](crate::naming::Namer) used by this [`Components`] instance.
+    pub fn set_namer(&mut self, namer: impl crate::naming::Namer) {
+        self.naming.set_namer(namer);
+    }
+
+    /// Borrow this document's [`NameRegistry`](crate::naming::NameRegistry).
+    #[must_use]
+    pub fn name_registry(&self) -> &crate::naming::NameRegistry {
+        &self.naming
+    }
+
+    /// Assign (or retrieve the already-assigned) component/operation name for `T`.
+    pub fn assign_name<T: 'static>(&mut self, rule: crate::naming::NameRule) -> String {
+        self.naming.assign_name::<T>(rule)
+    }
+
+    /// Assign (or retrieve the already-assigned) component/operation name for `(type_id,
+    /// type_name)`.
+    #[doc(hidden)]
+    pub fn assign_name_for_type_id(
+        &mut self,
+        type_id: std::any::TypeId,
+        type_name: &'static str,
+        rule: crate::naming::NameRule,
+    ) -> String {
+        self.naming
+            .assign_name_for_type_id(type_id, type_name, rule)
     }
 
     /// Add a [`SecurityScheme`] or [`Ref`](crate::Ref) to [`Components`] and return `Self`.
@@ -342,6 +383,7 @@ impl Components {
     /// If a key from `other` is already present in `self`, the existing value is kept and
     /// the duplicate from `other` is dropped.
     pub fn append(&mut self, other: &mut Self) {
+        self.naming.merge_from(&other.naming);
         other
             .schemas
             .retain(|name, _| !self.schemas.contains_key(name));

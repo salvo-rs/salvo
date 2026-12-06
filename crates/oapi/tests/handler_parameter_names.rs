@@ -21,7 +21,7 @@ fn native(native: &mut Response) {
 }
 #[endpoint]
 fn r#type(r#type: QueryParam<String>) -> String {
-    format!("{}", r#type)
+    r#type.into_inner()
 }
 
 #[tokio::test]

@@ -1,11 +1,10 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
+use salvo_serde_util::proc_macro_util::{cfg_attributes, oapi_crate, salvo_crate};
 use syn::{
     Attribute, FnArg, Generics, Ident, ImplItem, ImplItemFn, Item, Token, Type, parse_quote,
     parse_quote_spanned,
 };
-
-use crate::utils::{cfg_attributes, oapi_crate, salvo_crate};
 
 pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
     match input {
@@ -129,11 +128,11 @@ fn take_method_macro(item_fn: &mut ImplItemFn) -> syn::Result<Option<CraftMethod
     let mut index: Option<usize> = None;
     let mut parsed: Option<CraftMethodAttr> = None;
     for (idx, attr) in item_fn.attrs.iter().enumerate() {
-        if !attr
+        if attr
             .path()
             .segments
             .last()
-            .is_some_and(|segment| segment.ident == "craft")
+            .is_none_or(|segment| segment.ident != "craft")
         {
             continue;
         }
@@ -268,10 +267,10 @@ fn rewrite_method(
         } else {
             parse_quote_spanned!(sub_span=> #[#salvo::macros::__craft_handler(#dispatch, #lifetime, (#impl_generics))])
         });
-        let metadata_field = is_endpoint.then(|| quote!(creator: fn() -> #oapi::oapi::Endpoint,));
+        let metadata_field = is_endpoint.then(|| quote!(creator: #oapi::oapi::EndpointCreator,));
         let metadata_init = is_endpoint.then(|| {
             quote! {
-                creator: || Self::#creator(::std::any::TypeId::of::<handle>()),
+                creator: |components| Self::#creator(::std::any::TypeId::of::<handle>(), components),
             }
         });
         let metadata_hook = is_endpoint.then(|| {
@@ -317,7 +316,7 @@ fn rewrite_method(
                 syn::Pat::Ident(pat) if pat.subpat.is_none() => pat.ident.clone(),
                 _ => Ident::new(&format!("__salvo_craft_arg_{index}"), Span::call_site()),
             };
-            input.pat = Box::new(parse_quote!(#ident));
+            *input.pat = parse_quote!(#ident);
             arguments.push(ident);
         }
     }
@@ -430,7 +429,7 @@ fn rewrite_method(
             // `impl<T> Foo<Wrapper<T>>` would emit `handle<Wrapper<T>>`).
             // In the local wrapper, `Self` names the wrapper rather than the service.
             // Keep predicates from the service impl attached to the service type.
-            let mut handler_generics = impl_generics.clone();
+            let mut handler_generics = impl_generics;
             if let Some(predicates) = &method.sig.generics.where_clause {
                 handler_generics
                     .make_where_clause()
