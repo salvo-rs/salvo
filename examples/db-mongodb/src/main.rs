@@ -24,7 +24,6 @@ pub enum Error {
 pub type AppResult<T> = Result<T, Error>;
 
 // Implement error response writer for our custom error type
-#[async_trait]
 impl Writer for Error {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, _res: &mut Response) {}
 }
