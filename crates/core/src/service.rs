@@ -275,7 +275,12 @@ fn path_has_dot_segments(path: &str) -> bool {
     false
 }
 
-#[doc(hidden)]
+/// Per-connection Hyper service adapter created from a [`Service`].
+///
+/// Passed to [`Coupler::couple`](crate::conn::Coupler::couple) so custom connection couplers can
+/// drive HTTP connections through
+/// [`HttpBuilder::serve_connection`](crate::conn::HttpBuilder::serve_connection)
+/// or wrap [`HyperHandler`] in a custom [`hyper::service::Service`] implementation.
 #[derive(Clone)]
 pub struct HyperHandler {
     pub(crate) local_addr: SocketAddr,
@@ -300,6 +305,41 @@ impl Debug for HyperHandler {
     }
 }
 impl HyperHandler {
+    /// Returns the local socket address of the accepted connection.
+    #[inline]
+    #[must_use]
+    pub fn local_addr(&self) -> &SocketAddr {
+        &self.local_addr
+    }
+
+    /// Returns the remote peer address of the accepted connection.
+    #[inline]
+    #[must_use]
+    pub fn remote_addr(&self) -> &SocketAddr {
+        &self.remote_addr
+    }
+
+    /// Returns the transport HTTP scheme (`http` or `https`) of the accepted connection.
+    #[inline]
+    #[must_use]
+    pub fn http_scheme(&self) -> &Scheme {
+        &self.http_scheme
+    }
+
+    /// Returns the fuse configuration active on the accepted connection, if any.
+    #[inline]
+    #[must_use]
+    pub fn fuse_config(&self) -> Option<FuseConfig> {
+        self.fuse_config
+    }
+
+    /// Returns the connection lifecycle controller shared with this connection.
+    #[inline]
+    #[must_use]
+    pub fn conn_ctrl(&self) -> &ConnCtrl {
+        &self.conn_ctrl
+    }
+
     /// Handle [`Request`] and returns [`Response`].
     pub fn handle(&self, mut req: Request) -> impl Future<Output = Response> + 'static {
         let state = self.state.clone();

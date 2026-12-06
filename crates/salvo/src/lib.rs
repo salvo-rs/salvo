@@ -340,3 +340,20 @@ pub mod prelude {
         pub use crate::oapi::scalar::Scalar;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hyper_handler_is_reexported() {
+        fn assert_same_type<A, B>()
+        where
+            A: std::any::Any,
+            B: std::any::Any,
+        {
+            assert_eq!(std::any::TypeId::of::<A>(), std::any::TypeId::of::<B>());
+        }
+
+        assert_same_type::<crate::HyperHandler, crate::conn::HyperHandler>();
+        assert_same_type::<crate::HyperHandler, salvo_core::HyperHandler>();
+    }
+}
