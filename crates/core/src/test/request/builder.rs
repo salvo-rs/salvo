@@ -250,12 +250,14 @@ impl RequestBuilder {
             // Expose the same Set-Cookie fields as the real transport, while
             // retaining the test helper's convenient cookie lookup. The retained
             // jar is a baseline, so serializing this response again is idempotent.
-            let mut visible = cookie::CookieJar::new();
-            for cookie in response.cookies.iter() {
-                visible.add_original(cookie.clone());
+            if let Some(cookies) = response.cookies.get_mut() {
+                let mut visible = cookie::CookieJar::new();
+                for cookie in cookies.iter() {
+                    visible.add_original(cookie.clone());
+                }
+                Response::flush_cookies_into(&mut response.headers, cookies);
+                *cookies = visible;
             }
-            Response::flush_cookies_into(&mut response.headers, &mut response.cookies);
-            response.cookies = visible;
             response
         }
         #[cfg(not(feature = "cookie"))]
@@ -296,7 +298,7 @@ where
         #[cfg(not(feature = "cookie"))]
         let mut res = Response::new();
         #[cfg(feature = "cookie")]
-        let mut res = Response::with_request_cookies(&req.cookies);
+        let mut res = Response::with_cookie_headers(req.headers());
         let mut ctrl = FlowCtrl::new(vec![self.clone()]);
         self.handle(&mut req, &mut depot, &mut res, &mut ctrl).await;
         res

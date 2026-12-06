@@ -668,7 +668,7 @@ where
             request_builder = request_builder.header(key, value);
         }
         if let Some(upgrade_type) = upgrade_type {
-            if let Some(conn_ctrl) = req.extensions().get::<salvo_core::conn::ConnCtrl>() {
+            if let Some(conn_ctrl) = req.conn_ctrl() {
                 request_builder = request_builder.extension(conn_ctrl.clone());
             }
             request_builder =

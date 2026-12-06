@@ -2,6 +2,8 @@
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::path::PathBuf;
+#[cfg(feature = "cookie")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -13,6 +15,8 @@ use http::header::{HeaderMap, HeaderValue, IntoHeaderName};
 pub use http::response::Parts;
 use http::version::Version;
 use mime::Mime;
+#[cfg(feature = "cookie")]
+use smallvec::SmallVec;
 
 use crate::fs::NamedFile;
 use crate::fuse::TransProto;
@@ -39,7 +43,7 @@ mod finalization_hook_tests {
             .insert("x-preserved", HeaderValue::from_static("value"));
         response.extensions.insert(17_u32);
         #[cfg(feature = "cookie")]
-        response.cookies.add(Cookie::new("session", "value"));
+        response.add_cookie(Cookie::new("session", "value"));
         for value in [1, 2] {
             let order = order.clone();
             response.after_response_hook(move |_, response| {
@@ -48,7 +52,7 @@ mod finalization_hook_tests {
                 assert_eq!(response.headers["x-preserved"], "value");
                 assert_eq!(response.extensions.get::<u32>(), Some(&17));
                 #[cfg(feature = "cookie")]
-                assert_eq!(response.cookies.get("session").unwrap().value(), "value");
+                assert_eq!(response.cookie("session").unwrap().value(), "value");
             });
         }
         response.run_after_response_hooks(&Request::new());
@@ -89,9 +93,11 @@ pub struct Response {
     pub headers: HeaderMap,
     /// The HTTP version.
     pub version: Version,
-    /// The HTTP cookies.
+    /// The HTTP cookies (lazily initialized on first read or write).
     #[cfg(feature = "cookie")]
-    pub cookies: CookieJar,
+    pub(crate) cookies: OnceLock<CookieJar>,
+    #[cfg(feature = "cookie")]
+    original_cookie_headers: SmallVec<[HeaderValue; 1]>,
     /// The HTTP body.
     pub body: ResBody,
     /// Used to store extra data derived from the underlying protocol.
@@ -124,15 +130,19 @@ where
         // cookies. Parse each `Set-Cookie` header value as one cookie.
         #[cfg(feature = "cookie")]
         let cookies = {
-            let mut cookie_jar = CookieJar::new();
-            for header in headers.get_all(http::header::SET_COOKIE) {
-                if let Ok(header) = header.to_str()
-                    && let Some(cookie) = crate::http::parse_cookie_with_raw_name(header)
-                {
-                    cookie_jar.add_original(cookie);
+            let jar = OnceLock::new();
+            if headers.contains_key(http::header::SET_COOKIE) {
+                let mut cookie_jar = CookieJar::new();
+                for header in headers.get_all(http::header::SET_COOKIE) {
+                    if let Ok(header) = header.to_str()
+                        && let Some(cookie) = crate::http::parse_cookie_with_raw_name(header)
+                    {
+                        cookie_jar.add_original(cookie);
+                    }
                 }
+                let _ = jar.set(cookie_jar);
             }
-            cookie_jar
+            jar
         };
 
         Self {
@@ -143,6 +153,8 @@ where
             headers,
             #[cfg(feature = "cookie")]
             cookies,
+            #[cfg(feature = "cookie")]
+            original_cookie_headers: SmallVec::new(),
             extensions,
         }
     }
@@ -184,7 +196,7 @@ impl Response {
         }
     }
 
-    /// Creates a new blank `Response` with the provided cookie jar.
+    /// Creates a new blank `Response`.
     #[inline]
     #[must_use]
     pub fn new() -> Self {
@@ -195,23 +207,28 @@ impl Response {
             version: Version::default(),
             headers: HeaderMap::new(),
             #[cfg(feature = "cookie")]
-            cookies: CookieJar::default(),
+            cookies: OnceLock::new(),
+            #[cfg(feature = "cookie")]
+            original_cookie_headers: SmallVec::new(),
             extensions: Extensions::new(),
         }
     }
 
-    /// Creates a new blank `Response`.
+    /// Creates a new blank `Response` with the provided cookie jar.
     #[cfg(feature = "cookie")]
     #[inline]
     #[must_use]
     pub fn with_cookies(cookies: CookieJar) -> Self {
+        let jar = OnceLock::new();
+        let _ = jar.set(cookies);
         Self {
             status_code: None,
             status_modified: false,
             body: ResBody::None,
             version: Version::default(),
             headers: HeaderMap::new(),
-            cookies,
+            cookies: jar,
+            original_cookie_headers: SmallVec::new(),
             extensions: Extensions::new(),
         }
     }
@@ -219,12 +236,38 @@ impl Response {
     #[cfg(feature = "cookie")]
     #[inline]
     #[must_use]
-    pub(crate) fn with_request_cookies(cookies: &CookieJar) -> Self {
-        if cookies.iter().next().is_some() {
-            Self::with_cookies(cookies.clone())
-        } else {
-            Self::new()
+    pub(crate) fn with_cookie_headers(request_headers: &HeaderMap) -> Self {
+        let original_cookie_headers: SmallVec<[HeaderValue; 1]> = request_headers
+            .get_all(http::header::COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        Self {
+            status_code: None,
+            status_modified: false,
+            body: ResBody::None,
+            version: Version::default(),
+            headers: HeaderMap::new(),
+            cookies: OnceLock::new(),
+            original_cookie_headers,
+            extensions: Extensions::new(),
         }
+    }
+
+    #[cfg(feature = "cookie")]
+    fn parse_original_cookie_headers(headers: &[HeaderValue]) -> CookieJar {
+        let mut cookies = CookieJar::new();
+        for header in headers {
+            if let Ok(header) = header.to_str() {
+                for pair in header.split(';').map(str::trim) {
+                    let Some(cookie) = crate::http::parse_cookie_with_raw_name(pair) else {
+                        continue;
+                    };
+                    cookies.add_original(cookie);
+                }
+            }
+        }
+        cookies
     }
 
     /// Get headers reference.
@@ -424,7 +467,9 @@ impl Response {
         } = self;
 
         #[cfg(feature = "cookie")]
-        Self::flush_cookies_into(&mut headers, &mut cookies);
+        if let Some(cookies) = cookies.get_mut() {
+            Self::flush_cookies_into(&mut headers, cookies);
+        }
 
         let status_code = status_code.unwrap_or(match &body {
             ResBody::None => StatusCode::NOT_FOUND,
@@ -447,7 +492,10 @@ impl Response {
         // Flush any cookies onto `self.headers` *before* we transfer them to the new
         // hyper response so the tower-compat path does not silently lose `Set-Cookie`.
         #[cfg(feature = "cookie")]
-        Self::flush_cookies_into(&mut self.headers, &mut self.cookies);
+        if let Some(cookies) = self.cookies.get_mut() {
+            Self::flush_cookies_into(&mut self.headers, cookies);
+            self.original_cookie_headers.clear();
+        }
 
         let mut res = hyper::Response::new(std::mem::take(&mut self.body));
         *res.version_mut() = self.version;
@@ -496,7 +544,9 @@ impl Response {
     pub fn has_cookie_changes(&self) -> bool {
         #[cfg(feature = "cookie")]
         {
-            self.cookies.delta().next().is_some()
+            self.cookies
+                .get()
+                .is_some_and(|cookies| cookies.delta().next().is_some())
         }
         #[cfg(not(feature = "cookie"))]
         {
@@ -509,12 +559,16 @@ impl Response {
         /// Get cookies reference.
         #[inline]
         pub fn cookies(&self) -> &CookieJar {
-            &self.cookies
+            self.cookies
+                .get_or_init(|| Self::parse_original_cookie_headers(&self.original_cookie_headers))
         }
         /// Get mutable cookies reference.
         #[inline]
         pub fn cookies_mut(&mut self) -> &mut CookieJar {
-            &mut self.cookies
+            let _ = self.cookies();
+            self.cookies
+                .get_mut()
+                .expect("response cookies should be initialized")
         }
         /// Gets a cookie by name from the response.
         #[inline]
@@ -522,7 +576,7 @@ impl Response {
         where
             T: AsRef<str>,
         {
-            self.cookies.get(name.as_ref())
+            self.cookies().get(name.as_ref())
         }
         /// Adds a cookie to the response.
         ///
@@ -533,7 +587,7 @@ impl Response {
         /// cookie; if both change in the same scope, the legal spelling wins.
         #[inline]
         pub fn add_cookie(&mut self, cookie: Cookie<'static>) -> &mut Self {
-            self.cookies.add(cookie);
+            self.cookies_mut().add(cookie);
             self
         }
 
@@ -544,7 +598,7 @@ impl Response {
         /// the same path or domain as the cookie that was initially set.
         #[inline]
         pub fn remove_cookie(&mut self, name: &str) -> &mut Self {
-            if let Some(cookie) = self.cookies.get(name).cloned() {
+            if let Some(cookie) = self.cookies().get(name).cloned() {
                 self.remove_cookie_with(cookie);
             } else {
                 self.remove_cookie_with(Cookie::new(name.to_owned(), ""));
@@ -571,7 +625,7 @@ impl Response {
         {
             let mut cookie = cookie.into();
             cookie.make_removal();
-            self.cookies.add(cookie);
+            self.cookies_mut().add(cookie);
             self
         }
     }
@@ -898,7 +952,7 @@ mod test {
 
         let res = Response::from(hyper_res);
 
-        let names: Vec<_> = res.cookies.iter().map(|c| c.name().to_owned()).collect();
+        let names: Vec<_> = res.cookies().iter().map(|c| c.name().to_owned()).collect();
         assert!(
             names.contains(&"sid".to_owned()),
             "missing sid cookie: {names:?}"
@@ -916,7 +970,7 @@ mod test {
         }
 
         // The single-cookie attributes should also be preserved.
-        let sid = res.cookies.get("sid").expect("sid cookie present");
+        let sid = res.cookie("sid").expect("sid cookie present");
         assert_eq!(sid.value(), "abc123");
         assert_eq!(sid.http_only(), Some(true));
     }
@@ -927,8 +981,8 @@ mod test {
         use cookie::Cookie;
 
         let mut res = Response::new();
-        res.cookies.add(Cookie::new("sid", "abc"));
-        res.cookies.add(Cookie::new("theme", "dark"));
+        res.add_cookie(Cookie::new("sid", "abc"));
+        res.add_cookie(Cookie::new("theme", "dark"));
 
         let hyper_res = res.strip_to_hyper();
         let cookie_headers: Vec<_> = hyper_res
@@ -949,28 +1003,28 @@ mod test {
 
     #[cfg(feature = "cookie")]
     #[test]
-    fn test_with_request_cookies_preserves_non_empty_request_jar() {
-        let mut cookies = CookieJar::new();
-        cookies.add_original(Cookie::new("sid", "abc"));
+    fn test_with_cookie_headers_defers_parsing_until_jar_accessed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::COOKIE, HeaderValue::from_static("sid=abc"));
 
-        let res = Response::with_request_cookies(&cookies);
+        let res = Response::with_cookie_headers(&headers);
+        assert!(res.cookies.get().is_none());
+        assert!(!res.has_cookie_changes());
 
-        assert_eq!(
-            res.cookies.get("sid").map(|cookie| cookie.value()),
-            Some("abc")
-        );
-        assert_eq!(res.cookies.delta().count(), 0);
+        assert_eq!(res.cookie("sid").map(|cookie| cookie.value()), Some("abc"));
+        assert_eq!(res.cookies().delta().count(), 0);
     }
 
     #[cfg(feature = "cookie")]
     #[test]
-    fn test_with_request_cookies_uses_empty_response_for_empty_request_jar() {
-        let cookies = CookieJar::new();
+    fn test_with_cookie_headers_empty_leaves_jar_uninitialized() {
+        let headers = HeaderMap::new();
 
-        let res = Response::with_request_cookies(&cookies);
-
-        assert_eq!(res.cookies.iter().count(), 0);
-        assert_eq!(res.cookies.delta().count(), 0);
+        let res = Response::with_cookie_headers(&headers);
+        assert!(res.cookies.get().is_none());
+        assert!(!res.has_cookie_changes());
+        assert_eq!(res.cookies().iter().count(), 0);
+        assert_eq!(res.cookies().delta().count(), 0);
     }
 
     #[cfg(feature = "cookie")]
