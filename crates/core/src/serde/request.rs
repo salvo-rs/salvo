@@ -2,8 +2,6 @@ use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
-use multimap::MultiMap;
 use serde::de::value::Error as ValError;
 use serde::de::{self, Deserialize, Error as DeError, IntoDeserializer};
 use serde::forward_to_deserialize_any;
@@ -12,7 +10,6 @@ use serde_json::value::RawValue;
 use crate::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser};
 use crate::http::ParseError;
 use crate::http::form::FormData;
-use crate::http::header::HeaderMap;
 use crate::http::request::{is_form_content_type, is_json_content_type};
 use crate::serde::{CowValue, FlatValue, VecValue};
 use crate::{Depot, Request};
@@ -90,11 +87,12 @@ impl Borrow<str> for JsonKey<'_> {
 pub(crate) enum Payload<'a> {
     FormData(&'a FormData),
     JsonStr(&'a str),
+    JsonObjectBytes(&'a [u8]),
     // Behind an `Arc` so cloning a `Payload` (e.g. once per flattened field) is a
     // refcount bump instead of rebuilding the whole map.
     JsonMap(Arc<HashMap<JsonKey<'a>, &'a RawValue>>),
 }
-impl Payload<'_> {
+impl<'a> Payload<'a> {
     #[allow(dead_code)]
     pub(crate) fn is_form_data(&self) -> bool {
         matches!(*self, Self::FormData(_))
@@ -103,8 +101,46 @@ impl Payload<'_> {
         matches!(*self, Self::JsonStr(_))
     }
     pub(crate) fn is_json_map(&self) -> bool {
-        matches!(*self, Self::JsonMap(_))
+        matches!(*self, Self::JsonMap(_) | Self::JsonObjectBytes(_))
     }
+    fn into_json_map_or_self(self) -> Result<Self, ValError> {
+        match self {
+            Self::JsonObjectBytes(bytes) => {
+                let map = serde_json::from_slice::<HashMap<JsonKey<'a>, &'a RawValue>>(bytes)
+                    .map_err(ValError::custom)?;
+                Ok(Self::JsonMap(Arc::new(map)))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+fn can_direct_deserialize_json_body(metadata: &Metadata) -> bool {
+    if metadata.rename_all.is_some() || metadata.fields.is_empty() {
+        return false;
+    }
+    metadata.fields.iter().all(|field| {
+        if field.flatten
+            || field.rename.is_some()
+            || !field.aliases.is_empty()
+            || field.value_delimiter.is_some()
+            || field
+                .decl_name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let sources = if !field.sources.is_empty() {
+            &field.sources
+        } else {
+            &metadata.default_sources
+        };
+        sources.len() == 1
+            && sources[0].from == SourceFrom::Body
+            && matches!(sources[0].parser, SourceParser::Json | SourceParser::Smart)
+    })
 }
 
 fn body_field_count(metadata: &Metadata) -> usize {
@@ -179,12 +215,7 @@ fn split_query_values<'de>(
 
 #[derive(Debug)]
 pub(crate) struct RequestDeserializer<'de> {
-    raw_query: Option<&'de str>,
-    params: &'de IndexMap<String, String>,
-    queries: &'de MultiMap<String, String>,
-    #[cfg(feature = "cookie")]
-    cookies: &'de cookie::CookieJar,
-    headers: &'de HeaderMap,
+    request: &'de Request,
     payload: Option<Payload<'de>>,
     metadata: &'de Metadata,
     depot: &'de Depot,
@@ -213,24 +244,26 @@ impl<'de> RequestDeserializer<'de> {
                 && let Some(data) = request.payload.get()
                 && !data.is_empty()
             {
-                // https://github.com/serde-rs/json/issues/903
-                payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(data) {
-                    Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
-                    Err(e) => {
-                        tracing::debug!(error = ?e, "`RequestDeserializer` json payload is not a map");
-                        let raw = serde_json::from_slice::<&RawValue>(data)?;
-                        Some(Payload::JsonStr(raw.get()))
-                    }
-                };
+                if can_direct_deserialize_json_body(metadata)
+                    && data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+                {
+                    payload = Some(Payload::JsonObjectBytes(data));
+                } else {
+                    // https://github.com/serde-rs/json/issues/903
+                    payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(data)
+                    {
+                        Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
+                        Err(e) => {
+                            tracing::debug!(error = ?e, "`RequestDeserializer` json payload is not a map");
+                            let raw = serde_json::from_slice::<&RawValue>(data)?;
+                            Some(Payload::JsonStr(raw.get()))
+                        }
+                    };
+                }
             }
         }
         Ok(RequestDeserializer {
-            raw_query: request.uri().query(),
-            params: request.params(),
-            queries: request.queries(),
-            headers: request.headers(),
-            #[cfg(feature = "cookie")]
-            cookies: request.cookies(),
+            request,
             payload,
             metadata,
             depot,
@@ -266,12 +299,7 @@ impl<'de> RequestDeserializer<'de> {
 
     fn with_metadata(&self, metadata: &'de Metadata) -> Self {
         Self {
-            raw_query: self.raw_query,
-            params: self.params,
-            queries: self.queries,
-            headers: self.headers,
-            #[cfg(feature = "cookie")]
-            cookies: self.cookies,
+            request: self.request,
             payload: self.payload.clone(),
             metadata,
             depot: self.depot,
@@ -283,7 +311,15 @@ impl<'de> RequestDeserializer<'de> {
         }
     }
 
+    fn ensure_materialized_payload(&mut self) -> Result<(), ValError> {
+        if let Some(payload) = self.payload.take() {
+            self.payload = Some(payload.into_json_map_or_self()?);
+        }
+        Ok(())
+    }
+
     fn has_value(mut self) -> Result<bool, ValError> {
+        self.ensure_materialized_payload()?;
         let metadata = self.metadata;
         for field in &metadata.fields {
             let present = if field.flatten {
@@ -407,10 +443,11 @@ impl<'de> RequestDeserializer<'de> {
         for source in sources.iter().cloned() {
             match source.from {
                 SourceFrom::Param => {
-                    let mut value = self.params.get(field_name);
+                    let params = self.request.params();
+                    let mut value = params.get(field_name);
                     if value.is_none() {
                         for alias in &field.aliases {
-                            value = self.params.get(*alias);
+                            value = params.get(*alias);
                             if value.is_some() {
                                 break;
                             }
@@ -423,11 +460,12 @@ impl<'de> RequestDeserializer<'de> {
                     }
                 }
                 SourceFrom::Query => {
+                    let queries = self.request.queries();
                     let mut query_name = field_name;
-                    let mut value = self.queries.get_vec(field_name);
+                    let mut value = queries.get_vec(field_name);
                     if value.is_none() {
                         for alias in &field.aliases {
-                            value = self.queries.get_vec(*alias);
+                            value = queries.get_vec(*alias);
                             if value.is_some() {
                                 query_name = *alias;
                                 break;
@@ -437,7 +475,12 @@ impl<'de> RequestDeserializer<'de> {
                     if let Some(value) = value {
                         self.field_vec_value =
                             Some(if let Some(delimiter) = field.value_delimiter {
-                                split_query_values(self.raw_query, query_name, value, delimiter)
+                                split_query_values(
+                                    self.request.uri().query(),
+                                    query_name,
+                                    value,
+                                    delimiter,
+                                )
                             } else {
                                 value.iter().map(|v| CowValue(v.into())).collect()
                             });
@@ -446,13 +489,14 @@ impl<'de> RequestDeserializer<'de> {
                     }
                 }
                 SourceFrom::Header => {
+                    let headers = self.request.headers();
                     let mut value = None;
-                    if self.headers.contains_key(field_name) {
-                        value = Some(self.headers.get_all(field_name))
+                    if headers.contains_key(field_name) {
+                        value = Some(headers.get_all(field_name))
                     } else {
                         for alias in &field.aliases {
-                            if self.headers.contains_key(*alias) {
-                                value = Some(self.headers.get_all(*alias));
+                            if headers.contains_key(*alias) {
+                                value = Some(headers.get_all(*alias));
                                 break;
                             }
                         }
@@ -482,12 +526,13 @@ impl<'de> RequestDeserializer<'de> {
                 }
                 #[cfg(feature = "cookie")]
                 SourceFrom::Cookie => {
+                    let cookies = self.request.cookies();
                     let mut value = None;
-                    if let Some(cookie) = self.cookies.get(field_name.as_ref()) {
+                    if let Some(cookie) = cookies.get(field_name.as_ref()) {
                         value = Some(cookie.value());
                     } else {
                         for alias in &field.aliases {
-                            if let Some(cookie) = self.cookies.get(alias) {
+                            if let Some(cookie) = cookies.get(alias) {
                                 value = Some(cookie.value());
                                 break;
                             }
@@ -519,6 +564,7 @@ impl<'de> RequestDeserializer<'de> {
                     let parser = self.real_parser(source);
                     match parser {
                         SourceParser::Json => {
+                            self.ensure_materialized_payload()?;
                             if let Some(payload) = &self.payload {
                                 match payload {
                                     Payload::FormData(form_data) => {
@@ -553,6 +599,9 @@ impl<'de> RequestDeserializer<'de> {
                                             return Ok(true);
                                         }
                                     }
+                                    Payload::JsonObjectBytes(_) => unreachable!(
+                                        "JsonObjectBytes is materialized before field-by-field lookup"
+                                    ),
                                     Payload::JsonStr(value) => {
                                         if body_field_count(self.metadata) > 1 {
                                             return Err(ValError::custom(
@@ -684,10 +733,32 @@ impl<'de> de::Deserializer<'de> for RequestDeserializer<'de> {
         visitor.visit_seq(&mut self)
     }
 
+    fn deserialize_struct<V>(
+        mut self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: de::Visitor<'de>,
+    {
+        if !self.field_flatten
+            && let Some(Payload::JsonObjectBytes(bytes)) = self.payload
+        {
+            let mut de = serde_json::Deserializer::from_slice(bytes);
+            let value = de
+                .deserialize_struct(name, fields, visitor)
+                .map_err(ValError::custom)?;
+            de.end().map_err(ValError::custom)?;
+            return Ok(value);
+        }
+        visitor.visit_map(&mut self)
+    }
+
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
         bytes byte_buf unit unit_struct map
-        struct enum identifier ignored_any
+        enum identifier ignored_any
     }
 }
 
@@ -1464,5 +1535,40 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    async fn direct_json_body_fast_path_skips_lazy_queries_and_cookies() {
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(rename_all = "camelCase")]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct DirectPayload<'a> {
+            user_name: &'a str,
+            item_count: usize,
+        }
+
+        let mut req = TestClient::post("http://127.0.0.1:8698/items?unused=1&other=2")
+            .add_header("cookie", "sid=abc123; theme=dark", true)
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"userName":"alice","itemCount":3}"#)
+            .build();
+
+        assert!(req.queries.get().is_none());
+        #[cfg(feature = "cookie")]
+        assert!(req.cookies.get().is_none());
+
+        let mut depot = Depot::new();
+        let extracted: DirectPayload<'_> = req.extract(&mut depot).await.unwrap();
+        assert_eq!(
+            extracted,
+            DirectPayload {
+                user_name: "alice",
+                item_count: 3,
+            }
+        );
+        // Neither queries nor cookies should be parsed when extracting a pure JSON body.
+        assert!(req.queries.get().is_none());
+        #[cfg(feature = "cookie")]
+        assert!(req.cookies.get().is_none());
     }
 }

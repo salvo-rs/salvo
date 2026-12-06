@@ -22,7 +22,7 @@ use http_body_util::{BodyExt, Limited};
 use multimap::MultiMap;
 use serde::de::Deserialize;
 
-use crate::conn::SocketAddr;
+use crate::conn::{ConnCtrl, SocketAddr};
 use crate::extract::{Extractible, Metadata};
 use crate::fuse::TransProto;
 use crate::http::body::ReqBody;
@@ -37,7 +37,7 @@ use crate::{Depot, Error, FlowCtrl, Handler, async_trait};
 static GLOBAL_SECURE_MAX_SIZE: AtomicUsize = AtomicUsize::new(64 * 1024);
 
 #[cfg(feature = "cookie")]
-fn cookies_from_headers(headers: &HeaderMap) -> CookieJar {
+pub(crate) fn cookies_from_headers(headers: &HeaderMap) -> CookieJar {
     let mut cookies = CookieJar::new();
     for header in headers.get_all(http::header::COOKIE) {
         if let Ok(header) = header.to_str() {
@@ -223,7 +223,9 @@ pub struct Request {
     method: Method,
 
     #[cfg(feature = "cookie")]
-    pub(crate) cookies: CookieJar,
+    pub(crate) cookies: OnceLock<CookieJar>,
+
+    pub(crate) conn_ctrl: Option<ConnCtrl>,
 
     pub(crate) params: PathParams,
 
@@ -284,7 +286,8 @@ impl Request {
             response_observers: Weak::new(),
             method: Method::default(),
             #[cfg(feature = "cookie")]
-            cookies: CookieJar::default(),
+            cookies: OnceLock::new(),
+            conn_ctrl: None,
             params: PathParams::new(),
             queries: OnceLock::new(),
             form_data: tokio::sync::OnceCell::new(),
@@ -326,10 +329,6 @@ impl Request {
             body,
         ) = req.into_parts();
 
-        // Set the request cookies, if they exist.
-        #[cfg(feature = "cookie")]
-        let cookies = cookies_from_headers(&headers);
-
         Self {
             queries: OnceLock::new(),
             uri,
@@ -340,7 +339,8 @@ impl Request {
             #[cfg(feature = "response-observers")]
             response_observers: Weak::new(),
             #[cfg(feature = "cookie")]
-            cookies,
+            cookies: OnceLock::new(),
+            conn_ctrl: None,
             // accept: None,
             params: PathParams::new(),
             form_data: tokio::sync::OnceCell::new(),
@@ -454,7 +454,7 @@ impl Request {
         }
         #[cfg(feature = "cookie")]
         if self.headers.get_all(http::header::COOKIE) != headers.get_all(http::header::COOKIE) {
-            self.cookies = cookies_from_headers(&headers);
+            self.cookies = OnceLock::new();
         }
         self.method = method;
         self.uri = uri;
@@ -858,6 +858,27 @@ impl Request {
         &self.extensions
     }
 
+    /// Returns a reference to the connection lifecycle controller attached to this request, if any.
+    #[inline]
+    #[must_use]
+    pub fn conn_ctrl(&self) -> Option<&ConnCtrl> {
+        self.conn_ctrl.as_ref()
+    }
+
+    /// Returns a mutable reference to the connection lifecycle controller attached to this request,
+    /// if any.
+    #[inline]
+    #[must_use]
+    pub fn conn_ctrl_mut(&mut self) -> Option<&mut ConnCtrl> {
+        self.conn_ctrl.as_mut()
+    }
+
+    /// Replaces the connection lifecycle controller attached to this request.
+    #[inline]
+    pub fn set_conn_ctrl(&mut self, conn_ctrl: Option<ConnCtrl>) {
+        self.conn_ctrl = conn_ctrl;
+    }
+
     /// Borrows TLS metadata from the connection serving this request.
     ///
     /// Available after a successful handshake on `RustlsListener`
@@ -880,7 +901,7 @@ impl Request {
     pub fn tls_info(&self) -> Option<&crate::conn::TlsInfo> {
         #[cfg(feature = "rustls")]
         {
-            self.extensions.get::<crate::conn::ConnCtrl>()?.tls_info()
+            self.conn_ctrl.as_ref()?.tls_info()
         }
         #[cfg(not(feature = "rustls"))]
         {
@@ -1111,15 +1132,19 @@ impl Request {
 
     cfg_feature! {
         #![feature = "cookie"]
-        /// Get `CookieJar` reference.
+        /// Get `CookieJar` reference, parsing request `Cookie` headers lazily on first access.
         #[inline]
         pub fn cookies(&self) -> &CookieJar {
-            &self.cookies
+            self.cookies
+                .get_or_init(|| cookies_from_headers(&self.headers))
         }
         /// Get `CookieJar` mutable reference.
         #[inline]
         pub fn cookies_mut(&mut self) -> &mut CookieJar {
-            &mut self.cookies
+            let _ = self.cookies();
+            self.cookies
+                .get_mut()
+                .expect("cookies should be initialized")
         }
         /// Get `Cookie` from cookies.
         /// Names match the original wire identifier without percent-decoding;
@@ -1129,7 +1154,7 @@ impl Request {
         where
             T: AsRef<str>,
         {
-            self.cookies.get(name.as_ref())
+            self.cookies().get(name.as_ref())
         }
     }
     /// Get params reference.
