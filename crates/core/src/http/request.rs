@@ -1,7 +1,7 @@
 //! HTTP request.
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
-#[cfg(feature = "quinn")]
+#[cfg(any(feature = "quinn", feature = "matched-path"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,37 @@ use crate::serde::{
     from_request, from_str_map, from_str_multi_map, from_str_multi_val, from_str_val,
 };
 use crate::{Depot, Error, FlowCtrl, Handler, async_trait};
+
+#[cfg(feature = "matched-path")]
+#[derive(Clone, Default)]
+pub(crate) enum MatchedPath {
+    #[default]
+    Empty,
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+#[cfg(feature = "matched-path")]
+impl MatchedPath {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Shared(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_mut(&mut self) -> &mut String {
+        if !matches!(self, Self::Owned(_)) {
+            let owned = self.as_str().to_owned();
+            *self = Self::Owned(owned);
+        }
+        let Self::Owned(s) = self else { unreachable!() };
+        s
+    }
+}
 
 static GLOBAL_SECURE_MAX_SIZE: AtomicUsize = AtomicUsize::new(64 * 1024);
 
@@ -207,6 +238,10 @@ impl Handler for SecureMaxSize {
 pub struct Request {
     // The requested URL.
     uri: Uri,
+    #[cfg(feature = "fix-http1-request-uri")]
+    fixed_uri: OnceLock<Uri>,
+    #[cfg(feature = "fix-http1-request-uri")]
+    needs_http1_uri_fix: bool,
 
     // The request headers.
     headers: HeaderMap,
@@ -244,7 +279,7 @@ pub struct Request {
     pub(crate) secure_max_size: Option<usize>,
     pub(crate) form_limits: FormLimits,
     #[cfg(feature = "matched-path")]
-    pub(crate) matched_path: String,
+    pub(crate) matched_path: MatchedPath,
 }
 
 impl Debug for Request {
@@ -277,6 +312,10 @@ impl Request {
     pub fn new() -> Self {
         Self {
             uri: Uri::default(),
+            #[cfg(feature = "fix-http1-request-uri")]
+            fixed_uri: OnceLock::new(),
+            #[cfg(feature = "fix-http1-request-uri")]
+            needs_http1_uri_fix: false,
             headers: HeaderMap::default(),
             body: ReqBody::default(),
             extensions: Extensions::default(),
@@ -330,9 +369,16 @@ impl Request {
         #[cfg(feature = "cookie")]
         let cookies = cookies_from_headers(&headers);
 
+        #[cfg(feature = "fix-http1-request-uri")]
+        let needs_http1_uri_fix = uri.scheme().is_none() && uri.path().starts_with('/');
+
         Self {
             queries: OnceLock::new(),
             uri,
+            #[cfg(feature = "fix-http1-request-uri")]
+            fixed_uri: OnceLock::new(),
+            #[cfg(feature = "fix-http1-request-uri")]
+            needs_http1_uri_fix,
             headers,
             body: body.into(),
             extensions,
@@ -400,7 +446,7 @@ impl Request {
     {
         let mut builder = http::request::Builder::new()
             .method(self.method.clone())
-            .uri(self.uri.clone())
+            .uri(self.uri().clone())
             .version(self.version);
         if let Some(headers) = builder.headers_mut() {
             // Keep the original headers so merge_hyper can identify changes to
@@ -440,7 +486,7 @@ impl Request {
             body,
         ) = hyper_req.into_parts();
 
-        if self.uri.query() != uri.query() {
+        if self.raw_uri().query() != uri.query() {
             self.queries = OnceLock::new();
         }
         if !body.is_none() {
@@ -458,10 +504,20 @@ impl Request {
         }
         self.method = method;
         self.uri = uri;
+        #[cfg(feature = "fix-http1-request-uri")]
+        {
+            self.fixed_uri = OnceLock::new();
+            self.needs_http1_uri_fix = false;
+        }
         self.version = version;
         self.headers = headers;
         self.extensions = extensions;
         self.body = body;
+    }
+
+    #[inline]
+    pub(crate) fn raw_uri(&self) -> &Uri {
+        &self.uri
     }
 
     /// Returns a reference to the associated URI.
@@ -475,6 +531,25 @@ impl Request {
     /// ```
     #[inline]
     pub fn uri(&self) -> &Uri {
+        #[cfg(feature = "fix-http1-request-uri")]
+        if self.needs_http1_uri_fix {
+            return self.fixed_uri.get_or_init(|| {
+                if let Some(host) = self
+                    .headers
+                    .get(http::header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    .and_then(|host| host.parse::<http::uri::Authority>().ok())
+                {
+                    let mut uri_parts = self.uri.clone().into_parts();
+                    uri_parts.scheme = Some(self.scheme.clone());
+                    uri_parts.authority = Some(host);
+                    if let Ok(uri) = Uri::from_parts(uri_parts) {
+                        return uri;
+                    }
+                }
+                self.uri.clone()
+            });
+        }
         &self.uri
     }
 
@@ -493,6 +568,13 @@ impl Request {
     /// ```
     #[inline]
     pub fn uri_mut(&mut self) -> &mut Uri {
+        #[cfg(feature = "fix-http1-request-uri")]
+        if self.needs_http1_uri_fix {
+            let resolved = self.uri().clone();
+            self.uri = resolved;
+            self.fixed_uri = OnceLock::new();
+            self.needs_http1_uri_fix = false;
+        }
         &mut self.uri
     }
 
@@ -502,6 +584,11 @@ impl Request {
     #[inline]
     pub fn set_uri(&mut self, uri: Uri) {
         self.uri = uri;
+        #[cfg(feature = "fix-http1-request-uri")]
+        {
+            self.fixed_uri = OnceLock::new();
+            self.needs_http1_uri_fix = false;
+        }
         self.queries = OnceLock::new();
     }
 
@@ -642,12 +729,12 @@ impl Request {
         /// Get matched path.
         #[inline]
         pub fn matched_path(&self) -> &str {
-            &self.matched_path
+            self.matched_path.as_str()
         }
         /// Get mutable matched path.
         #[inline]
         pub fn matched_path_mut(&mut self) -> &mut String {
-            &mut self.matched_path
+            self.matched_path.to_mut()
         }
     }
 

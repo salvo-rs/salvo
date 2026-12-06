@@ -462,16 +462,7 @@ impl Handler for HoopedHandler {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let inner: Arc<dyn Handler> = self.inner.clone();
-        let right = ctrl.handlers.split_off(ctrl.cursor);
-        ctrl.handlers.extend(
-            self.hoops
-                .iter()
-                .cloned()
-                .chain([inner])
-                .map(Some)
-                .chain(right),
-        );
+        ctrl.splice_at_cursor(&self.hoops, self.inner.clone());
         ctrl.call_next(req, depot, res).await;
     }
 }

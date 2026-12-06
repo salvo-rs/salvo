@@ -55,6 +55,10 @@ pub trait Filter: Debug + Send + Sync + 'static {
         std::any::TypeId::of::<Self>()
     }
     #[doc(hidden)]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    #[doc(hidden)]
     fn type_name(&self) -> &'static str {
         std::any::type_name::<Self>()
     }

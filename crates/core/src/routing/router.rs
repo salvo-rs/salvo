@@ -1,9 +1,9 @@
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::filters::{self, FnFilter, PathFilter};
-use super::{DetectMatched, Filter, FilterInfo, PathState};
+use super::{CompiledRouter, DetectMatched, Filter, FilterInfo, PathState};
 use crate::handler::{Handler, WhenHoop};
 use crate::http::Method;
 use crate::http::uri::Scheme;
@@ -25,6 +25,7 @@ pub struct Router {
     /// The final handler to handle request of current router.
     pub goal: Option<Arc<dyn Handler>>,
     extensions: http::Extensions,
+    compiled: OnceLock<Option<CompiledRouter>>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +91,7 @@ impl Router {
             hoops: Vec::new(),
             goal: None,
             extensions: http::Extensions::new(),
+            compiled: OnceLock::new(),
         }
     }
 
@@ -117,6 +119,7 @@ impl Router {
     /// Get current router's children mutable reference.
     #[inline]
     pub fn routers_mut(&mut self) -> &mut Vec<Self> {
+        self.compiled = OnceLock::new();
         &mut self.routers
     }
 
@@ -129,6 +132,7 @@ impl Router {
     /// Get current router's middlewares mutable reference.
     #[inline]
     pub fn hoops_mut(&mut self) -> &mut Vec<Arc<dyn Handler>> {
+        self.compiled = OnceLock::new();
         &mut self.hoops
     }
 
@@ -141,6 +145,7 @@ impl Router {
     /// Get current router's filters mutable reference.
     #[inline]
     pub fn filters_mut(&mut self) -> &mut Vec<Box<dyn Filter>> {
+        self.compiled = OnceLock::new();
         &mut self.filters
     }
 
@@ -152,6 +157,13 @@ impl Router {
     ) -> Option<DetectMatched> {
         if !path_state.is_valid_path() {
             return None;
+        }
+        if path_state.cursor == (0, 0)
+            && let Some(compiled) = self
+                .compiled
+                .get_or_init(|| CompiledRouter::try_compile(self, &[], None))
+        {
+            return compiled.detect_exact(req.method(), path_state);
         }
         self.detect_mode(req, path_state, DetectMode::Exact).await
     }
@@ -410,6 +422,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn unshift(mut self, router: Self) -> Self {
+        self.compiled = OnceLock::new();
         self.routers.insert(0, router);
         self
     }
@@ -418,6 +431,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn insert(mut self, index: usize, router: Self) -> Self {
+        self.compiled = OnceLock::new();
         self.routers.insert(index, router);
         self
     }
@@ -426,6 +440,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn push(mut self, router: Self) -> Self {
+        self.compiled = OnceLock::new();
         self.routers.push(router);
         self
     }
@@ -433,6 +448,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn append(mut self, others: &mut Vec<Self>) -> Self {
+        self.compiled = OnceLock::new();
         self.routers.append(others);
         self
     }
@@ -462,6 +478,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn hoop<H: Handler>(mut self, hoop: H) -> Self {
+        self.compiled = OnceLock::new();
         self.hoops.push(Arc::new(hoop));
         self
     }
@@ -475,6 +492,7 @@ impl Router {
         H: Handler,
         F: Fn(&Request, &Depot) -> bool + Send + Sync + 'static,
     {
+        self.compiled = OnceLock::new();
         self.hoops.push(Arc::new(WhenHoop {
             inner: hoop,
             filter,
@@ -532,6 +550,7 @@ impl Router {
     #[inline]
     #[must_use]
     pub fn filter(mut self, filter: impl Filter + Sized) -> Self {
+        self.compiled = OnceLock::new();
         self.filters.push(Box::new(filter));
         self
     }
@@ -572,6 +591,7 @@ impl Router {
                  methods or paths, push child routers instead."
             );
         }
+        self.compiled = OnceLock::new();
         self.goal = Some(Arc::new(goal));
         self
     }
