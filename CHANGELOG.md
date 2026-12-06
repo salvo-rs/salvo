@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Upgrade session support to saysion 0.5. Custom session stores use native async
+  trait methods and structured `SessionError` values. Read-only session renewal
+  uses `touch_session` to preserve concurrent data writes; malformed tokens and
+  lifecycle conflicts use saysion's error predicates.
+
 ## [1.2.2] - 2026-12-02
 
 ### Fixed
