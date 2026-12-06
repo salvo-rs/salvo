@@ -80,9 +80,18 @@ async fn safe_request_recovers_session_token_after_cipher_configuration_changes(
         assert_eq!(response.status_code, Some(StatusCode::OK));
 
         let mut stable = TestClient::get("http://localhost/")
-            .add_header("cookie", cookie, true)
+            .add_header("cookie", cookie.clone(), true)
             .send(&new_service)
             .await;
-        assert_eq!(stable.take_string().await.unwrap(), new_token);
+        let stable_token = stable.take_string().await.unwrap();
+        assert!(stable_token.starts_with("m."));
+        assert_ne!(stable_token, new_token);
+
+        let accepted_again = TestClient::post("http://localhost/")
+            .add_header("cookie", cookie, true)
+            .add_header("x-csrf-token", stable_token, true)
+            .send(&new_service)
+            .await;
+        assert_eq!(accepted_again.status_code, Some(StatusCode::OK));
     }
 }

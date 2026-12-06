@@ -48,14 +48,34 @@ impl CookieStore {
     /// a login session. Renaming the cookie without the prefix opts out of the
     /// browser's host-prefix protection. Loads match the original request Cookie
     /// name exactly, ignoring percent-encoded aliases and cookie-jar overrides.
+    /// Creates a host-only CSRF cookie for HTTPS deployments (`__Host-salvo.csrf`, `Secure`,
+    /// `Path=/`, and no `Domain`).
+    ///
+    /// Equivalent to [`Self::new`], which uses this secure host-prefixed configuration by default.
     #[must_use]
     pub fn host_prefixed() -> Self {
-        Self::new().name("__Host-salvo.csrf").secure(true)
+        Self::new()
     }
 
-    /// Create a new `CookieStore`.
+    /// Create a new `CookieStore` using the secure host-prefixed `__Host-salvo.csrf` cookie.
+    ///
+    /// For plain-HTTP development or custom `Domain` / sub-path cookies, use [`Self::unprefixed`].
     #[must_use]
     pub fn new() -> Self {
+        Self {
+            ttl: Duration::days(1),
+            name: "__Host-salvo.csrf".into(),
+            path: "/".into(),
+            domain: None,
+            secure: Some(true),
+            secure_cookie_policy: SecureCookiePolicy::Always,
+        }
+    }
+
+    /// Creates an unprefixed `CookieStore` (`salvo.csrf`) that infers `Secure` from the request
+    /// scheme unless overridden.
+    #[must_use]
+    pub fn unprefixed() -> Self {
         Self {
             ttl: Duration::days(1),
             name: "salvo.csrf".into(),
@@ -256,14 +276,31 @@ impl CsrfStore for CookieStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use salvo_core::test::TestClient;
 
     use super::*;
-    use crate::bcrypt_cipher::BcryptCipher;
+
+    #[derive(Default)]
+    struct TestCipher(AtomicUsize);
+
+    impl CsrfCipher for TestCipher {
+        fn verify(&self, token: &str, proof: &str) -> bool {
+            proof == format!("proof-{token}")
+        }
+
+        fn generate(&self) -> (String, String) {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let token = format!("tok{n}");
+            let proof = format!("proof-{token}");
+            (token, proof)
+        }
+    }
 
     #[tokio::test]
     async fn host_prefixed_cookie_has_browser_enforced_scope() {
-        let store = CookieStore::host_prefixed();
+        let store = CookieStore::new();
         let mut req = TestClient::get("http://internal-proxy/").build();
         let mut res = Response::new();
         store
@@ -280,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn host_prefix_uses_original_cookie_names_not_decoded_jar_aliases() {
         let store = CookieStore::host_prefixed();
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = TestCipher::default();
         let (victim, victim_proof) = cipher.generate();
         let (attacker, attacker_proof) = cipher.generate();
         let genuine = format!("__Host-salvo.csrf={victim}.{victim_proof}");
@@ -334,13 +371,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_host_prefix_configuration_fails_closed() {
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = TestCipher::default();
         let (token, proof) = cipher.generate();
         for store in [
-            CookieStore::host_prefixed().domain("example.com"),
-            CookieStore::host_prefixed().path("/nested"),
-            CookieStore::host_prefixed().secure(false),
-            CookieStore::host_prefixed().secure_cookie_policy(SecureCookiePolicy::Never),
+            CookieStore::new().domain("example.com"),
+            CookieStore::new().path("/nested"),
+            CookieStore::new().secure(false),
+            CookieStore::new().secure_cookie_policy(SecureCookiePolicy::Never),
         ] {
             let mut req = TestClient::get("https://example.com/").build();
             req.cookies_mut()
@@ -360,8 +397,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .ttl(Duration::days(1))
             .path("/test")
@@ -404,8 +441,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_infers_secure_from_https_scheme() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new().name("test_cookie");
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed().name("test_cookie");
         let mut req = TestClient::get("https://example.com/test").build();
         let mut depot = Depot::new();
         let mut res = Response::new();
@@ -422,8 +459,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_secure_policy_can_force_secure() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .secure_cookie_policy(SecureCookiePolicy::Always);
         let mut req = TestClient::get("http://example.com/test").build();
@@ -442,8 +479,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_secure_policy_can_disable_https_secure() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .secure_cookie_policy(SecureCookiePolicy::Never);
         let mut req = TestClient::get("https://example.com/test").build();
@@ -463,7 +500,6 @@ mod tests {
     #[tokio::test]
     async fn duplicate_cookie_verification_is_bounded() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingCipher(Arc<AtomicUsize>);
         impl CsrfCipher for CountingCipher {
@@ -476,7 +512,7 @@ mod tests {
             }
         }
 
-        let store = CookieStore::new();
+        let store = CookieStore::unprefixed();
         let verifications = Arc::new(AtomicUsize::new(0));
         let cipher = CountingCipher(verifications.clone());
 
