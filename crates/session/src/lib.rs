@@ -84,8 +84,24 @@ pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionSto
 pub const SESSION_KEY: &str = "::salvo::session";
 const REPLACED_SESSIONS_KEY: &str = "::salvo::session::replaced";
 const BASE64_DIGEST_LEN: usize = 44;
+const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
 const MAX_SIGNATURE_CHECKS: usize = 32;
 const MAX_STORE_LOADS: usize = 4;
+
+#[derive(Clone)]
+struct CookieSigning {
+    hmac: Hmac<Sha256>,
+    fallback_hmacs: Vec<Hmac<Sha256>>,
+}
+
+fn primed_cookie_hmac(signing_key: &[u8], cookie_name: &str) -> Result<Hmac<Sha256>, Error> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(signing_key)
+        .map_err(|_| Error::Other("invalid key length".into()))?;
+    mac.update(COOKIE_MAC_DOMAIN);
+    mac.update(&(cookie_name.len() as u64).to_le_bytes());
+    mac.update(cookie_name.as_bytes());
+    Ok(mac)
+}
 
 /// Trait for `Depot` to get and set session.
 pub trait SessionDepotExt {
@@ -157,7 +173,7 @@ pub struct HandlerBuilder<S> {
     store_error_policy: StoreErrorPolicy,
     same_site_policy: SameSite,
     secure_cookie_policy: SecureCookiePolicy,
-    key: Key,
+    key: Option<Key>,
     fallback_keys: Vec<Key>,
 }
 impl<S> fmt::Debug for HandlerBuilder<S>
@@ -229,9 +245,40 @@ where
             same_site_policy: SameSite::Lax,
             secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
             session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
-            key,
+            key: Some(key),
             fallback_keys: vec![],
         })
+    }
+
+    /// Creates a `HandlerBuilder` without an outer middleware HMAC layer.
+    ///
+    /// Use this when `store` already authenticates (and optionally encrypts)
+    /// its own cookie payload — such as `saysion::SignedCookieStore` or
+    /// `saysion::EncryptedCookieStore` — or uses high-entropy server-side
+    /// session tokens, avoiding redundant double-HMAC signing and Base64
+    /// size overhead.
+    ///
+    /// # Security Warning
+    ///
+    /// Never pass an unauthenticated client-side codec such as [`CookieStore`]
+    /// to `without_signing`; clients would be able to forge arbitrary session
+    /// contents.
+    #[inline]
+    #[must_use]
+    pub fn without_signing(store: S) -> Self {
+        Self {
+            store,
+            save_unchanged: true,
+            store_error_policy: StoreErrorPolicy::default(),
+            cookie_path: "/".into(),
+            cookie_name: "salvo.session.id".into(),
+            cookie_domain: None,
+            same_site_policy: SameSite::Lax,
+            secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
+            session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
+            key: None,
+            fallback_keys: vec![],
+        }
     }
 
     /// Sets backend failure handling. Defaults to [`StoreErrorPolicy::FailClosed`].
@@ -363,13 +410,20 @@ where
             key,
             fallback_keys,
         } = self;
-        let hmac = Hmac::<Sha256>::new_from_slice(key.signing())
-            .map_err(|_| Error::Other("invalid key length".into()))?;
-        let fallback_hmacs = fallback_keys
-            .iter()
-            .map(|key| Hmac::<Sha256>::new_from_slice(key.signing()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error::Other("invalid key length".into()))?;
+        let signing = match key {
+            Some(key) => {
+                let hmac = primed_cookie_hmac(key.signing(), &cookie_name)?;
+                let fallback_hmacs = fallback_keys
+                    .iter()
+                    .map(|key| primed_cookie_hmac(key.signing(), &cookie_name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(CookieSigning {
+                    hmac,
+                    fallback_hmacs,
+                })
+            }
+            None => None,
+        };
         Ok(SessionHandler {
             store,
             save_unchanged,
@@ -380,8 +434,7 @@ where
             session_ttl,
             same_site_policy,
             secure_cookie_policy,
-            hmac,
-            fallback_hmacs,
+            signing,
         })
     }
 }
@@ -397,8 +450,7 @@ pub struct SessionHandler<S> {
     store_error_policy: StoreErrorPolicy,
     same_site_policy: SameSite,
     secure_cookie_policy: SecureCookiePolicy,
-    hmac: Hmac<Sha256>,
-    fallback_hmacs: Vec<Hmac<Sha256>>,
+    signing: Option<CookieSigning>,
 }
 impl<S> fmt::Debug for SessionHandler<S>
 where
@@ -558,8 +610,17 @@ where
     S: SessionStore + Send + Sync + 'static,
 {
     /// Creates a new `HandlerBuilder`.
+    #[must_use]
     pub fn builder(store: S, secret: &[u8]) -> HandlerBuilder<S> {
         HandlerBuilder::new(store, secret)
+    }
+
+    /// Creates a `HandlerBuilder` without an outer middleware HMAC signature.
+    ///
+    /// See [`HandlerBuilder::without_signing`] for security requirements.
+    #[must_use]
+    pub fn without_signing(store: S) -> HandlerBuilder<S> {
+        HandlerBuilder::without_signing(store)
     }
     #[inline]
     async fn load(&self, cookie_value: Option<String>) -> saysion::Result<Option<Session>> {
@@ -692,12 +753,12 @@ where
         res.render(salvo_core::http::StatusError::service_unavailable());
         ctrl.skip_rest();
     }
-    // the following is reused verbatim from
-    // https://github.com/SergioBenitez/cookie-rs/blob/master/src/secure/signed.rs#L51-L66
-    /// Given a signed value `str` where the signature is prepended to `value`,
-    /// verifies the signed value and returns it. If there's a problem, returns
-    /// an `Err` with a string describing the issue.
+    /// Verifies the cookie value's domain-separated, cookie-name-bound HMAC
+    /// signature (or passes through directly when outer signing is disabled).
     fn verify_signature(&self, cookie_value: &str) -> Result<String, Error> {
+        let Some(signing) = &self.signing else {
+            return Ok(cookie_value.to_owned());
+        };
         // Split [MAC | original-value] into its two parts.
         //
         // The digest prefix is always ASCII base64; if the cookie value's
@@ -712,14 +773,14 @@ where
             .decode(digest_str)
             .map_err(|_| Error::Other("bad base64 digest".into()))?;
 
-        // Perform the verification.
-        let mut hmac = self.hmac.clone();
+        // Perform verification against the pre-primed cookie-name-bound HMAC.
+        let mut hmac = signing.hmac.clone();
         hmac.update(value.as_bytes());
         if hmac.verify_slice(&digest).is_ok() {
             return Ok(value.to_owned());
         }
-        for hmac in &self.fallback_hmacs {
-            let mut hmac = hmac.clone();
+        for fallback in &signing.fallback_hmacs {
+            let mut hmac = fallback.clone();
             hmac.update(value.as_bytes());
             if hmac.verify_slice(&digest).is_ok() {
                 return Ok(value.to_owned());
@@ -761,12 +822,13 @@ where
 
         cookie
     }
-    // The following is reused verbatim from
-    // https://github.com/SergioBenitez/cookie-rs/blob/master/src/secure/signed.rs#L37-46
-    /// signs the cookie's value providing integrity and authenticity.
+    /// Signs the cookie's value with the cookie-name-bound HMAC when outer
+    /// signing is enabled.
     fn sign_cookie(&self, cookie: &mut Cookie<'_>) {
-        // Compute HMAC-SHA256 of the cookie's value.
-        let mut mac = self.hmac.clone();
+        let Some(signing) = &self.signing else {
+            return;
+        };
+        let mut mac = signing.hmac.clone();
         mac.update(cookie.value().as_bytes());
 
         // Cookie's new value is [MAC | original-value].

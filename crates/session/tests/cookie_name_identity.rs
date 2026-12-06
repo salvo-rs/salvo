@@ -70,3 +70,78 @@ async fn encoded_alias_cannot_select_another_valid_session() {
         );
     }
 }
+
+#[tokio::test]
+async fn cross_cookie_name_substitution_with_shared_secret_is_rejected() {
+    let store = MemoryStore::new();
+    let shared_secret = &[77_u8; 64];
+    let user_sessions = SessionHandler::builder(store.clone(), shared_secret)
+        .cookie_name("user.session")
+        .build()
+        .unwrap();
+    let admin_sessions = SessionHandler::builder(store, shared_secret)
+        .cookie_name("admin.session")
+        .build()
+        .unwrap();
+
+    let service = Service::new(
+        Router::new()
+            .push(
+                Router::with_path("user")
+                    .hoop(user_sessions)
+                    .post(login)
+                    .get(whoami),
+            )
+            .push(Router::with_path("admin").hoop(admin_sessions).get(whoami)),
+    );
+
+    let user_cookie = pair(
+        &TestClient::post("http://localhost/user?user=mallory")
+            .send(&service)
+            .await,
+    );
+    let raw_signed_val = user_cookie
+        .strip_prefix("user.session=")
+        .expect("user.session cookie");
+
+    // Replaying the valid signature from `user.session` under `admin.session` must fail MAC verification.
+    let transplanted = format!("admin.session={raw_signed_val}");
+    let mut admin_res = TestClient::get("http://localhost/admin")
+        .add_header(COOKIE, transplanted, true)
+        .send(&service)
+        .await;
+    assert_eq!(admin_res.take_string().await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn without_signing_supports_self_authenticated_signed_cookie_store_without_double_mac() {
+    let store = saysion::SignedCookieStore::new([99_u8; 32]).unwrap();
+    let handler = SessionHandler::without_signing(store)
+        .cookie_name("app.session")
+        .save_unchanged(false)
+        .build()
+        .unwrap();
+
+    let service = Service::new(
+        Router::new()
+            .hoop(handler)
+            .push(Router::with_path("login").post(login))
+            .push(Router::with_path("me").get(whoami)),
+    );
+
+    let login_res = TestClient::post("http://localhost/login?user=alice")
+        .send(&service)
+        .await;
+    let cookie_pair = pair(&login_res);
+    // SignedCookieStore payloads start directly with `s1.` rather than a 44-byte outer HMAC prefix.
+    assert!(
+        cookie_pair.starts_with("app.session=s1."),
+        "unexpected double-signed cookie: {cookie_pair}"
+    );
+
+    let mut me_res = TestClient::get("http://localhost/me")
+        .add_header(COOKIE, cookie_pair, true)
+        .send(&service)
+        .await;
+    assert_eq!(me_res.take_string().await.unwrap(), "alice");
+}
