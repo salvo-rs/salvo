@@ -191,45 +191,170 @@ fn merge_contents(
     target
 }
 
-fn media_type_essence(media_type: &str) -> &str {
-    media_type.split(';').next().unwrap_or(media_type).trim()
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedMediaType {
+    type_: String,
+    subtype: String,
+    params: Vec<(String, String)>,
 }
 
-fn get_content_case_insensitive<'a>(
-    contents: &'a indexmap::IndexMap<String, crate::Content>,
-    essence: &str,
-) -> Option<&'a crate::Content> {
-    if let Some(exact) = contents.get(essence) {
-        return Some(exact);
-    }
-    contents
-        .iter()
-        .find(|(k, _)| media_type_essence(k).eq_ignore_ascii_case(essence))
-        .map(|(_, v)| v)
-}
-
-fn effective_content_for_media_type<'a>(
-    contents: &'a indexmap::IndexMap<String, crate::Content>,
-    media_type: &str,
-) -> Option<&'a crate::Content> {
-    if let Some(exact) = contents.get(media_type) {
-        return Some(exact);
-    }
-    let essence = media_type_essence(media_type);
-    if let Some(exact_essence) = get_content_case_insensitive(contents, essence) {
-        return Some(exact_essence);
-    }
-    if essence == "*/*" {
+fn parse_media_type(raw: &str) -> Option<ParsedMediaType> {
+    let (essence, rest) = match raw.split_once(';') {
+        Some((e, r)) => (e.trim(), r),
+        None => (raw.trim(), ""),
+    };
+    let (t, s) = essence.split_once('/')?;
+    let type_ = t.trim().to_ascii_lowercase();
+    let subtype = s.trim().to_ascii_lowercase();
+    if type_.is_empty() || subtype.is_empty() {
         return None;
     }
-    let (type_part, subtype_part) = essence.split_once('/')?;
-    if subtype_part != "*" {
-        let type_wildcard = format!("{type_part}/*");
-        if let Some(type_match) = get_content_case_insensitive(contents, &type_wildcard) {
-            return Some(type_match);
+
+    let mut params = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b';') {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let name_start = idx;
+        while idx < bytes.len() && bytes[idx] != b'=' && bytes[idx] != b';' {
+            idx += 1;
+        }
+        let name = rest[name_start..idx].trim().to_ascii_lowercase();
+        if idx >= bytes.len() || bytes[idx] != b'=' {
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let val = if idx < bytes.len() && bytes[idx] == b'"' {
+            idx += 1;
+            let mut unescaped = String::new();
+            while idx < bytes.len() {
+                let ch = rest[idx..].chars().next().expect("idx < len");
+                idx += ch.len_utf8();
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\' && idx < bytes.len() {
+                    let escaped = rest[idx..].chars().next().expect("idx < len");
+                    idx += escaped.len_utf8();
+                    unescaped.push(escaped);
+                } else {
+                    unescaped.push(ch);
+                }
+            }
+            while idx < bytes.len() && bytes[idx] != b';' {
+                idx += 1;
+            }
+            unescaped
+        } else {
+            let val_start = idx;
+            while idx < bytes.len() && bytes[idx] != b';' {
+                idx += 1;
+            }
+            rest[val_start..idx].trim().to_owned()
+        };
+        if !name.is_empty() {
+            let norm_val = if name == "charset" {
+                val.to_ascii_lowercase()
+            } else {
+                val
+            };
+            params.push((name, norm_val));
         }
     }
-    get_content_case_insensitive(contents, "*/*")
+    params.sort();
+    params.dedup();
+    Some(ParsedMediaType {
+        type_,
+        subtype,
+        params,
+    })
+}
+
+fn same_media_type(left: &str, right: &str) -> bool {
+    match (parse_media_type(left), parse_media_type(right)) {
+        (Some(l), Some(r)) => l == r,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
+}
+
+fn media_type_specificity(
+    candidate: &ParsedMediaType,
+    target: &ParsedMediaType,
+) -> Option<(u8, usize)> {
+    let tier = if candidate.type_ == target.type_ && candidate.subtype == target.subtype {
+        3
+    } else if candidate.type_ == target.type_ && candidate.subtype == "*" && target.subtype != "*" {
+        2
+    } else if candidate.type_ == "*"
+        && candidate.subtype == "*"
+        && !(target.type_ == "*" && target.subtype == "*")
+    {
+        1
+    } else {
+        return None;
+    };
+    if !candidate
+        .params
+        .iter()
+        .all(|param| target.params.binary_search(param).is_ok())
+    {
+        return None;
+    }
+    Some((tier, candidate.params.len()))
+}
+
+fn effective_content_for_media_type(
+    contents: &indexmap::IndexMap<String, crate::Content>,
+    media_type: &str,
+    components: Option<&crate::Components>,
+) -> Option<crate::Content> {
+    let Some(target) = parse_media_type(media_type) else {
+        return contents
+            .get(media_type)
+            .or_else(|| {
+                contents
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(media_type.trim()))
+                    .map(|(_, v)| v)
+            })
+            .cloned();
+    };
+    let mut best_rank: Option<(u8, usize)> = None;
+    let mut best_matches: Vec<&crate::Content> = Vec::new();
+    for (cand_key, cand_content) in contents {
+        let Some(cand) = parse_media_type(cand_key) else {
+            continue;
+        };
+        let Some(rank) = media_type_specificity(&cand, &target) else {
+            continue;
+        };
+        match best_rank {
+            None => {
+                best_rank = Some(rank);
+                best_matches.push(cand_content);
+            }
+            Some(curr) if rank > curr => {
+                best_rank = Some(rank);
+                best_matches.clear();
+                best_matches.push(cand_content);
+            }
+            Some(curr) if rank == curr => {
+                best_matches.push(cand_content);
+            }
+            Some(_) => {}
+        }
+    }
+    let mut iter = best_matches.into_iter();
+    let first = iter.next()?.clone();
+    Some(iter.fold(first, |acc, next| merge_contents(&acc, next, components)))
 }
 
 fn merge_content_maps(
@@ -239,21 +364,17 @@ fn merge_content_maps(
 ) -> indexmap::IndexMap<String, crate::Content> {
     let mut keys: Vec<String> = left.keys().cloned().collect();
     for key in right.keys() {
-        let rhs_essence = media_type_essence(key);
-        if !keys
-            .iter()
-            .any(|existing| media_type_essence(existing).eq_ignore_ascii_case(rhs_essence))
-        {
+        if !keys.iter().any(|existing| same_media_type(existing, key)) {
             keys.push(key.clone());
         }
     }
     let mut merged = indexmap::IndexMap::new();
     for key in keys {
-        let left_eff = effective_content_for_media_type(left, &key);
-        let right_eff = effective_content_for_media_type(right, &key);
+        let left_eff = effective_content_for_media_type(left, &key, components);
+        let right_eff = effective_content_for_media_type(right, &key, components);
         let content = match (left_eff, right_eff) {
-            (Some(l), Some(r)) => merge_contents(l, r, components),
-            (Some(only), None) | (None, Some(only)) => only.clone(),
+            (Some(l), Some(r)) => merge_contents(&l, &r, components),
+            (Some(only), None) | (None, Some(only)) => only,
             (None, None) => continue,
         };
         merged.insert(key, content);
@@ -268,27 +389,141 @@ fn make_header_optional(mut hdr: crate::Header) -> crate::Header {
     hdr
 }
 
+fn collapse_header_content(
+    content_map: &PropMap<String, crate::Content>,
+    components: Option<&crate::Components>,
+) -> Option<(String, crate::Content)> {
+    let mut iter = content_map.iter();
+    let (first_mt, first_c) = iter.next()?;
+    let mut merged_mt = first_mt.clone();
+    let mut merged_c = first_c.clone();
+    for (next_mt, next_c) in iter {
+        merged_mt = common_header_media_type(&merged_mt, next_mt);
+        merged_c = merge_contents(&merged_c, next_c, components);
+    }
+    Some((merged_mt, merged_c))
+}
+
+fn common_header_media_type(left: &str, right: &str) -> String {
+    if same_media_type(left, right) {
+        return left.to_owned();
+    }
+    if let (Some(l), Some(r)) = (parse_media_type(left), parse_media_type(right)) {
+        if l.type_ == r.type_ && l.subtype == r.subtype {
+            return format!("{}/{}", l.type_, l.subtype);
+        }
+        if l.type_ == r.type_ && l.type_ != "*" {
+            return format!("{}/*", l.type_);
+        }
+    }
+    "*/*".to_owned()
+}
+
+fn header_schema_as_content(hdr: &crate::Header) -> crate::Content {
+    let mut content = crate::Content {
+        schema: hdr.schema.clone(),
+        example: hdr.example.clone(),
+        examples: hdr.examples.clone(),
+        ..Default::default()
+    };
+    if !content.examples.is_empty() {
+        content.example = None;
+    }
+    content
+}
+
+fn merge_headers(
+    left_hdr: &crate::Header,
+    right_hdr: &crate::Header,
+    components: Option<&crate::Components>,
+) -> crate::Header {
+    if left_hdr == right_hdr {
+        return left_hdr.clone();
+    }
+    let mut l = left_hdr.clone();
+    l.required = if l.required == Some(true) && right_hdr.required == Some(true) {
+        Some(true)
+    } else {
+        None
+    };
+    if l.description.is_none() {
+        l.description.clone_from(&right_hdr.description);
+    }
+    if l.deprecated != right_hdr.deprecated {
+        l.deprecated = None;
+    }
+    for (ext_k, ext_v) in &right_hdr.extensions {
+        l.extensions
+            .entry(ext_k.clone())
+            .or_insert_with(|| ext_v.clone());
+    }
+
+    match (
+        collapse_header_content(&left_hdr.content, components),
+        collapse_header_content(&right_hdr.content, components),
+    ) {
+        (None, None) => {
+            l.schema = merge_content_schemas(l.schema.take(), right_hdr.schema.clone())
+                .or_else(|| Some(RefOr::Type(Schema::Object(Box::new(crate::Object::new())))));
+            for (name, example) in &right_hdr.examples {
+                l.examples
+                    .entry(name.clone())
+                    .or_insert_with(|| example.clone());
+            }
+            if !l.examples.is_empty() {
+                l.example = None;
+            } else if l.example.is_none() {
+                l.example.clone_from(&right_hdr.example);
+            }
+        }
+        (Some((l_mt, l_c)), Some((r_mt, r_c))) => {
+            let mt = common_header_media_type(&l_mt, &r_mt);
+            let merged_c = merge_contents(&l_c, &r_c, components);
+            l.schema = None;
+            l.style = None;
+            l.explode = None;
+            l.example = None;
+            l.examples.clear();
+            l.content.clear();
+            l.content.insert(mt, merged_c);
+        }
+        (Some((c_mt, c_val)), None) => {
+            let rhs_c = header_schema_as_content(right_hdr);
+            let mt = common_header_media_type(&c_mt, "text/plain");
+            let merged_c = merge_contents(&c_val, &rhs_c, components);
+            l.schema = None;
+            l.style = None;
+            l.explode = None;
+            l.example = None;
+            l.examples.clear();
+            l.content.clear();
+            l.content.insert(mt, merged_c);
+        }
+        (None, Some((c_mt, c_val))) => {
+            let lhs_c = header_schema_as_content(left_hdr);
+            let mt = common_header_media_type("text/plain", &c_mt);
+            let merged_c = merge_contents(&lhs_c, &c_val, components);
+            l.schema = None;
+            l.style = None;
+            l.explode = None;
+            l.example = None;
+            l.examples.clear();
+            l.content.clear();
+            l.content.insert(mt, merged_c);
+        }
+    }
+    l
+}
+
 fn merge_header_maps(
     left: &PropMap<String, crate::Header>,
     right: &PropMap<String, crate::Header>,
+    components: Option<&crate::Components>,
 ) -> PropMap<String, crate::Header> {
     let mut merged = PropMap::new();
     for (name, left_hdr) in left {
         if let Some((_, right_hdr)) = right.iter().find(|(rk, _)| rk.eq_ignore_ascii_case(name)) {
-            if left_hdr == right_hdr {
-                merged.insert(name.clone(), left_hdr.clone());
-            } else {
-                let mut l = left_hdr.clone();
-                l.required = if l.required == Some(true) && right_hdr.required == Some(true) {
-                    Some(true)
-                } else {
-                    None
-                };
-                if l.schema.is_some() || right_hdr.schema.is_some() {
-                    l.schema = merge_content_schemas(l.schema.take(), right_hdr.schema.clone());
-                }
-                merged.insert(name.clone(), l);
-            }
+            merged.insert(name.clone(), merge_headers(left_hdr, right_hdr, components));
         } else {
             merged.insert(name.clone(), make_header_optional(left_hdr.clone()));
         }
@@ -331,7 +566,8 @@ pub(crate) fn merge_into_response(
         }
         target_res.contents =
             merge_content_maps(&target_res.contents, &incoming_res.contents, components);
-        target_res.headers = merge_header_maps(&target_res.headers, &incoming_res.headers);
+        target_res.headers =
+            merge_header_maps(&target_res.headers, &incoming_res.headers, components);
         for (name, link) in incoming_res.links {
             target_res.links.entry(name).or_insert(link);
         }

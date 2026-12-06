@@ -78,6 +78,68 @@ impl EndpointOutRegister for ManualDefaultResponse {
     }
 }
 
+struct ProfileAResponse;
+
+impl Scribe for ProfileAResponse {
+    fn render(self, res: &mut Response) {
+        res.render("a");
+    }
+}
+
+impl EndpointOutRegister for ProfileAResponse {
+    fn register(components: &mut Components, operation: &mut Operation) {
+        let item_schema = ItemPayload::to_schema(components);
+        let hdr_schema = String::to_schema(components);
+        operation.merge_response(
+            components,
+            "200",
+            salvo_oapi::Response::new("Profile A")
+                .add_content(
+                    "application/json;profile=a",
+                    salvo_oapi::Content::new(item_schema),
+                )
+                .add_header(
+                    "X-Meta",
+                    salvo_oapi::Header::with_content(
+                        "application/json",
+                        salvo_oapi::Content::new(hdr_schema),
+                    ),
+                ),
+        );
+    }
+}
+
+struct ProfileBResponse;
+
+impl Scribe for ProfileBResponse {
+    fn render(self, res: &mut Response) {
+        res.render("b");
+    }
+}
+
+impl EndpointOutRegister for ProfileBResponse {
+    fn register(components: &mut Components, operation: &mut Operation) {
+        let str_schema = String::to_schema(components);
+        let int_schema = u64::to_schema(components);
+        operation.merge_response(
+            components,
+            "200",
+            salvo_oapi::Response::new("Profile B")
+                .add_content(
+                    "application/json;profile=b",
+                    salvo_oapi::Content::new(str_schema),
+                )
+                .add_header(
+                    "X-Meta",
+                    salvo_oapi::Header::with_content(
+                        "application/json",
+                        salvo_oapi::Content::new(int_schema),
+                    ),
+                ),
+        );
+    }
+}
+
 #[endpoint]
 async fn create_item(
     PathParam(org_id): PathParam<u64>,
@@ -241,6 +303,11 @@ async fn manual_default_in_tuple() -> (StatusCode, ManualDefaultResponse) {
     (StatusCode::ACCEPTED, ManualDefaultResponse("ok".into()))
 }
 
+#[endpoint]
+async fn parameterized_media_and_content_headers() -> Result<ProfileAResponse, ProfileBResponse> {
+    Ok(ProfileAResponse)
+}
+
 #[handler]
 async fn handler_destructure(
     PathParam(id): PathParam<u32>,
@@ -284,6 +351,7 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
                 .get(custom_default_in_tuple_or_plain),
         )
         .push(Router::with_path("/manual-default-tuple").get(manual_default_in_tuple))
+        .push(Router::with_path("/profiles").get(parameterized_media_and_content_headers))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
     #[cfg(feature = "rfc9457")]
     let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
@@ -607,6 +675,28 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert_eq!(
         manual_default_op["responses"]["default"]["content"]["text/plain"]["schema"]["type"],
         "string"
+    );
+
+    // Distinct parameterized media types (`profile=a` vs `profile=b`) remain separate entries,
+    // and content-based response headers (`Header::with_content`) merge both schemas via `anyOf`.
+    let profiles_op = &spec["paths"]["/profiles"]["get"];
+    assert_eq!(
+        profiles_op["responses"]["200"]["content"]["application/json;profile=a"]["schema"]["$ref"],
+        "#/components/schemas/endpoint_handler_parity.ItemPayload"
+    );
+    assert_eq!(
+        profiles_op["responses"]["200"]["content"]["application/json;profile=b"]["schema"]["type"],
+        "string"
+    );
+    let hdr_any_of = profiles_op["responses"]["200"]["headers"]["X-Meta"]["content"]
+        ["application/json"]["schema"]["anyOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hdr_any_of.len(), 2);
+    assert!(
+        profiles_op["responses"]["200"]["headers"]["X-Meta"]
+            .get("schema")
+            .is_none()
     );
 
     // Verify runtime behavior of destructured #[endpoint] and #[handler].
