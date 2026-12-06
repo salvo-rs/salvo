@@ -104,7 +104,8 @@ async fn cross_cookie_name_substitution_with_shared_secret_is_rejected() {
         .strip_prefix("user.session=")
         .expect("user.session cookie");
 
-    // Replaying the valid signature from `user.session` under `admin.session` must fail MAC verification.
+    // Replaying the valid signature from `user.session` under `admin.session` must fail MAC
+    // verification.
     let transplanted = format!("admin.session={raw_signed_val}");
     let mut admin_res = TestClient::get("http://localhost/admin")
         .add_header(COOKIE, transplanted, true)
