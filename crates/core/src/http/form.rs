@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use base64::engine::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::{Bytes, BytesMut};
-use futures_util::stream::{Stream, TryStreamExt};
+use futures_util::stream::{Stream, TryStream, TryStreamExt};
 use mime::Mime;
 use multimap::MultiMap;
-use multra::{Constraints, Field, Multipart};
+use multra::{Constraints, Field, Multipart, SizeLimit};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use tempfile::Builder;
@@ -170,11 +170,15 @@ impl FormData {
                 else {
                     return Err(ParseError::InvalidContentType);
                 };
-                let mut multipart = Multipart::with_constraints(
-                    body,
-                    boundary,
-                    Constraints::new().max_fields(limits.max_parts),
-                );
+                let size_limit = SizeLimit::new().whole_stream(u64::MAX).per_field(u64::MAX);
+                let constraints = Constraints::new().size_limit(size_limit);
+                let constraints = if limits.max_parts == usize::MAX {
+                    constraints.unlimited_fields()
+                } else {
+                    constraints.max_fields(limits.max_parts)
+                };
+                let mut multipart = Multipart::with_constraints(body, boundary, constraints)
+                    .map_err(|_| ParseError::InvalidContentType)?;
                 let mut files = 0;
                 while let Some(mut field) = multipart.next_field().await? {
                     if field.file_name().is_some() {
@@ -324,14 +328,24 @@ impl FilePart {
     /// calling `create` directly on an otherwise unbounded `Field`, a client can
     /// fill the temporary directory's disk (denial of service), so make sure the
     /// request body is bounded before the first read.
-    pub async fn create(field: &mut Field<'_>) -> Result<Self, ParseError> {
+    pub async fn create<S>(field: &mut Field<'_, S>) -> Result<Self, ParseError>
+    where
+        S: TryStream,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         Self::create_with_directory(field, temporary_directory).await
     }
 
-    async fn create_with_directory(
-        field: &mut Field<'_>,
+    async fn create_with_directory<S>(
+        field: &mut Field<'_, S>,
         create_directory: impl FnOnce() -> std::io::Result<tempfile::TempDir> + Send + 'static,
-    ) -> Result<Self, ParseError> {
+    ) -> Result<Self, ParseError>
+    where
+        S: TryStream,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let name = field.file_name().map(|s| {
             // Sanitize filename by removing invalid characters
             s.chars()
@@ -776,7 +790,7 @@ mod tests {
             Ok(Bytes::from_static(b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.txt\"\r\n\r\npartial")),
             Err(std::io::Error::other(limit_error)),
         ]);
-        let mut multipart = Multipart::new(stream, "b");
+        let mut multipart = Multipart::new(stream, "b").unwrap();
         let mut field = multipart.next_field().await.unwrap().unwrap();
         let error = FilePart::create_with_directory(&mut field, move || {
             Builder::new().tempdir_in(root_path)
@@ -877,7 +891,7 @@ mod tests {
             let stream = futures_util::stream::unfold(receiver, |mut receiver| async {
                 receiver.recv().await.map(|frame| (frame, receiver))
             });
-            let mut multipart = Multipart::new(stream, "boundary");
+            let mut multipart = Multipart::new(stream, "boundary").unwrap();
             let mut field = multipart.next_field().await.unwrap().unwrap();
             let mut create = Box::pin(FilePart::create_with_directory(&mut field, move || {
                 Builder::new().tempdir_in(root_path)
@@ -986,5 +1000,55 @@ mod tests {
         .expect("max_parts must reject the second part before waiting for its headers")
         .unwrap_err();
         assert!(matches!(err, ParseError::PayloadTooLarge));
+
+        let mut oversized_epilogue =
+            b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n--b--\r\n".to_vec();
+        oversized_epilogue.resize(oversized_epilogue.len() + 40 * 1024, b'e');
+        let err = FormData::read(
+            &headers,
+            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from(
+                oversized_epilogue,
+            ))]),
+            FormLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ParseError::PayloadTooLarge));
+    }
+
+    #[tokio::test]
+    async fn multipart_allows_uploads_above_multra_default_caps_when_request_max_size_permits() {
+        use http_body_util::StreamBody;
+
+        use crate::http::body::{Frame, ReqBody};
+        use crate::test::TestClient;
+
+        // Exceed both multra 2.0's standalone 8 MiB per-field cap and 16 MiB
+        // whole-stream cap while staying under the request's explicit max_size.
+        let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+        let file_chunks = 17usize;
+        let frames = std::iter::once(Bytes::from_static(
+            b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\n\r\n",
+        ))
+        .chain(std::iter::repeat_n(chunk, file_chunks))
+        .chain(std::iter::once(Bytes::from_static(b"\r\n--b--\r\n")))
+        .map(|bytes| Ok::<_, crate::BoxedError>(Frame::data(bytes)));
+
+        let body = ReqBody::Boxed {
+            inner: Box::pin(StreamBody::new(futures_util::stream::iter(frames))),
+            fuse_config: None,
+        };
+        let mut req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(body)
+            .build();
+        req.set_form_limits(FormLimits::new().max_parts(usize::MAX));
+
+        let form = req
+            .form_data_max_size(18 * 1024 * 1024)
+            .await
+            .expect("upload permitted by form_data_max_size must not hit multra default caps");
+        let uploaded = form.files.get("file").expect("uploaded file present");
+        assert_eq!(uploaded.size(), (file_chunks * 1024 * 1024) as u64);
     }
 }
