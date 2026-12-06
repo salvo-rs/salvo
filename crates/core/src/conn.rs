@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fuse::{ArcFusePolicy, FuseConfig};
 use crate::http::Version;
-use crate::service::HyperHandler;
+pub use crate::service::HyperHandler;
 
 mod admission;
 mod proto;
@@ -402,7 +402,7 @@ pub trait Coupler: Send {
     /// # Parameters
     ///
     /// - `stream`: The raw I/O stream to handle
-    /// - `handler`: The hyper handler that processes HTTP requests
+    /// - `handler`: The [`HyperHandler`] that processes HTTP requests
     /// - `builder`: Configuration for HTTP/1 and HTTP/2 behavior
     /// - `graceful_stop_token`: Optional token for graceful shutdown signaling
     ///
