@@ -45,9 +45,10 @@ publish = false
 [dependencies]
 renamed_framework = { package = "salvo_core", path = CORE_PATH, default-features = false, features = ["test"] }
 renamed_api = { package = "salvo-oapi", path = OAPI_PATH }
+renamed_craft = { package = "salvo-craft", path = CRAFT_PATH }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-'''.replace("CORE_PATH", json.dumps(str(root / "crates/core"))).replace("OAPI_PATH", json.dumps(str(root / "crates/oapi")))
+'''.replace("CORE_PATH", json.dumps(str(root / "crates/core"))).replace("OAPI_PATH", json.dumps(str(root / "crates/oapi"))).replace("CRAFT_PATH", json.dumps(str(root / "crates/craft")))
     (fixture / "Cargo.toml").write_text(manifest, encoding="utf-8")
     source = (root / ".github/fixtures/macro_contract.rs").read_text(encoding="utf-8")
     (fixture / "src/main.rs").write_text(source, encoding="utf-8")
@@ -89,18 +90,69 @@ serde_json = "1"
         else:
             raise AssertionError(f"semantic contract unexpectedly accepted {invalid}")
     cases = [
-        ('use renamed_framework::prelude::*; #[derive(serde::Deserialize, Extractible)] struct Bad { #[serde(flatten)] value: std::collections::HashMap<String,String> } fn main() {}', '`#[serde(flatten)]` is not supported'),
-        ('struct Generic<T>(T); #[renamed_api::endpoint] impl<T> Generic<T> { async fn run() {} } fn main() {}', 'does not support generic `impl` blocks'),
+        (
+            'use renamed_framework::prelude::*;\n#[derive(serde::Deserialize, Extractible)]\nstruct Bad {\n    #[serde(flatten)]\n    value: std::collections::HashMap<String, String>,\n}\nfn main() {}\n',
+            '`#[serde(flatten)]` is not supported',
+            5,
+        ),
+        (
+            'struct Generic<T>(T);\n#[renamed_api::endpoint]\nimpl<T> Generic<T> {\n    async fn run() {}\n}\nfn main() {}\n',
+            'does not support generic `impl` blocks',
+            3,
+        ),
+        (
+            '#[derive(Clone)]\nstruct Svc;\n#[renamed_craft::craft]\nimpl Svc {\n    #[craft(endpoint(status_codes(999)))]\n    pub async fn bad(&self) -> &\'static str { "no" }\n}\nfn main() {}\n',
+            'invalid HTTP status code `999`',
+            5,
+        ),
+        (
+            '#[derive(Clone)]\nstruct Svc;\n#[renamed_craft::craft]\nimpl Svc {\n    #[craft(handler)]\n    #[craft(endpoint)]\n    pub async fn dup(&self) -> &\'static str { "no" }\n}\nfn main() {}\n',
+            'duplicate `#[craft(...)]` attribute on method',
+            6,
+        ),
+        (
+            '#[derive(Clone)]\nstruct Svc;\n#[renamed_craft::craft]\nimpl Svc {\n    #[craft(handler(unexpected))]\n    pub async fn bad_args(&self) -> &\'static str { "no" }\n}\nfn main() {}\n',
+            '`#[craft(handler)]` does not accept arguments',
+            5,
+        ),
     ]
     try:
-        for index, (code, expected) in enumerate(cases):
+        for index, (code, expected, expected_line) in enumerate(cases):
             (fixture / "src/main.rs").write_text(code, encoding="utf-8")
-            result = subprocess.run(["cargo", "check", *common], cwd=root, text=True, capture_output=True)
-            (fixture / f"compile-fail-{index}.log").write_text(result.stderr, encoding="utf-8")
-            assert result.returncode and expected in result.stderr, result.stderr
+            result = subprocess.run(
+                ["cargo", "check", "--message-format=json", *common],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            (fixture / f"compile-fail-{index}.log").write_text(
+                result.stdout + "\n" + result.stderr,
+                encoding="utf-8",
+            )
+            assert result.returncode, f"case {index} unexpectedly compiled"
+            matched_span = False
+            rendered = []
+            for raw_line in result.stdout.splitlines():
+                if not raw_line.startswith("{"):
+                    continue
+                payload = json.loads(raw_line)
+                if payload.get("reason") != "compiler-message":
+                    continue
+                msg = payload["message"]
+                if msg.get("level") != "error":
+                    continue
+                rendered.append(msg.get("rendered", ""))
+                if expected in msg.get("message", "") or expected in msg.get("rendered", ""):
+                    for span in msg.get("spans", []):
+                        if span.get("file_name", "").endswith("main.rs") and span.get("line_start") == expected_line:
+                            matched_span = True
+            assert matched_span, (
+                f"case {index} missing diagnostic {expected!r} at line {expected_line}:\n"
+                + "\n".join(rendered)
+            )
     finally:
         (fixture / "src/main.rs").write_text(source, encoding="utf-8")
-    print(f"Renamed consumer, standard document constraints and two compile-fail diagnostics passed; evidence: {fixture}")
+    print(f"Renamed consumer, standard document constraints and {len(cases)} span-verified compile-fail diagnostics passed; evidence: {fixture}")
 
 
 if __name__ == "__main__":
