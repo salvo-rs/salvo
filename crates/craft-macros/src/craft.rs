@@ -1,11 +1,8 @@
-use std::sync::LazyLock;
-
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
-use regex::Regex;
-use syn::parse::Parser;
 use syn::{
     Attribute, FnArg, Generics, Ident, ImplItem, ImplItemFn, Item, Token, Type, parse_quote,
+    parse_quote_spanned,
 };
 
 use crate::utils::{cfg_attributes, oapi_crate, salvo_crate};
@@ -49,61 +46,110 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
     }
 }
 
-const REGEX_STR: &str = r#"(?s)#\s*\[\s*(::)?\s*([A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\s*craft\s*\(\s*(?P<name>handler|endpoint)\s*(?P<content>\(.*\))?\s*\)\s*\]"#;
+#[derive(Debug)]
+struct CraftMethodAttr {
+    is_endpoint: bool,
+    sub_span: Span,
+    attr: Attribute,
+    args: Option<TokenStream>,
+}
 
-/// Compiled once per process instead of per `#[craft]` method.
-static CRAFT_ATTR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(REGEX_STR).expect("regex compile should not fail"));
-
-fn take_method_macro(item_fn: &mut ImplItemFn) -> syn::Result<Option<Attribute>> {
-    let mut index: Option<usize> = None;
-    let mut new_attr: Option<Attribute> = None;
-    let re = &*CRAFT_ATTR_RE;
-    for (idx, attr) in &mut item_fn.attrs.iter().enumerate() {
-        if !(match attr.path().segments.last() {
-            Some(segment) => segment.ident == "craft",
-            None => false,
-        }) {
-            continue;
-        }
-        let attr_str = attr.to_token_stream().to_string().trim().to_owned();
-
-        if let Some(caps) = re.captures(&attr_str)
-            && let Some(name) = caps.name("name")
-        {
-            let name = name.as_str();
-            let content = caps
-                .name("content")
-                .map(|c| c.as_str().to_owned())
-                .unwrap_or_default();
-            let ts: TokenStream = match name {
-                "handler" => {
-                    format!("#[{}::{name}{content}]", salvo_crate().to_token_stream()).parse()?
-                }
-                "endpoint" => format!(
-                    "#[{}::oapi::{name}{content}]",
-                    oapi_crate().to_token_stream()
-                )
-                .parse()?,
-                _ => {
-                    unreachable!()
-                }
-            };
-            new_attr = Attribute::parse_outer.parse2(ts)?.into_iter().next();
-            index = Some(idx);
-            continue;
-        }
-
-        return Err(syn::Error::new_spanned(
-            item_fn,
+fn parse_craft_attr(attr: &Attribute) -> syn::Result<CraftMethodAttr> {
+    let invalid = || {
+        syn::Error::new_spanned(
+            attr,
             format!(
-                "The attribute macro `{attr_str}` on a method must be filled with sub-attributes, such as '#[craft(handler)]', '#[craft(endpoint)]', or '#[craft(endpoint(...))]'."
+                "The attribute macro `{}` on a method must be filled with sub-attributes, such as '#[craft(handler)]', '#[craft(endpoint)]', or '#[craft(endpoint(...))]'.",
+                attr.to_token_stream()
             ),
-        ));
+        )
+    };
+    let syn::Meta::List(list) = &attr.meta else {
+        return Err(invalid());
+    };
+    let (sub_ident, args) = list
+        .parse_args_with(|input: syn::parse::ParseStream| {
+            let sub_ident: Ident = input.parse()?;
+            let args = if input.is_empty() {
+                None
+            } else if input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in input);
+                if !input.is_empty() {
+                    return Err(input.error("unexpected tokens after sub-attribute arguments"));
+                }
+                Some(content.parse::<TokenStream>()?)
+            } else {
+                return Err(input.error("expected `(` or end of `#[craft(...)]` attribute"));
+            };
+            Ok((sub_ident, args))
+        })
+        .map_err(|_| invalid())?;
+
+    let sub_span = sub_ident.span();
+    let is_endpoint = if sub_ident == "handler" {
+        if let Some(tokens) = &args
+            && !tokens.is_empty()
+        {
+            return Err(syn::Error::new_spanned(
+                tokens,
+                "`#[craft(handler)]` does not accept arguments",
+            ));
+        }
+        false
+    } else if sub_ident == "endpoint" {
+        true
+    } else {
+        return Err(invalid());
+    };
+
+    let target_ident = Ident::new(if is_endpoint { "endpoint" } else { "handler" }, sub_span);
+    let expanded_attr: Attribute = if is_endpoint {
+        let oapi = oapi_crate();
+        match &args {
+            Some(tokens) => parse_quote_spanned!(sub_span=> #[#oapi::oapi::#target_ident(#tokens)]),
+            None => parse_quote_spanned!(sub_span=> #[#oapi::oapi::#target_ident]),
+        }
+    } else {
+        let salvo = salvo_crate();
+        match &args {
+            Some(tokens) => parse_quote_spanned!(sub_span=> #[#salvo::#target_ident(#tokens)]),
+            None => parse_quote_spanned!(sub_span=> #[#salvo::#target_ident]),
+        }
+    };
+
+    Ok(CraftMethodAttr {
+        is_endpoint,
+        sub_span,
+        attr: expanded_attr,
+        args,
+    })
+}
+
+fn take_method_macro(item_fn: &mut ImplItemFn) -> syn::Result<Option<CraftMethodAttr>> {
+    let mut index: Option<usize> = None;
+    let mut parsed: Option<CraftMethodAttr> = None;
+    for (idx, attr) in item_fn.attrs.iter().enumerate() {
+        if !attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "craft")
+        {
+            continue;
+        }
+        if index.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate `#[craft(...)]` attribute on method",
+            ));
+        }
+        parsed = Some(parse_craft_attr(attr)?);
+        index = Some(idx);
     }
     if let Some(index) = index {
         item_fn.attrs.remove(index);
-        return Ok(new_attr);
+        return Ok(parsed);
     }
     Ok(None)
 }
@@ -159,7 +205,7 @@ fn rewrite_method(
     self_ty: &Type,
     method: &mut ImplItemFn,
 ) -> syn::Result<Option<ImplItemFn>> {
-    let Some(macro_attr) = take_method_macro(method)? else {
+    let Some(craft_attr) = take_method_macro(method)? else {
         return Ok(None);
     };
     method.sig.asyncness = Some(Token![async](Span::call_site()));
@@ -211,23 +257,17 @@ fn rewrite_method(
             lifetime_name.push('_');
         }
         let lifetime = syn::Lifetime::new(&format!("'{lifetime_name}"), Span::mixed_site());
-        let is_endpoint = macro_attr
-            .path()
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "endpoint");
+        let is_endpoint = craft_attr.is_endpoint;
+        let sub_span = craft_attr.sub_span;
         let oapi = oapi_crate();
-        let endpoint_args = match &macro_attr.meta {
-            syn::Meta::List(list) => list.tokens.clone(),
-            _ => TokenStream::new(),
-        };
+        let endpoint_args = craft_attr.args.unwrap_or_default();
         // Expand extraction and metadata helpers as associated functions, where
         // the original service's type, const and lifetime parameters remain in scope.
         helper.attrs = attrs.clone();
         helper.attrs.push(if is_endpoint {
-            parse_quote!(#[#oapi::oapi::__private::__craft_endpoint(#dispatch, #creator, #lifetime, #method_name, (#impl_generics); #endpoint_args)])
+            parse_quote_spanned!(sub_span=> #[#oapi::oapi::__private::__craft_endpoint(#dispatch, #creator, #lifetime, #method_name, (#impl_generics); #endpoint_args)])
         } else {
-            parse_quote!(#[#salvo::macros::__craft_handler(#dispatch, #lifetime, (#impl_generics))])
+            parse_quote_spanned!(sub_span=> #[#salvo::macros::__craft_handler(#dispatch, #lifetime, (#impl_generics))])
         });
         let metadata_field = is_endpoint.then(|| quote!(creator: fn() -> #oapi::oapi::Endpoint,));
         let metadata_init = is_endpoint.then(|| {
@@ -343,6 +383,7 @@ fn rewrite_method(
         FnReceiver::Arc => quote!(self.__salvo_service.clone().#helper_name(#(#arguments),*).await),
     };
     method.block = parse_quote!({ #call });
+    let macro_attr = craft_attr.attr;
     let mut new_method: ImplItemFn = match style {
         FnReceiver::None => {
             method.attrs.push(macro_attr);
@@ -425,30 +466,62 @@ fn rewrite_method(
 
 #[cfg(test)]
 mod tests {
-    use regex::Regex;
+    use syn::parse::Parser;
     use syn::parse_quote;
 
-    use super::{FnReceiver, REGEX_STR};
+    use super::{FnReceiver, parse_craft_attr, take_method_macro};
 
     #[test]
     fn extract_attribute() {
-        let re = Regex::new(REGEX_STR).unwrap();
-
-        let texts = vec![
-            r###"#[:: craft(endpoint(responses((status_code = 400, description = "[(Wrong)] request parameters."))))]"###,
-            r###"#[ xx ::craft(handler())]"###,
-            r###"#[::xx::craft(endpoint(simple_text))] "###,
-            r###"#[craft(handler)]"###,
+        let valid_cases = [
+            (
+                r###"#[:: craft(endpoint(responses((status_code = 400, description = "[(Wrong)] request parameters."))))]"###,
+                true,
+                true,
+            ),
+            (r###"#[ xx ::craft(handler())]"###, false, true),
+            (r###"#[::xx::craft(endpoint(simple_text))]"###, true, true),
+            (r###"#[craft(handler)]"###, false, false),
+            (r###"#[craft(endpoint)]"###, true, false),
         ];
-        for text in texts {
-            for caps in re.captures_iter(text) {
-                println!(
-                    "name={}, content={:?}",
-                    caps.name("name").unwrap().as_str(),
-                    caps.name("content").map(|c| c.as_str().to_owned())
-                )
-            }
+        for (text, expected_endpoint, expected_has_args) in valid_cases {
+            let attr = syn::Attribute::parse_outer
+                .parse_str(text)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            let parsed = parse_craft_attr(&attr).unwrap();
+            assert_eq!(parsed.is_endpoint, expected_endpoint, "case: {text}");
+            assert_eq!(parsed.args.is_some(), expected_has_args, "case: {text}");
         }
+
+        for invalid in [
+            "#[craft]",
+            "#[craft = \"handler\"]",
+            "#[craft(unknown)]",
+            "#[craft(handler(unexpected))]",
+            "#[craft(endpoint(a) trailing)]",
+        ] {
+            let attr = syn::Attribute::parse_outer
+                .parse_str(invalid)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            assert!(
+                parse_craft_attr(&attr).is_err(),
+                "must reject invalid attribute: {invalid}"
+            );
+        }
+
+        let mut duplicate: syn::ImplItemFn = parse_quote! {
+            #[craft(handler)]
+            #[craft(endpoint)]
+            fn both(&self) {}
+        };
+        let err = take_method_macro(&mut duplicate).unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
     }
 
     #[test]
