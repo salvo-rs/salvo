@@ -736,6 +736,7 @@ dependencies = [
  "serde",
  "serde-xml-rs",
  "serde_json",
+ "smallvec",
  "sync_wrapper",
  "tempfile",
  "thiserror",
