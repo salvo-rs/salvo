@@ -161,7 +161,7 @@ async fn round_trip<C: Client + Clone>(client: C) {
             .send(&csrf_service)
             .await;
         let token = issued.take_string().await.unwrap();
-        let cookie = issued.cookie("salvo.csrf").unwrap();
+        let cookie = issued.cookie("__Host-salvo.csrf").unwrap();
         let cookie = format!("{}={}", cookie.name(), cookie.value());
         let encoded_token =
             percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC);

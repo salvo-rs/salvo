@@ -82,6 +82,7 @@ async fn token_save_failure_stops_initial_issuance_and_rotation() {
                         },
                         HeaderFinder::new("x-csrf-token"),
                     )
+                    .token_masking(false)
                     .rotation_policy(CsrfRotationPolicy::PerRequest),
                 )
                 .goal(Application(called.clone())),
@@ -118,6 +119,7 @@ async fn successful_token_save_still_exposes_the_saved_token() {
                         },
                         HeaderFinder::new("x-csrf-token"),
                     )
+                    .token_masking(false)
                     .rotation_policy(CsrfRotationPolicy::PerRequest),
                 )
                 .goal(Application(called.clone())),
@@ -162,15 +164,18 @@ async fn custom_unverified_store_still_rejects_invalid_or_obsolete_proofs() {
     let saves = Arc::new(AtomicUsize::new(0));
     let service = Service::new(
         Router::new()
-            .hoop(Csrf::new(
-                Cipher,
-                Store {
-                    current: Some(("old".into(), "stale-key-proof".into())),
-                    fail_save: false,
-                    saves: saves.clone(),
-                },
-                HeaderFinder::new("x-csrf-token"),
-            ))
+            .hoop(
+                Csrf::new(
+                    Cipher,
+                    Store {
+                        current: Some(("old".into(), "stale-key-proof".into())),
+                        fail_save: false,
+                        saves: saves.clone(),
+                    },
+                    HeaderFinder::new("x-csrf-token"),
+                )
+                .token_masking(false),
+            )
             .goal(Application(called.clone())),
     );
 
