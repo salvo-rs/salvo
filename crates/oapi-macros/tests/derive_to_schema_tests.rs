@@ -143,18 +143,18 @@ fn test_derive_to_schema_generics() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new()
         .push(Router::with_path("i32").post(use_i32))
         .push(Router::with_path("u64").post(use_u64))
         .push(Router::with_path("string").post(use_string));
 
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     let value = serde_json::to_value(&doc).unwrap();
     let schemas = value.pointer("/components/schemas").unwrap();
     assert_json_eq!(
@@ -307,15 +307,15 @@ fn test_derive_to_schema_enum() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new().push(Router::with_path("hello").post(hello));
 
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     println!("{}", doc.to_json().unwrap());
     let value = serde_json::to_value(&doc).unwrap();
     let schemas = value.pointer("/components/schemas").unwrap();
@@ -428,15 +428,15 @@ fn test_derive_to_schema_new_type_struct() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new().push(Router::with_path("new-type").post(new_type));
 
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     println!("{}", doc.to_json().unwrap());
     let value = serde_json::to_value(&doc).unwrap();
     let schemas = value.pointer("/components/schemas").unwrap();
@@ -607,14 +607,14 @@ fn test_issue_1342_flatten_default_generates_composed_default() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new().push(Router::with_path("users").post(create_user));
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     let value = serde_json::to_value(&doc).unwrap();
     let schema = value.pointer("/components/schemas/UserResponse").unwrap();
 
@@ -681,14 +681,14 @@ fn test_derive_to_schema_flatten_with_example() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new().push(Router::with_path("test").post(use_extended));
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     let value = serde_json::to_value(&doc).unwrap();
     let schemas = value.pointer("/components/schemas").unwrap();
 
@@ -746,14 +746,14 @@ fn test_derive_to_schema_flatten_with_examples() {
         format!("{body:?}")
     }
 
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new().push(Router::with_path("test").post(use_combined));
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
     let value = serde_json::to_value(&doc).unwrap();
     let schemas = value.pointer("/components/schemas").unwrap();
 

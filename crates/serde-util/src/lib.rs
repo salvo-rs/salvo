@@ -12,6 +12,7 @@ use syn::parse::Parser;
 use syn::{Attribute, Error};
 
 pub(crate) mod case;
+pub mod proc_macro_util;
 pub use case::RenameRule;
 
 #[inline]

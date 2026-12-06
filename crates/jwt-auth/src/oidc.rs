@@ -1152,16 +1152,15 @@ mod tests {
     fn refreshed_jwks_excludes_encryption_keys_and_removes_revoked_purposes() {
         let mut store = JwkSetStore::new(JwkSet { keys: vec![] }, CachePolicy::default(), Validation::new(Algorithm::HS256))
             .with_allow_symmetric_jwks(true);
-        let signing = json!({"kty":"oct", "kid":"signing", "alg":"HS256", "k":"c2VjcmV0", "use":"sig", "key_ops":["verify"]});
+        let mut signing = json!({"kty":"oct", "kid":"signing", "alg":"HS256", "k":"c2VjcmV0", "use":"sig", "key_ops":["verify"]});
         let encryption = json!({"kty":"oct", "kid":"encryption", "alg":"HS256", "k":"c2VjcmV0", "use":"enc", "key_ops":["encrypt"]});
-        store.update_fetch(JwkSetFetch { jwks: serde_json::from_value(json!({"keys":[signing.clone(), encryption]})).unwrap(),
+        store.update_fetch(JwkSetFetch { jwks: serde_json::from_value(json!({"keys":[&signing, encryption]})).unwrap(),
             cache_policy: Some(CachePolicy::default()), initial_age: Duration::ZERO, restrictions: CacheRestrictions::default() });
         assert!(store.get_key("signing").is_some());
         assert!(store.get_key("encryption").is_none());
-        let mut revoked = signing;
-        revoked["use"] = json!("enc");
-        revoked["key_ops"] = json!(["encrypt"]);
-        store.update_fetch(JwkSetFetch { jwks: serde_json::from_value(json!({"keys":[revoked]})).unwrap(),
+        signing["use"] = json!("enc");
+        signing["key_ops"] = json!(["encrypt"]);
+        store.update_fetch(JwkSetFetch { jwks: serde_json::from_value(json!({"keys":[signing]})).unwrap(),
             cache_policy: Some(CachePolicy::default()), initial_age: Duration::ZERO, restrictions: CacheRestrictions::default() });
         assert!(store.get_key("signing").is_none());
     }

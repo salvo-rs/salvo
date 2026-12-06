@@ -333,11 +333,7 @@ fn conditional_names_follow_the_successful_branches() {
     let map = json!({"type":"object","propertyNames":{"enum":["extra"]},"additionalProperties":{"type":"integer"}});
     cases.push(synthetic_case(
         "overlapping-any-of-annotations",
-        vec![
-            fixed.clone(),
-            json!({"anyOf":alternatives.clone()}),
-            map.clone(),
-        ],
+        vec![fixed.clone(), json!({"anyOf":&alternatives}), map.clone()],
         vec![
             json!({"id":"one","a":"yes","extra":2}),
             json!({"id":"one","b":true,"extra":2}),

@@ -54,7 +54,6 @@ pub use self::security::{SecurityRequirement, SecurityScheme};
 pub use self::server::{Server, ServerVariable, ServerVariables, Servers};
 pub use self::tag::Tag;
 pub use self::xml::{Xml, XmlNodeType};
-use crate::Endpoint;
 use crate::routing::{NormNode, OperationSlot};
 
 static PATH_PARAMETER_NAME_REGEX: LazyLock<Regex> =
@@ -73,6 +72,18 @@ pub type PropMap<K, V> = std::collections::BTreeMap<K, V>;
 /// The structure of the internal storage object properties.
 #[cfg(feature = "preserve-prop-order")]
 pub type PropMap<K, V> = indexmap::IndexMap<K, V>;
+
+#[inline]
+pub(crate) fn prop_map_remove<V>(map: &mut PropMap<String, V>, key: &str) -> Option<V> {
+    #[cfg(feature = "preserve-prop-order")]
+    {
+        map.shift_remove(key)
+    }
+    #[cfg(not(feature = "preserve-prop-order"))]
+    {
+        map.remove(key)
+    }
+}
 
 // A present JSON null is a value, distinct from an omitted annotation.
 fn deserialize_json_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
@@ -211,6 +222,14 @@ impl OpenApi {
             info,
             ..Default::default()
         }
+    }
+
+    /// Configure the [`Namer`](crate::naming::Namer) used to derive schema and operation names
+    /// when merging routers or registering components into this [`OpenApi`] document.
+    #[must_use]
+    pub fn namer(mut self, namer: impl crate::naming::Namer) -> Self {
+        self.components.set_namer(namer);
+        self
     }
 
     /// Set the OpenAPI Specification version used by this document.
@@ -730,11 +749,7 @@ impl OpenApi {
             })
             .collect::<Vec<_>>();
 
-        if let Some(creator) = node.handler_creator.or_else(|| {
-            node.handler_type_id
-                .as_ref()
-                .and_then(crate::EndpointRegistry::find)
-        }) {
+        if let Some(creator) = node.handler_creator {
             // `query` operations and `additionalOperations` were both added in OpenAPI 3.2.
             // Emitting either into a document that still declares 3.1 would make it invalid,
             // so drop the slot and tell the user how to opt in.
@@ -761,53 +776,12 @@ impl OpenApi {
             });
 
             if let Some(slot) = slot {
-                let Endpoint {
-                    mut operation,
-                    mut components,
-                } = creator();
-                operation.tags.extend(node.metadata.tags.iter().cloned());
-                if !node.metadata.securities.is_empty() {
-                    operation
-                        .securities
-                        .get_or_insert_default()
-                        .extend(node.metadata.securities.iter().cloned());
-                }
-                let not_exist_parameters = operation
-                    .parameters
-                    .iter_inline()
-                    .filter(|p| {
-                        p.parameter_in == ParameterIn::Path
-                            && !path_parameter_names.contains(&p.name)
-                    })
-                    .map(|p| &p.name)
-                    .collect::<Vec<_>>();
-                if !not_exist_parameters.is_empty() {
-                    tracing::warn!(parameters = ?not_exist_parameters, path, handler_name = node.handler_type_name, "information for not exist parameters");
-                }
-                #[cfg(debug_assertions)]
-                {
-                    let meta_not_exist_parameters = path_parameter_names
-                        .iter()
-                        .filter(|name| {
-                            !name.starts_with('*')
-                                && !operation.parameters.iter_inline().any(|parameter| {
-                                    parameter.name == **name
-                                        && parameter.parameter_in == ParameterIn::Path
-                                })
-                        })
-                        .collect::<Vec<_>>();
-
-                    if !meta_not_exist_parameters.is_empty() {
-                        tracing::warn!(parameters = ?meta_not_exist_parameters, path, handler_name = node.handler_type_name, "parameters information not provided");
-                    }
-                }
-                let path_item = self.paths.entry(path.clone()).or_default();
-                let occupied = match &slot {
+                let occupied = self.paths.get(&path).is_some_and(|path_item| match &slot {
                     OperationSlot::Standard(method) => path_item.operations.contains_key(method),
                     OperationSlot::Additional(method) => {
                         path_item.additional_operations.contains_key(method)
                     }
-                };
+                });
                 if occupied {
                     tracing::warn!(
                         "path `{}` already contains operation for method `{:?}`",
@@ -815,6 +789,44 @@ impl OpenApi {
                         slot
                     );
                 } else {
+                    let mut operation = creator(&mut self.components);
+                    operation.tags.extend(node.metadata.tags.iter().cloned());
+                    if !node.metadata.securities.is_empty() {
+                        operation
+                            .securities
+                            .get_or_insert_default()
+                            .extend(node.metadata.securities.iter().cloned());
+                    }
+                    let not_exist_parameters = operation
+                        .parameters
+                        .iter_inline()
+                        .filter(|p| {
+                            p.parameter_in == ParameterIn::Path
+                                && !path_parameter_names.contains(&p.name)
+                        })
+                        .map(|p| &p.name)
+                        .collect::<Vec<_>>();
+                    if !not_exist_parameters.is_empty() {
+                        tracing::warn!(parameters = ?not_exist_parameters, path, handler_name = node.handler_type_name, "information for not exist parameters");
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let meta_not_exist_parameters = path_parameter_names
+                            .iter()
+                            .filter(|name| {
+                                !name.starts_with('*')
+                                    && !operation.parameters.iter_inline().any(|parameter| {
+                                        parameter.name == **name
+                                            && parameter.parameter_in == ParameterIn::Path
+                                    })
+                            })
+                            .collect::<Vec<_>>();
+
+                        if !meta_not_exist_parameters.is_empty() {
+                            tracing::warn!(parameters = ?meta_not_exist_parameters, path, handler_name = node.handler_type_name, "parameters information not provided");
+                        }
+                    }
+                    let path_item = self.paths.entry(path.clone()).or_default();
                     match slot {
                         OperationSlot::Standard(method) => {
                             path_item.operations.insert(method, operation);
@@ -824,7 +836,6 @@ impl OpenApi {
                         }
                     }
                 }
-                self.components.append(&mut components);
             } else if node.method.is_none() {
                 // No method filter on this route: OpenAPI has no "any-method"
                 // operation slot, so attaching the same handler to GET/POST/PUT/PATCH
@@ -947,15 +958,14 @@ impl<'de> Deserialize<'de> for OpenApiVersion {
                 E: Error,
             {
                 let mut digits = v.split('.').map(|digit| digit.parse::<u32>());
-                let version = match (digits.next(), digits.next(), digits.next(), digits.next()) {
-                    (Some(Ok(3)), Some(Ok(minor)), Some(Ok(_)), None) => minor,
-                    _ => {
-                        let expected: &dyn Expected = &"3.1.x or 3.2.x";
-                        return Err(Error::invalid_value(
-                            serde::de::Unexpected::Str(&v),
-                            expected,
-                        ));
-                    }
+                let (Some(Ok(3)), Some(Ok(version)), Some(Ok(_)), None) =
+                    (digits.next(), digits.next(), digits.next(), digits.next())
+                else {
+                    let expected: &dyn Expected = &"3.1.x or 3.2.x";
+                    return Err(Error::invalid_value(
+                        serde::de::Unexpected::Str(&v),
+                        expected,
+                    ));
                 };
 
                 match version {
@@ -1762,7 +1772,7 @@ mod tests {
             (Method::GET, Method::POST),
             (Method::POST, Method::GET),
             (Method::GET, purge.clone()),
-            (purge.clone(), Method::GET),
+            (purge, Method::GET),
         ] {
             let same_node = Router::with_path("/conflict")
                 .filter(MethodFilter(first.clone()))
@@ -2156,9 +2166,6 @@ mod tests {
 
     #[test]
     fn test_openapi_schema_work_with_generics() {
-        // Reset global namer state to ensure deterministic test results
-        crate::naming::set_namer(crate::naming::FlexNamer::new());
-
         #[derive(Serialize, Deserialize, Clone, Debug, ToSchema)]
         #[salvo(schema(name = City))]
         pub(crate) struct CityDTO {

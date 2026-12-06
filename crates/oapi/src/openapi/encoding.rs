@@ -57,21 +57,21 @@ pub struct Encoding {
     ///
     /// [`Content::encoding`]: crate::openapi::Content::encoding
     #[serde(skip_serializing_if = "PropMap::is_empty", default)]
-    pub encoding: PropMap<String, Encoding>,
+    pub encoding: PropMap<String, Self>,
 
     /// Nested positional encoding, mirroring the [`Content::prefix_encoding`] field of the
     /// enclosing media type. Added in OpenAPI 3.2.
     ///
     /// [`Content::prefix_encoding`]: crate::openapi::Content::prefix_encoding
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub prefix_encoding: Vec<Encoding>,
+    pub prefix_encoding: Vec<Self>,
 
     /// Nested encoding applied to every remaining array item, mirroring the
     /// [`Content::item_encoding`] field of the enclosing media type. Added in OpenAPI 3.2.
     ///
     /// [`Content::item_encoding`]: crate::openapi::Content::item_encoding
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub item_encoding: Option<Box<Encoding>>,
+    pub item_encoding: Option<Box<Self>>,
 
     /// Optional extensions "x-something"
     #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]

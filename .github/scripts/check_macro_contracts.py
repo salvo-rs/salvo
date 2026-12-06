@@ -97,7 +97,7 @@ serde_json = "1"
         ),
         (
             'struct Generic<T>(T);\n#[renamed_api::endpoint]\nimpl<T> Generic<T> {\n    async fn run() {}\n}\nfn main() {}\n',
-            'does not support generic `impl` blocks',
+            'missing handle function',
             3,
         ),
         (
