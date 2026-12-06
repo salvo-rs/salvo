@@ -19,7 +19,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+base64 = { workspace = true }
+hmac = { workspace = true }
 saysion = { workspace = true }
+sha2 = { workspace = true }
 cookie = { workspace = true, features = ["percent-encode", "signed"] }
 salvo_core = { workspace = true, features = ["cookie"] }
 tracing = { workspace = true }

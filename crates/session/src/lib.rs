@@ -71,14 +71,14 @@
 use std::fmt::{self, Formatter};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose;
 use cookie::{Cookie, Key, KeyError, SameSite};
+use hmac::{Hmac, KeyInit, Mac};
 use salvo_core::http::SecureCookiePolicy;
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait};
-use saysion::base64::Engine as _;
-use saysion::base64::engine::general_purpose;
-use saysion::hmac::{Hmac, Mac};
-use saysion::sha2::Sha256;
 pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionStore};
+use sha2::Sha256;
 
 /// Key for store data in depot.
 pub const SESSION_KEY: &str = "::salvo::session";
