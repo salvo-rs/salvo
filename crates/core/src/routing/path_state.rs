@@ -2,8 +2,12 @@ use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
 
+use smallvec::SmallVec;
+
 use super::PathParams;
 use super::path_params::CapturedPath;
+
+type PathParts = SmallVec<[PathPart; 8]>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PathPart {
@@ -26,7 +30,7 @@ impl PathPart {
 #[derive(Clone)]
 pub struct PathState<'a> {
     path: Cow<'a, str>,
-    parts: Vec<PathPart>,
+    parts: PathParts,
     /// (row, col), row is the index of parts, col is the index of char in the part.
     pub(crate) cursor: (usize, usize),
     pub(crate) params: PathParams,
@@ -325,8 +329,8 @@ impl<'a> PathState<'a> {
     }
 }
 
-fn parse_path_parts(path: &str) -> (Vec<PathPart>, bool) {
-    let mut parts = Vec::new();
+fn parse_path_parts(path: &str) -> (PathParts, bool) {
+    let mut parts = PathParts::new();
     let mut valid_path = true;
     let end = path.trim_end_matches('/').len();
     let mut cursor = path.len() - path.trim_start_matches('/').len();
@@ -428,6 +432,16 @@ mod tests {
     fn constructors_make_path_ownership_explicit() {
         let borrowed = PathState::from_borrowed_path("plain");
         assert!(matches!(borrowed.path, Cow::Borrowed("plain")));
+        assert!(!borrowed.parts.spilled());
+
+        let eight = PathState::from_borrowed_path("/a/b/c/d/e/f/g/h");
+        assert_eq!(eight.parts_len(), 8);
+        assert!(!eight.parts.spilled());
+
+        let ten = PathState::from_borrowed_path("/a/b/c/d/e/f/g/h/i/j");
+        assert_eq!(ten.parts_len(), 10);
+        assert!(ten.parts.spilled());
+        assert_eq!(ten.all_rest().as_deref(), Some("a/b/c/d/e/f/g/h/i/j"));
 
         let owned = PathState::from_owned_path("plain".to_owned());
         assert!(matches!(owned.path, Cow::Owned(ref path) if path == "plain"));

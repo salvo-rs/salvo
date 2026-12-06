@@ -278,6 +278,7 @@ pub struct Csrf<C, S> {
     skipper: Box<dyn Skipper>,
     finders: Vec<Box<dyn CsrfTokenFinder>>,
     rotation_policy: CsrfRotationPolicy,
+    token_masking: bool,
 }
 
 impl<C, S> Debug for Csrf<C, S>
@@ -290,6 +291,7 @@ where
             .field("cipher", &self.cipher)
             .field("store", &self.store)
             .field("rotation_policy", &self.rotation_policy)
+            .field("token_masking", &self.token_masking)
             .finish()
     }
 }
@@ -305,6 +307,7 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
             skipper: Box::new(default_skipper),
             finders: vec![Box::new(finder)],
             rotation_policy: CsrfRotationPolicy::PerSession,
+            token_masking: false,
         }
     }
 
@@ -331,6 +334,19 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
     #[must_use]
     pub fn rotation_policy(mut self, policy: CsrfRotationPolicy) -> Self {
         self.rotation_policy = policy;
+        self
+    }
+
+    /// Enables or disables per-response one-time-pad masking on [`CsrfDepotExt::csrf_token`].
+    ///
+    /// When enabled, the stored session/cookie secret stays stable across browser tabs while
+    /// [`CsrfDepotExt::csrf_token`] exposes a freshly masked token (`m.<base64url>`) on every
+    /// response to mitigate BREACH compression side-channel attacks, and incoming unsafe
+    /// requests must submit a masked token matching the stored secret. Defaults to `false`.
+    #[inline]
+    #[must_use]
+    pub fn token_masking(mut self, enabled: bool) -> Self {
+        self.token_masking = enabled;
         self
     }
 
@@ -373,6 +389,67 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
         tracing::debug!("new csrf token generated");
         Ok(token)
     }
+
+    fn expose_token(&self, raw_token: String) -> String {
+        if self.token_masking {
+            mask_csrf_token(&self.cipher, &raw_token)
+        } else {
+            raw_token
+        }
+    }
+
+    fn verify_submitted_token(&self, submitted: &str, current_token: &str) -> bool {
+        if !self.token_masking {
+            return constant_time_eq(submitted.as_bytes(), current_token.as_bytes());
+        }
+        verify_masked_csrf_token(submitted, current_token)
+    }
+}
+
+const MASKED_TOKEN_PREFIX: &str = "m.";
+
+fn mask_csrf_token(cipher: &impl CsrfCipher, raw_token: &str) -> String {
+    use base64::Engine;
+
+    let raw = raw_token.as_bytes();
+    let pad = cipher.random_bytes(raw.len());
+    let mut combined = Vec::with_capacity(raw.len() * 2);
+    combined.extend_from_slice(&pad);
+    for (&r, &p) in raw.iter().zip(pad.iter()) {
+        combined.push(r ^ p);
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(combined);
+    format!("{MASKED_TOKEN_PREFIX}{encoded}")
+}
+
+fn verify_masked_csrf_token(submitted: &str, current_token: &str) -> bool {
+    use base64::Engine;
+
+    let Some(encoded) = submitted.strip_prefix(MASKED_TOKEN_PREFIX) else {
+        return false;
+    };
+    let raw = current_token.as_bytes();
+    let Some(combined_len) = raw.len().checked_mul(2) else {
+        return false;
+    };
+    let Some(expected_b64_len) = base64::encoded_len(combined_len, false) else {
+        return false;
+    };
+    if encoded.len() != expected_b64_len {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+        return false;
+    };
+    if decoded.len() != combined_len {
+        return false;
+    }
+    let (pad, masked) = decoded.split_at(raw.len());
+    let mut diff = 0u8;
+    for ((&p, &m), &expected) in pad.iter().zip(masked.iter()).zip(raw.iter()) {
+        diff |= (p ^ m) ^ expected;
+    }
+    diff == 0
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -404,7 +481,7 @@ impl<C: CsrfCipher, S: CsrfStore> Handler for Csrf<C, S> {
                         // `store.load_verified` already verified `(current_token, proof)` against
                         // the cipher; comparing tokens in constant time avoids running an
                         // expensive second cipher verification (such as bcrypt) on unsafe requests.
-                        if !constant_time_eq(token.as_bytes(), current_token.as_bytes()) {
+                        if !self.verify_submitted_token(&token, &current_token) {
                             tracing::debug!(
                                 "rejecting request due to invalid or expired csrf token"
                             );
@@ -432,7 +509,7 @@ impl<C: CsrfCipher, S: CsrfStore> Handler for Csrf<C, S> {
                 } else {
                     current_token
                 };
-                depot.insert(CSRF_TOKEN_KEY, token);
+                depot.insert(CSRF_TOKEN_KEY, self.expose_token(token));
                 ctrl.call_next(req, depot, res).await;
             }
             None => {
@@ -446,7 +523,7 @@ impl<C: CsrfCipher, S: CsrfStore> Handler for Csrf<C, S> {
                         ctrl.skip_rest();
                         return;
                     };
-                    depot.insert(CSRF_TOKEN_KEY, token);
+                    depot.insert(CSRF_TOKEN_KEY, self.expose_token(token));
                     ctrl.call_next(req, depot, res).await;
                 }
             }
@@ -1131,5 +1208,78 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "hmac-cipher")]
+    #[tokio::test]
+    async fn token_masking_randomizes_each_response_and_accepts_multiple_tabs() {
+        let csrf =
+            hmac_cookie_csrf([7u8; 32], HeaderFinder::new("x-csrf-token")).token_masking(true);
+        let router = Router::new().hoop(csrf).get(get_index).post(post_index);
+        let service = Service::new(router);
+
+        let mut first = TestClient::get("http://127.0.0.1:5801")
+            .send(&service)
+            .await;
+        assert_eq!(first.status_code, Some(StatusCode::OK));
+        let cookie_pair = first
+            .cookie("salvo.csrf")
+            .unwrap()
+            .to_string()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned();
+        let raw_secret = cookie_pair
+            .split_once('=')
+            .unwrap()
+            .1
+            .split_once('.')
+            .unwrap()
+            .0
+            .to_owned();
+        let masked_tab_1 = first.take_string().await.unwrap();
+        assert!(masked_tab_1.starts_with("m."));
+        assert_ne!(masked_tab_1, raw_secret);
+
+        let mut second = TestClient::get("http://127.0.0.1:5801")
+            .add_header("cookie", &cookie_pair, true)
+            .send(&service)
+            .await;
+        assert_eq!(second.status_code, Some(StatusCode::OK));
+        let masked_tab_2 = second.take_string().await.unwrap();
+        assert!(masked_tab_2.starts_with("m."));
+        assert_ne!(
+            masked_tab_1, masked_tab_2,
+            "each response must use a fresh pad"
+        );
+
+        // Both masked tokens remain valid under PerSession rotation.
+        for masked in [&masked_tab_1, &masked_tab_2] {
+            let res = TestClient::post("http://127.0.0.1:5801")
+                .add_header("cookie", &cookie_pair, true)
+                .add_header("x-csrf-token", masked, true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+        }
+
+        // Unmasked raw token and tampered masked token are rejected when masking is active.
+        let unmasked = TestClient::post("http://127.0.0.1:5801")
+            .add_header("cookie", &cookie_pair, true)
+            .add_header("x-csrf-token", &raw_secret, true)
+            .send(&service)
+            .await;
+        assert_eq!(unmasked.status_code, Some(StatusCode::FORBIDDEN));
+
+        let mut tampered = masked_tab_1.into_bytes();
+        let last = tampered.last_mut().unwrap();
+        *last = if *last == b'A' { b'B' } else { b'A' };
+        let tampered_res = TestClient::post("http://127.0.0.1:5801")
+            .add_header("cookie", &cookie_pair, true)
+            .add_header("x-csrf-token", String::from_utf8(tampered).unwrap(), true)
+            .send(&service)
+            .await;
+        assert_eq!(tampered_res.status_code, Some(StatusCode::FORBIDDEN));
     }
 }

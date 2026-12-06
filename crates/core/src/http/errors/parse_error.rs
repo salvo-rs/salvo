@@ -106,14 +106,9 @@ impl From<multra::Error> for ParseError {
         let mut source: &(dyn std::error::Error + 'static) = &error;
         loop {
             if source.is::<http_body_util::LengthLimitError>()
-                || matches!(
-                    source.downcast_ref::<multra::Error>(),
-                    Some(
-                        multra::Error::FieldSizeExceeded { .. }
-                            | multra::Error::StreamSizeExceeded { .. }
-                            | multra::Error::HeadersSizeExceeded { .. }
-                    )
-                )
+                || source
+                    .downcast_ref::<multra::Error>()
+                    .is_some_and(multra::Error::is_limit_exceeded)
             {
                 return Self::PayloadTooLarge;
             }
@@ -165,7 +160,11 @@ mod tests {
                 field_name: None,
             },
             multra::Error::StreamSizeExceeded { limit: 1 },
+            multra::Error::PreambleSizeExceeded { limit: 1 },
+            multra::Error::EpilogueSizeExceeded { limit: 1 },
             multra::Error::HeadersSizeExceeded { limit: 1 },
+            multra::Error::BoundaryPaddingSizeExceeded { limit: 1 },
+            multra::Error::FieldCountExceeded { limit: 1 },
         ] {
             assert!(matches!(
                 ParseError::from(error),

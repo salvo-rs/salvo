@@ -71,21 +71,37 @@
 use std::fmt::{self, Formatter};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose;
 use cookie::{Cookie, Key, KeyError, SameSite};
+use hmac::{Hmac, KeyInit, Mac};
 use salvo_core::http::SecureCookiePolicy;
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait};
-use saysion::base64::Engine as _;
-use saysion::base64::engine::general_purpose;
-use saysion::hmac::{Hmac, Mac};
-use saysion::sha2::Sha256;
-pub use saysion::{CookieStore, MemoryStore, Session, SessionStore};
+pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionStore};
+use sha2::Sha256;
 
 /// Key for store data in depot.
 pub const SESSION_KEY: &str = "::salvo::session";
 const REPLACED_SESSIONS_KEY: &str = "::salvo::session::replaced";
 const BASE64_DIGEST_LEN: usize = 44;
+const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
 const MAX_SIGNATURE_CHECKS: usize = 32;
 const MAX_STORE_LOADS: usize = 4;
+
+#[derive(Clone)]
+struct CookieSigning {
+    hmac: Hmac<Sha256>,
+    fallback_hmacs: Vec<Hmac<Sha256>>,
+}
+
+fn primed_cookie_hmac(signing_key: &[u8], cookie_name: &str) -> Result<Hmac<Sha256>, Error> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(signing_key)
+        .map_err(|_| Error::Other("invalid key length".into()))?;
+    mac.update(COOKIE_MAC_DOMAIN);
+    mac.update(&(cookie_name.len() as u64).to_le_bytes());
+    mac.update(cookie_name.as_bytes());
+    Ok(mac)
+}
 
 /// Trait for `Depot` to get and set session.
 pub trait SessionDepotExt {
@@ -157,7 +173,7 @@ pub struct HandlerBuilder<S> {
     store_error_policy: StoreErrorPolicy,
     same_site_policy: SameSite,
     secure_cookie_policy: SecureCookiePolicy,
-    key: Key,
+    key: Option<Key>,
     fallback_keys: Vec<Key>,
 }
 impl<S> fmt::Debug for HandlerBuilder<S>
@@ -229,9 +245,40 @@ where
             same_site_policy: SameSite::Lax,
             secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
             session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
-            key,
+            key: Some(key),
             fallback_keys: vec![],
         })
+    }
+
+    /// Creates a `HandlerBuilder` without an outer middleware HMAC layer.
+    ///
+    /// Use this when `store` already authenticates (and optionally encrypts)
+    /// its own cookie payload — such as `saysion::SignedCookieStore` or
+    /// `saysion::EncryptedCookieStore` — or uses high-entropy server-side
+    /// session tokens, avoiding redundant double-HMAC signing and Base64
+    /// size overhead.
+    ///
+    /// # Security Warning
+    ///
+    /// Never pass an unauthenticated client-side codec such as [`CookieStore`]
+    /// to `without_signing`; clients would be able to forge arbitrary session
+    /// contents.
+    #[inline]
+    #[must_use]
+    pub fn without_signing(store: S) -> Self {
+        Self {
+            store,
+            save_unchanged: true,
+            store_error_policy: StoreErrorPolicy::default(),
+            cookie_path: "/".into(),
+            cookie_name: "salvo.session.id".into(),
+            cookie_domain: None,
+            same_site_policy: SameSite::Lax,
+            secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
+            session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
+            key: None,
+            fallback_keys: vec![],
+        }
     }
 
     /// Sets backend failure handling. Defaults to [`StoreErrorPolicy::FailClosed`].
@@ -363,13 +410,20 @@ where
             key,
             fallback_keys,
         } = self;
-        let hmac = Hmac::<Sha256>::new_from_slice(key.signing())
-            .map_err(|_| Error::Other("invalid key length".into()))?;
-        let fallback_hmacs = fallback_keys
-            .iter()
-            .map(|key| Hmac::<Sha256>::new_from_slice(key.signing()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error::Other("invalid key length".into()))?;
+        let signing = match key {
+            Some(key) => {
+                let hmac = primed_cookie_hmac(key.signing(), &cookie_name)?;
+                let fallback_hmacs = fallback_keys
+                    .iter()
+                    .map(|key| primed_cookie_hmac(key.signing(), &cookie_name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(CookieSigning {
+                    hmac,
+                    fallback_hmacs,
+                })
+            }
+            None => None,
+        };
         Ok(SessionHandler {
             store,
             save_unchanged,
@@ -380,8 +434,7 @@ where
             session_ttl,
             same_site_policy,
             secure_cookie_policy,
-            hmac,
-            fallback_hmacs,
+            signing,
         })
     }
 }
@@ -397,8 +450,7 @@ pub struct SessionHandler<S> {
     store_error_policy: StoreErrorPolicy,
     same_site_policy: SameSite,
     secure_cookie_policy: SecureCookiePolicy,
-    hmac: Hmac<Sha256>,
-    fallback_hmacs: Vec<Hmac<Sha256>>,
+    signing: Option<CookieSigning>,
 }
 impl<S> fmt::Debug for SessionHandler<S>
 where
@@ -448,13 +500,13 @@ where
         let loaded_id = loaded.as_ref().map(|session| session.id().to_owned());
         let is_new = loaded.is_none();
         let mut session = loaded.unwrap_or_default();
+        let mut ttl_renewed_existing = false;
         if let Some(ttl) = self.session_ttl {
             session.expire_in(ttl);
-            if is_new {
-                // The default expiry is the initial state of this fresh, unshared session.
-                // Downstream data or expiry changes must still trigger a save.
-                session.reset_data_changed();
-            }
+            ttl_renewed_existing = !is_new;
+            // Reset change tracking after applying the middleware's baseline TTL so
+            // `session.data_changed()` tracks downstream handler mutations only.
+            session.reset_data_changed();
         }
 
         depot.insert(SESSION_KEY, session);
@@ -499,8 +551,12 @@ where
             let secure_cookie =
                 self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
             res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
-        } else if self.save_unchanged || session.data_changed() {
+        } else if self.save_unchanged || ttl_renewed_existing || session.data_changed() {
             let active_id = session.id().to_owned();
+            let passive_renewal_only = !is_new
+                && !session.data_changed()
+                && replaced_sessions.is_empty()
+                && loaded_id.as_deref() == Some(active_id.as_str());
             match self.store.store_session(session).await {
                 Ok(cookie_value) => {
                     if !self
@@ -521,6 +577,12 @@ where
                         let cookie = self.build_cookie(secure_cookie, cookie_value);
                         res.add_cookie(cookie);
                     }
+                }
+                Err(e) if passive_renewal_only && e.downcast_ref::<SessionConflict>().is_some() => {
+                    tracing::debug!(
+                        error = ?e,
+                        "skipping passive renewal of concurrently removed or rotated session"
+                    );
                 }
                 Err(e) => {
                     tracing::error!(error = ?e, "store session error");
@@ -548,13 +610,37 @@ where
     S: SessionStore + Send + Sync + 'static,
 {
     /// Creates a new `HandlerBuilder`.
+    #[must_use]
     pub fn builder(store: S, secret: &[u8]) -> HandlerBuilder<S> {
         HandlerBuilder::new(store, secret)
+    }
+
+    /// Creates a `HandlerBuilder` without an outer middleware HMAC signature.
+    ///
+    /// See [`HandlerBuilder::without_signing`] for security requirements.
+    #[must_use]
+    pub fn without_signing(store: S) -> HandlerBuilder<S> {
+        HandlerBuilder::without_signing(store)
     }
     #[inline]
     async fn load(&self, cookie_value: Option<String>) -> saysion::Result<Option<Session>> {
         let session = match cookie_value {
-            Some(cookie_value) => self.store.load_session(cookie_value).await?,
+            Some(cookie_value) => match self.store.load_session(cookie_value).await {
+                Ok(session) => session,
+                Err(error)
+                    if error
+                        .downcast_ref::<saysion::base64::DecodeError>()
+                        .is_some()
+                        || error.downcast_ref::<SessionConflict>().is_some() =>
+                {
+                    tracing::debug!(
+                        error = ?error,
+                        "ignoring unrecognized or conflicted session cookie value"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            },
             None => None,
         };
 
@@ -667,12 +753,12 @@ where
         res.render(salvo_core::http::StatusError::service_unavailable());
         ctrl.skip_rest();
     }
-    // the following is reused verbatim from
-    // https://github.com/SergioBenitez/cookie-rs/blob/master/src/secure/signed.rs#L51-L66
-    /// Given a signed value `str` where the signature is prepended to `value`,
-    /// verifies the signed value and returns it. If there's a problem, returns
-    /// an `Err` with a string describing the issue.
+    /// Verifies the cookie value's domain-separated, cookie-name-bound HMAC
+    /// signature (or passes through directly when outer signing is disabled).
     fn verify_signature(&self, cookie_value: &str) -> Result<String, Error> {
+        let Some(signing) = &self.signing else {
+            return Ok(cookie_value.to_owned());
+        };
         // Split [MAC | original-value] into its two parts.
         //
         // The digest prefix is always ASCII base64; if the cookie value's
@@ -687,14 +773,14 @@ where
             .decode(digest_str)
             .map_err(|_| Error::Other("bad base64 digest".into()))?;
 
-        // Perform the verification.
-        let mut hmac = self.hmac.clone();
+        // Perform verification against the pre-primed cookie-name-bound HMAC.
+        let mut hmac = signing.hmac.clone();
         hmac.update(value.as_bytes());
         if hmac.verify_slice(&digest).is_ok() {
             return Ok(value.to_owned());
         }
-        for hmac in &self.fallback_hmacs {
-            let mut hmac = hmac.clone();
+        for fallback in &signing.fallback_hmacs {
+            let mut hmac = fallback.clone();
             hmac.update(value.as_bytes());
             if hmac.verify_slice(&digest).is_ok() {
                 return Ok(value.to_owned());
@@ -736,12 +822,13 @@ where
 
         cookie
     }
-    // The following is reused verbatim from
-    // https://github.com/SergioBenitez/cookie-rs/blob/master/src/secure/signed.rs#L37-46
-    /// signs the cookie's value providing integrity and authenticity.
+    /// Signs the cookie's value with the cookie-name-bound HMAC when outer
+    /// signing is enabled.
     fn sign_cookie(&self, cookie: &mut Cookie<'_>) {
-        // Compute HMAC-SHA256 of the cookie's value.
-        let mut mac = self.hmac.clone();
+        let Some(signing) = &self.signing else {
+            return;
+        };
+        let mut mac = signing.hmac.clone();
         mac.update(cookie.value().as_bytes());
 
         // Cookie's new value is [MAC | original-value].
@@ -1811,5 +1898,139 @@ mod tests {
                 "save_unchanged={save_unchanged}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_revocation_during_readonly_request_preserves_response_under_fail_closed() {
+        struct ConcurrentRevokeDashboard {
+            store: MemoryStore,
+            raw_cookie: String,
+        }
+
+        #[async_trait]
+        impl Handler for ConcurrentRevokeDashboard {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                // Simulate another tab completing logout while this read-only request
+                // (whose sliding TTL was bumped by middleware) is in flight.
+                let loaded_elsewhere = self
+                    .store
+                    .load_session(self.raw_cookie.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                self.store.destroy_session(loaded_elsewhere).await.unwrap();
+
+                let user: String = depot.session().unwrap().get("user").unwrap();
+                res.render(format!("dashboard:{user}"));
+            }
+        }
+
+        let store = MemoryStore::new();
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let handler = SessionHandler::builder(store.clone(), secret)
+            .store_error_policy(StoreErrorPolicy::FailClosed)
+            .build()
+            .unwrap();
+
+        let mut alice = Session::new();
+        alice.insert("user", "alice").unwrap();
+        let alice_raw = store.store_session(alice).await.unwrap().unwrap();
+        let alice_cookie = handler.build_cookie(false, alice_raw.clone());
+
+        let service = Service::new(Router::new().hoop(handler).get(ConcurrentRevokeDashboard {
+            store: store.clone(),
+            raw_cookie: alice_raw.clone(),
+        }));
+
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!("{}={}", alice_cookie.name(), alice_cookie.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "dashboard:alice");
+        assert!(!res.headers().contains_key(SET_COOKIE));
+        assert!(
+            store.load_session(alice_raw).await.unwrap().is_none(),
+            "revoked session must not be resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn incompatible_signed_cookie_format_falls_back_cleanly_under_fail_closed() {
+        #[handler]
+        async fn whoami(depot: &mut Depot) -> String {
+            depot
+                .session()
+                .and_then(|s| s.get::<String>("user"))
+                .unwrap_or_else(|| "anonymous".to_owned())
+        }
+
+        let secret = b"secretabsecretabsecretabsecretabsecretabsecretabsecretabsecretab";
+        let legacy_cookie_handler = SessionHandler::builder(CookieStore::new(), secret)
+            .save_unchanged(false)
+            .build()
+            .unwrap();
+        let mut legacy_session = Session::new();
+        legacy_session.insert("user", "legacy").unwrap();
+        let legacy_raw = CookieStore::new()
+            .store_session(legacy_session)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_signed = legacy_cookie_handler.build_cookie(false, legacy_raw);
+
+        let memory_store = MemoryStore::new();
+        let mut alice = Session::new();
+        alice.insert("user", "alice").unwrap();
+        let alice_raw = memory_store.store_session(alice).await.unwrap().unwrap();
+
+        let server_handler = SessionHandler::builder(memory_store, secret)
+            .save_unchanged(false)
+            .store_error_policy(StoreErrorPolicy::FailClosed)
+            .build()
+            .unwrap();
+        let alice_signed = server_handler.build_cookie(false, alice_raw);
+        let service = Service::new(Router::new().hoop(server_handler).get(whoami));
+
+        // 1. Standalone legacy CookieStore token degrades to anonymous instead of HTTP 503.
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!("{}={}", legacy_signed.name(), legacy_signed.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "anonymous");
+
+        // 2. Shadowing legacy CookieStore token does not block a valid server session cookie.
+        let mut res = TestClient::get("http://localhost/")
+            .add_header(
+                COOKIE,
+                format!(
+                    "{}={}; {}={}",
+                    legacy_signed.name(),
+                    legacy_signed.value(),
+                    alice_signed.name(),
+                    alice_signed.value()
+                ),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "alice");
     }
 }

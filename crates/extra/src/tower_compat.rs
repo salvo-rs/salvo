@@ -29,7 +29,8 @@ use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
 use std::io::Error as IoError;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use futures_util::future::{BoxFuture, FutureExt, ready};
@@ -259,9 +260,11 @@ impl Service<hyper::Request<ReqBody>> for FlowCtrlService {
     }
 }
 
+const DEFAULT_BUFFER_SIZE: usize = 32;
+
 /// Trait for tower layer compat.
 pub trait TowerLayerCompat {
-    /// Converts a tower layer to a salvo handler.
+    /// Converts a tower layer to a salvo handler using the default buffer size (32).
     ///
     /// The layer may call its inner Salvo flow once. Downstream handlers run
     /// in the owning request task; if the layer returns early or is cancelled,
@@ -277,19 +280,134 @@ pub trait TowerLayerCompat {
         <Self::Service as Service<hyper::Request<QB>>>::Future: Send,
         <Self::Service as Service<hyper::Request<QB>>>::Error: StdError + Send + Sync,
     {
-        TowerLayerHandler(Buffer::new(self.layer(FlowCtrlService), 32))
+        self.compat_with_capacity(DEFAULT_BUFFER_SIZE)
+    }
+
+    /// Converts a tower layer to a salvo handler with a custom [`Buffer`] channel capacity.
+    ///
+    /// A `buffer_size` of `0` is clamped to `1`.
+    fn compat_with_capacity<QB>(self, buffer_size: usize) -> TowerLayerHandler<Self::Service, QB>
+    where
+        QB: TryFrom<ReqBody> + Body + Send + Sync + 'static,
+        <QB as TryFrom<ReqBody>>::Error: StdError + Send + Sync + 'static,
+        Self: Layer<FlowCtrlService> + Sized,
+        Self::Service: tower::Service<hyper::Request<QB>> + Sync + Send + 'static,
+        <Self::Service as Service<hyper::Request<QB>>>::Future: Send,
+        <Self::Service as Service<hyper::Request<QB>>>::Error: StdError + Send + Sync,
+    {
+        let buffer_size = buffer_size.max(1);
+        TowerLayerHandler {
+            shards: vec![RwLock::new(BufferSlot {
+                generation: 0,
+                buffer: Buffer::new(self.layer(FlowCtrlService), buffer_size),
+            })],
+            next_shard: AtomicUsize::new(0),
+            buffer_size,
+            factory: None,
+        }
+    }
+
+    /// Converts a cloneable tower layer into a sharded, self-healing salvo handler.
+    ///
+    /// Creates `shards` independent [`Buffer`] workers (each with capacity `buffer_size`,
+    /// both clamped to at least `1`) to distribute contention across concurrent requests,
+    /// and automatically respawns a shard's worker from `self.clone()` if an inner
+    /// `poll_ready` error terminates that [`Buffer`] worker.
+    fn compat_sharded<QB>(
+        self,
+        shards: usize,
+        buffer_size: usize,
+    ) -> TowerLayerHandler<Self::Service, QB>
+    where
+        QB: TryFrom<ReqBody> + Body + Send + Sync + 'static,
+        <QB as TryFrom<ReqBody>>::Error: StdError + Send + Sync + 'static,
+        Self: Layer<FlowCtrlService> + Clone + Send + Sync + Sized + 'static,
+        Self::Service: tower::Service<hyper::Request<QB>> + Sync + Send + 'static,
+        <Self::Service as Service<hyper::Request<QB>>>::Future: Send,
+        <Self::Service as Service<hyper::Request<QB>>>::Error: StdError + Send + Sync,
+    {
+        let shards_count = shards.max(1);
+        let buffer_size = buffer_size.max(1);
+        let mut slots = Vec::with_capacity(shards_count);
+        for _ in 0..shards_count {
+            slots.push(RwLock::new(BufferSlot {
+                generation: 0,
+                buffer: Buffer::new(self.clone().layer(FlowCtrlService), buffer_size),
+            }));
+        }
+        TowerLayerHandler {
+            shards: slots,
+            next_shard: AtomicUsize::new(0),
+            buffer_size,
+            factory: Some(Box::new(move |cap| {
+                Buffer::new(self.clone().layer(FlowCtrlService), cap)
+            })),
+        }
     }
 }
 
 impl<T> TowerLayerCompat for T where T: Layer<FlowCtrlService> + Send + Sync + Sized + 'static {}
 
+struct BufferSlot<Svc: Service<hyper::Request<QB>>, QB> {
+    generation: u64,
+    buffer: Buffer<hyper::Request<QB>, Svc::Future>,
+}
+
+type BufferFactory<Svc, QB> = Box<
+    dyn Fn(usize) -> Buffer<hyper::Request<QB>, <Svc as Service<hyper::Request<QB>>>::Future>
+        + Send
+        + Sync,
+>;
+
 /// Tower service compat handler.
-pub struct TowerLayerHandler<Svc: Service<hyper::Request<QB>>, QB>(
-    Buffer<hyper::Request<QB>, Svc::Future>,
-);
+pub struct TowerLayerHandler<Svc: Service<hyper::Request<QB>>, QB> {
+    shards: Vec<RwLock<BufferSlot<Svc, QB>>>,
+    next_shard: AtomicUsize,
+    buffer_size: usize,
+    factory: Option<BufferFactory<Svc, QB>>,
+}
 impl<Svc: Service<hyper::Request<QB>>, QB> Debug for TowerLayerHandler<Svc, QB> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TowerLayerHandler").finish()
+        f.debug_struct("TowerLayerHandler")
+            .field("shards", &self.shards.len())
+            .field("buffer_size", &self.buffer_size)
+            .field("self_healing", &self.factory.is_some())
+            .finish()
+    }
+}
+
+impl<Svc, QB> TowerLayerHandler<Svc, QB>
+where
+    QB: Send + 'static,
+    Svc: Service<hyper::Request<QB>>,
+    Svc::Future: Send + 'static,
+{
+    fn acquire_shard(&self) -> (usize, u64, Buffer<hyper::Request<QB>, Svc::Future>) {
+        let index = if self.shards.len() <= 1 {
+            0
+        } else {
+            self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len()
+        };
+        let guard = self.shards[index]
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        (index, guard.generation, guard.buffer.clone())
+    }
+
+    fn respawn_shard(
+        &self,
+        index: usize,
+        failed_generation: u64,
+    ) -> Option<Buffer<hyper::Request<QB>, Svc::Future>> {
+        let factory = self.factory.as_ref()?;
+        let mut guard = self.shards[index]
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.generation == failed_generation {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.buffer = factory(self.buffer_size);
+        }
+        Some(guard.buffer.clone())
     }
 }
 
@@ -313,11 +431,24 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let mut svc = self.0.clone();
-        if svc.ready().await.is_err() {
-            tracing::error!("tower service not ready");
-            res.render(StatusError::internal_server_error().cause("tower service not ready"));
-            return;
+        let (shard_idx, generation, mut svc) = self.acquire_shard();
+        if let Err(err) = svc.ready().await {
+            let was_closed = err.downcast_ref::<tower::buffer::error::Closed>().is_some();
+            if let Some(mut rebuilt) = self.respawn_shard(shard_idx, generation) {
+                if was_closed && rebuilt.ready().await.is_ok() {
+                    svc = rebuilt;
+                } else {
+                    tracing::error!("tower service not ready");
+                    res.render(
+                        StatusError::internal_server_error().cause("tower service not ready"),
+                    );
+                    return;
+                }
+            } else {
+                tracing::error!("tower service not ready");
+                res.render(StatusError::internal_server_error().cause("tower service not ready"));
+                return;
+            }
         }
 
         // A custom body conversion can fail after stripping headers/extensions.
@@ -353,6 +484,12 @@ where
         let mut hyper_res = match result {
             Ok(hyper_res) => hyper_res,
             Err(e) => {
+                if e.downcast_ref::<tower::buffer::error::Closed>().is_some()
+                    || e.downcast_ref::<tower::buffer::error::ServiceError>()
+                        .is_some()
+                {
+                    let _ = self.respawn_shard(shard_idx, generation);
+                }
                 tracing::error!(error = ?e, "call tower service failed: {e}");
                 res.render(
                     StatusError::internal_server_error()
@@ -1125,5 +1262,78 @@ mod tests {
             error.cause.as_ref().map(ToString::to_string).as_deref(),
             Some("call tower service failed: boom")
         );
+    }
+
+    #[tokio::test]
+    async fn sharded_tower_layer_recovers_after_transient_poll_ready_failure() {
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone)]
+        struct FlakyReadyLayer {
+            fail_next: Arc<AtomicBool>,
+        }
+
+        struct FlakyReadyService<S> {
+            inner: S,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        impl<S> Layer<S> for FlakyReadyLayer {
+            type Service = FlakyReadyService<S>;
+
+            fn layer(&self, inner: S) -> Self::Service {
+                FlakyReadyService {
+                    inner,
+                    fail_next: self.fail_next.clone(),
+                }
+            }
+        }
+
+        impl<S, Req> Service<Req> for FlakyReadyService<S>
+        where
+            S: Service<Req, Error = io::Error>,
+        {
+            type Response = S::Response;
+            type Error = io::Error;
+            type Future = S::Future;
+
+            fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Poll::Ready(Err(io::Error::other("transient poll_ready failure")));
+                }
+                self.inner.poll_ready(cx)
+            }
+
+            fn call(&mut self, req: Req) -> Self::Future {
+                self.inner.call(req)
+            }
+        }
+
+        #[handler]
+        async fn ok_handler() -> &'static str {
+            "recovered"
+        }
+
+        let fail_next = Arc::new(AtomicBool::new(true));
+        let layer = FlakyReadyLayer {
+            fail_next: fail_next.clone(),
+        }
+        .compat_sharded::<ReqBody>(2, 0);
+        let service = salvo_core::Service::new(Router::new().hoop(layer).get(ok_handler));
+
+        // First call triggers the transient `poll_ready` error on shard 0.
+        let first = TestClient::get("http://127.0.0.1:8698")
+            .send(&service)
+            .await;
+        assert_eq!(first.status_code, Some(StatusCode::INTERNAL_SERVER_ERROR));
+
+        // Subsequent calls across all shards (including shard 0) succeed via self-healing.
+        for _ in 0..4 {
+            let mut next = TestClient::get("http://127.0.0.1:8698")
+                .send(&service)
+                .await;
+            assert_eq!(next.status_code, Some(StatusCode::OK));
+            assert_eq!(next.take_string().await.unwrap(), "recovered");
+        }
     }
 }

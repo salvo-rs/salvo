@@ -269,27 +269,38 @@ async fn actual_entry_name(
     strict: bool,
     mut budget: Option<&mut EntryBudget>,
 ) -> std::io::Result<Option<OsString>> {
-    if has_exact_entry(parent, name, budget.as_deref_mut()).await? {
-        return Ok(Some(name.to_os_string()));
-    }
     if strict {
-        return Ok(None);
+        return Ok(has_exact_entry(parent, name, budget)
+            .await?
+            .then(|| name.to_os_string()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let mut entries = tokio::fs::read_dir(parent).await?;
-        let mut actual = None;
+        let mut candidates = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             count_entry(budget.as_deref_mut())?;
-            let found = tokio::fs::symlink_metadata(entry.path()).await?;
+            let entry_name = entry.file_name();
+            if entry_name == name {
+                return Ok(Some(entry_name));
+            }
+            candidates.push(entry_name);
+        }
+        let mut actual = None;
+        for entry_name in candidates {
+            let found = match tokio::fs::symlink_metadata(parent.join(&entry_name)).await {
+                Ok(found) => found,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if found.dev() == metadata.dev() && found.ino() == metadata.ino() {
                 // Multiple hard-link names do not establish a unique spelling
                 // for an implicit alias. Require the caller to use an exact name.
                 if actual.is_some() {
                     return Ok(None);
                 }
-                actual = Some(entry.file_name());
+                actual = Some(entry_name);
             }
         }
         Ok(actual)
@@ -297,7 +308,9 @@ async fn actual_entry_name(
     #[cfg(not(unix))]
     {
         let _ = metadata;
-        Ok(None)
+        Ok(has_exact_entry(parent, name, budget)
+            .await?
+            .then(|| name.to_os_string()))
     }
 }
 
