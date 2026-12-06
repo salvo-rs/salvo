@@ -8,12 +8,28 @@ use salvo_core::fs::NamedFile;
 use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
 use salvo_oapi::extract::{FormFile, JsonBody, PathParam, QueryParam};
-use salvo_oapi::{OpenApi, ToResponse, ToSchema, endpoint};
+use salvo_oapi::schema::{AnyOf, BasicType, Discriminator, Object, Schema, SchemaType};
+use salvo_oapi::{Components, OpenApi, RefOr, ToResponse, ToSchema, endpoint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct ItemPayload {
     title: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ConstrainedAnyOfPayload {
+    kind: String,
+}
+
+impl ToSchema for ConstrainedAnyOfPayload {
+    fn to_schema(_components: &mut Components) -> RefOr<Schema> {
+        let mut any_of = AnyOf::new()
+            .item(Object::new().property("kind", Object::with_type(BasicType::String)))
+            .discriminator(Discriminator::new("kind"));
+        any_of.schema_type = SchemaType::basic(BasicType::Object);
+        RefOr::Type(Schema::AnyOf(any_of))
+    }
 }
 
 #[derive(Debug, Serialize, ToResponse)]
@@ -117,6 +133,21 @@ async fn file_or_json() -> Result<NamedFile, Json<ItemPayload>> {
     unreachable!("schema registration check only")
 }
 
+#[endpoint]
+async fn string_or_file() -> Result<String, NamedFile> {
+    unreachable!("schema registration check only")
+}
+
+#[endpoint]
+async fn anyof_then_string() -> Result<Json<ConstrainedAnyOfPayload>, Json<String>> {
+    Err(Json("plain".into()))
+}
+
+#[endpoint]
+async fn string_then_anyof() -> Result<Json<String>, Json<ConstrainedAnyOfPayload>> {
+    Ok(Json("plain".into()))
+}
+
 #[endpoint(status_codes(200))]
 async fn tuple_or_plain() -> Result<(StatusCode, Json<ItemPayload>), String> {
     Ok((StatusCode::OK, Json(ItemPayload { title: "ok".into() })))
@@ -179,6 +210,9 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/maybe-download").get(fallible_download))
         .push(Router::with_path("/json-or-file").get(json_or_file))
         .push(Router::with_path("/file-or-json").get(file_or_json))
+        .push(Router::with_path("/string-or-file").get(string_or_file))
+        .push(Router::with_path("/anyof-then-string").get(anyof_then_string))
+        .push(Router::with_path("/string-then-anyof").get(string_then_anyof))
         .push(Router::with_path("/tuple-or-plain").get(tuple_or_plain))
         .push(Router::with_path("/tuple-or-plain-unfiltered").get(tuple_or_plain_unfiltered))
         .push(Router::with_path("/tuple-or-file-unfiltered").get(tuple_or_file_unfiltered))
@@ -320,12 +354,25 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(maybe_dl_op["responses"]["404"].is_object());
 
     // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
-    // preserve both `application/json` and `*/*` on `200` regardless of branch order.
+    // preserve both `application/json` (combining `ItemPayload` and the wildcard file
+    // alternative via `anyOf`) and `*/*` on `200` regardless of branch order.
     for path in ["/json-or-file", "/file-or-json"] {
         let mixed_op = &spec["paths"][path]["get"];
-        assert_eq!(
-            mixed_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-            "#/components/schemas/endpoint_handler_parity.ItemPayload",
+        let json_items =
+            mixed_op["responses"]["200"]["content"]["application/json"]["schema"]["anyOf"]
+                .as_array()
+                .unwrap();
+        assert_eq!(json_items.len(), 2, "path={path}");
+        assert!(
+            json_items.iter().any(|item| {
+                item["$ref"] == "#/components/schemas/endpoint_handler_parity.ItemPayload"
+            }),
+            "path={path}"
+        );
+        assert!(
+            json_items
+                .iter()
+                .any(|item| item["type"] == "string" && item["format"] == "binary"),
             "path={path}"
         );
         assert_eq!(
@@ -334,6 +381,48 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         );
         assert_eq!(
             mixed_op["responses"]["206"]["content"]["*/*"]["schema"]["format"], "binary",
+            "path={path}"
+        );
+    }
+
+    // `Result<String, NamedFile>` also folds the wildcard binary representation into `text/plain`.
+    let string_file_items = spec["paths"]["/string-or-file"]["get"]["responses"]["200"]["content"]
+        ["text/plain"]["schema"]["anyOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(string_file_items.len(), 2);
+    assert!(
+        string_file_items
+            .iter()
+            .any(|item| item["type"] == "string" && item.get("format").is_none())
+    );
+    assert!(
+        string_file_items
+            .iter()
+            .any(|item| item["type"] == "string" && item["format"] == "binary")
+    );
+
+    // Constrained `AnyOf` schemas (with outer `type: object` and `discriminator`) keep their
+    // constraints intact without imposing `type: object` onto merged sibling schemas.
+    for path in ["/anyof-then-string", "/string-then-anyof"] {
+        let schema = &spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        assert!(schema.get("type").is_none(), "path={path}");
+        assert!(schema.get("discriminator").is_none(), "path={path}");
+        let items = schema["anyOf"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "path={path}");
+        assert!(
+            items.iter().any(|item| {
+                item["type"] == "object"
+                    && item["discriminator"]["propertyName"] == "kind"
+                    && item["anyOf"].is_array()
+            }),
+            "path={path}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item["type"] == "string" && item.get("anyOf").is_none()),
             "path={path}"
         );
     }

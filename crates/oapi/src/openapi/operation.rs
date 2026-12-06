@@ -38,30 +38,54 @@ impl PartialEq for StatusTupleResponse {
     }
 }
 
+fn is_plain_any_of(any_of: &AnyOf) -> bool {
+    any_of.schema_type.is_any_value()
+        && any_of.title.is_none()
+        && any_of.description.is_none()
+        && any_of.default_value.is_none()
+        && any_of.examples.is_empty()
+        && any_of.discriminator.is_none()
+        && any_of.extensions.is_empty()
+}
+
+fn push_unique_schema(items: &mut Vec<RefOr<Schema>>, candidate: RefOr<Schema>) {
+    match candidate {
+        RefOr::Type(Schema::AnyOf(any_of)) if is_plain_any_of(&any_of) => {
+            for item in any_of.items {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+        }
+        other => {
+            if !items.contains(&other) {
+                items.push(other);
+            }
+        }
+    }
+}
+
 fn merge_content_schemas(
     left: Option<RefOr<Schema>>,
     right: Option<RefOr<Schema>>,
 ) -> Option<RefOr<Schema>> {
-    match (left, right) {
-        (Some(left), Some(right)) if left == right => Some(left),
-        (Some(RefOr::Type(Schema::AnyOf(mut any_of))), Some(right)) => {
-            if !any_of.items.contains(&right) {
-                any_of.items.push(right);
-            }
-            Some(RefOr::Type(Schema::AnyOf(any_of)))
-        }
-        (Some(left), Some(RefOr::Type(Schema::AnyOf(right)))) => {
-            let mut any_of = AnyOf::new().item(left);
-            for item in right.items {
-                if !any_of.items.contains(&item) {
-                    any_of.items.push(item);
-                }
-            }
-            Some(RefOr::Type(Schema::AnyOf(any_of)))
-        }
-        (Some(left), Some(right)) => Some(AnyOf::new().item(left).item(right).into()),
-        (Some(only), None) | (None, Some(only)) => Some(only),
-        (None, None) => None,
+    let (Some(left), Some(right)) = (left, right) else {
+        // An absent `schema` on a Media Type Object leaves that media type unconstrained;
+        // narrowing it to the other branch's schema would reject valid responses.
+        return None;
+    };
+    if left == right {
+        return Some(left);
+    }
+    let mut items = Vec::new();
+    push_unique_schema(&mut items, left);
+    push_unique_schema(&mut items, right);
+    if items.len() == 1 {
+        items.pop()
+    } else {
+        let mut any_of = AnyOf::new();
+        any_of.items = items;
+        Some(RefOr::Type(Schema::AnyOf(any_of)))
     }
 }
 
@@ -106,6 +130,176 @@ fn resolve_response_ref(
     None
 }
 
+fn resolve_content_ref(
+    entry: &crate::Content,
+    components: Option<&crate::Components>,
+) -> crate::Content {
+    let mut current = entry;
+    for _ in 0..16 {
+        let Some(ref_loc) = current.ref_location.as_deref() else {
+            return current.clone();
+        };
+        let Some(components) = components else {
+            return current.clone();
+        };
+        let Some(raw_name) = ref_loc.strip_prefix("#/components/mediaTypes/") else {
+            return current.clone();
+        };
+        let decoded = decode_json_pointer_token(raw_name);
+        let Some(RefOr::Type(next)) = components
+            .media_types
+            .get(decoded.as_ref())
+            .or_else(|| components.media_types.get(raw_name))
+        else {
+            return current.clone();
+        };
+        current = next;
+    }
+    current.clone()
+}
+
+fn merge_contents(
+    left: &crate::Content,
+    right: &crate::Content,
+    components: Option<&crate::Components>,
+) -> crate::Content {
+    if left == right {
+        return left.clone();
+    }
+    let mut target = resolve_content_ref(left, components);
+    let incoming = resolve_content_ref(right, components);
+    if target == incoming {
+        return target;
+    }
+    target.ref_location = None;
+    target.schema = merge_content_schemas(target.schema.take(), incoming.schema);
+    if target.item_schema.is_some() || incoming.item_schema.is_some() {
+        target.item_schema = merge_content_schemas(target.item_schema.take(), incoming.item_schema);
+    }
+    for (name, example) in incoming.examples {
+        target.examples.entry(name).or_insert(example);
+    }
+    if !target.examples.is_empty() {
+        target.example = None;
+    } else if target.example.is_none() {
+        target.example = incoming.example;
+    }
+    for (name, ext) in incoming.extensions {
+        target.extensions.entry(name).or_insert(ext);
+    }
+    target
+}
+
+fn media_type_essence(media_type: &str) -> &str {
+    media_type.split(';').next().unwrap_or(media_type).trim()
+}
+
+fn get_content_case_insensitive<'a>(
+    contents: &'a indexmap::IndexMap<String, crate::Content>,
+    essence: &str,
+) -> Option<&'a crate::Content> {
+    if let Some(exact) = contents.get(essence) {
+        return Some(exact);
+    }
+    contents
+        .iter()
+        .find(|(k, _)| media_type_essence(k).eq_ignore_ascii_case(essence))
+        .map(|(_, v)| v)
+}
+
+fn effective_content_for_media_type<'a>(
+    contents: &'a indexmap::IndexMap<String, crate::Content>,
+    media_type: &str,
+) -> Option<&'a crate::Content> {
+    if let Some(exact) = contents.get(media_type) {
+        return Some(exact);
+    }
+    let essence = media_type_essence(media_type);
+    if let Some(exact_essence) = get_content_case_insensitive(contents, essence) {
+        return Some(exact_essence);
+    }
+    if essence == "*/*" {
+        return None;
+    }
+    let (type_part, subtype_part) = essence.split_once('/')?;
+    if subtype_part != "*" {
+        let type_wildcard = format!("{type_part}/*");
+        if let Some(type_match) = get_content_case_insensitive(contents, &type_wildcard) {
+            return Some(type_match);
+        }
+    }
+    get_content_case_insensitive(contents, "*/*")
+}
+
+fn merge_content_maps(
+    left: &indexmap::IndexMap<String, crate::Content>,
+    right: &indexmap::IndexMap<String, crate::Content>,
+    components: Option<&crate::Components>,
+) -> indexmap::IndexMap<String, crate::Content> {
+    let mut keys: Vec<String> = left.keys().cloned().collect();
+    for key in right.keys() {
+        let rhs_essence = media_type_essence(key);
+        if !keys
+            .iter()
+            .any(|existing| media_type_essence(existing).eq_ignore_ascii_case(rhs_essence))
+        {
+            keys.push(key.clone());
+        }
+    }
+    let mut merged = indexmap::IndexMap::new();
+    for key in keys {
+        let left_eff = effective_content_for_media_type(left, &key);
+        let right_eff = effective_content_for_media_type(right, &key);
+        let content = match (left_eff, right_eff) {
+            (Some(l), Some(r)) => merge_contents(l, r, components),
+            (Some(only), None) | (None, Some(only)) => only.clone(),
+            (None, None) => continue,
+        };
+        merged.insert(key, content);
+    }
+    merged
+}
+
+fn make_header_optional(mut hdr: crate::Header) -> crate::Header {
+    if hdr.required == Some(true) {
+        hdr.required = None;
+    }
+    hdr
+}
+
+fn merge_header_maps(
+    left: &PropMap<String, crate::Header>,
+    right: &PropMap<String, crate::Header>,
+) -> PropMap<String, crate::Header> {
+    let mut merged = PropMap::new();
+    for (name, left_hdr) in left {
+        if let Some((_, right_hdr)) = right.iter().find(|(rk, _)| rk.eq_ignore_ascii_case(name)) {
+            if left_hdr == right_hdr {
+                merged.insert(name.clone(), left_hdr.clone());
+            } else {
+                let mut l = left_hdr.clone();
+                l.required = if l.required == Some(true) && right_hdr.required == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                };
+                if l.schema.is_some() || right_hdr.schema.is_some() {
+                    l.schema = merge_content_schemas(l.schema.take(), right_hdr.schema.clone());
+                }
+                merged.insert(name.clone(), l);
+            }
+        } else {
+            merged.insert(name.clone(), make_header_optional(left_hdr.clone()));
+        }
+    }
+    for (name, right_hdr) in right {
+        if !merged.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+            merged.insert(name.clone(), make_header_optional(right_hdr.clone()));
+        }
+    }
+    merged
+}
+
 pub(crate) fn merge_into_response(
     target: &mut RefOr<Response>,
     incoming: RefOr<Response>,
@@ -128,20 +322,15 @@ pub(crate) fn merge_into_response(
         other => other,
     };
     if let (RefOr::Type(target_res), RefOr::Type(incoming_res)) = (target, incoming) {
+        if *target_res == incoming_res {
+            return;
+        }
         if target_res.description != incoming_res.description {
             target_res.description = "Response".into();
         }
-        for (media_type, incoming_content) in incoming_res.contents {
-            if let Some(existing_content) = target_res.contents.get_mut(&media_type) {
-                existing_content.schema =
-                    merge_content_schemas(existing_content.schema.take(), incoming_content.schema);
-            } else {
-                target_res.contents.insert(media_type, incoming_content);
-            }
-        }
-        for (name, header) in incoming_res.headers {
-            target_res.headers.entry(name).or_insert(header);
-        }
+        target_res.contents =
+            merge_content_maps(&target_res.contents, &incoming_res.contents, components);
+        target_res.headers = merge_header_maps(&target_res.headers, &incoming_res.headers);
         for (name, link) in incoming_res.links {
             target_res.links.entry(name).or_insert(link);
         }
@@ -680,32 +869,47 @@ impl Operation {
             if key == "default" || explicit_codes.contains(&key) {
                 continue;
             }
-            let Ok(code) = key.parse::<salvo_core::http::StatusCode>() else {
-                continue;
+            let (bodyless, is_redir, is_err) =
+                if let Ok(code) = key.parse::<salvo_core::http::StatusCode>() {
+                    (
+                        is_bodyless_status(code),
+                        code.is_redirection(),
+                        code.is_client_error() || code.is_server_error(),
+                    )
+                } else {
+                    match key.as_str() {
+                        "1XX" => (true, false, false),
+                        "2XX" => (false, false, false),
+                        "3XX" => (false, true, false),
+                        "4XX" | "5XX" => (false, false, true),
+                        _ => continue,
+                    }
+                };
+            let strip_if_bodyless = |template: &RefOr<Response>| -> RefOr<Response> {
+                if !bodyless {
+                    return template.clone();
+                }
+                let mut resolved = match template {
+                    RefOr::Type(res) => res.clone(),
+                    RefOr::Ref(_) => {
+                        match components.and_then(|c| resolve_response_ref(template, c)) {
+                            Some(res) => res,
+                            None => return template.clone(),
+                        }
+                    }
+                };
+                resolved.contents.clear();
+                RefOr::Type(resolved)
             };
-            let is_err = code.is_client_error() || code.is_server_error();
-            let is_redir = code.is_redirection();
             if let Some(existing) = self.responses.get_mut(&key) {
                 if let Some(template) = &tuple_template {
-                    merge_into_response(
-                        existing,
-                        template_for_status(code, template, components),
-                        components,
-                    );
+                    merge_into_response(existing, strip_if_bodyless(template), components);
                 }
                 if is_redir && let Some(redir) = &redirect_template {
-                    merge_into_response(
-                        existing,
-                        template_for_status(code, redir, components),
-                        components,
-                    );
+                    merge_into_response(existing, strip_if_bodyless(redir), components);
                 }
                 if is_err && let Some(prob) = &problem_template {
-                    merge_into_response(
-                        existing,
-                        template_for_status(code, prob, components),
-                        components,
-                    );
+                    merge_into_response(existing, strip_if_bodyless(prob), components);
                 }
             }
         }
