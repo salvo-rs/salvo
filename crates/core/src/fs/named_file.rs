@@ -29,7 +29,7 @@ use crate::http::{
     HttpRange, Method, Request, Response, StatusCode, StatusError, http_date_encodable,
     http_date_precision,
 };
-use crate::{Depot, Error, Result, Writer, async_trait};
+use crate::{Depot, Error, Result, Writer};
 
 const CHUNK_SIZE: u64 = 1024 * 1024;
 const PRELOAD_THRESHOLD: u64 = 1024 * 1024;
@@ -1095,7 +1095,6 @@ impl NamedFile {
     }
 }
 
-#[async_trait]
 impl Writer for NamedFile {
     async fn write(self, req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         self.send_with_method(req.method(), req.headers(), res)

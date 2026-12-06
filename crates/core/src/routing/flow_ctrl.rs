@@ -135,6 +135,23 @@ impl FlowCtrl {
         }
     }
 
+    #[inline]
+    fn should_skip_after_handler(&self, res: &Response, called_next: bool) -> bool {
+        if self.catching.unwrap_or_default() {
+            return false;
+        }
+        if self.should_skip_stamped(res) {
+            return true;
+        }
+        if called_next {
+            return false;
+        }
+        match self.baseline_status {
+            None => res.status_modified || res.status_code.is_some(),
+            Some(baseline) => res.status_modified || res.status_code != Some(baseline),
+        }
+    }
+
     /// Returns the control for the connection serving this handler flow.
     #[inline]
     #[must_use]
@@ -184,11 +201,13 @@ impl FlowCtrl {
         }
         let start = self.cursor;
         while self.cursor < self.handlers.len() {
+            let next_cursor = self.cursor + 1;
             let handler = self.handlers[self.cursor].take();
-            self.cursor += 1;
+            self.cursor = next_cursor;
             if let Some(handler) = handler {
                 handler.handle(req, depot, res, self).await;
-                if self.should_skip_stamped(res) {
+                let called_next = self.cursor > next_cursor;
+                if self.should_skip_after_handler(res, called_next) {
                     self.skip_rest();
                     return true;
                 }
@@ -320,5 +339,80 @@ mod tests {
 
         assert!(ctrl.call_next(&mut req, &mut depot, &mut res).await);
         assert!(conn.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn early_2xx_status_hoop_short_circuits_without_manual_skip_rest() {
+        #[handler]
+        async fn early_no_content(res: &mut Response, depot: &mut Depot) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("early_204");
+            res.status_code(StatusCode::NO_CONTENT);
+        }
+
+        #[handler]
+        async fn early_ok(depot: &mut Depot) -> (StatusCode, &'static str) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("early_200");
+            (StatusCode::OK, "cached-response")
+        }
+
+        #[handler]
+        async fn header_only(res: &mut Response, depot: &mut Depot) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("header_only");
+            res.headers_mut()
+                .insert("x-hoop", crate::http::HeaderValue::from_static("1"));
+        }
+
+        #[handler]
+        async fn goal(depot: &mut Depot) -> &'static str {
+            depot.get_typed_mut::<Vec<&str>>().unwrap().push("goal");
+            "goal-response"
+        }
+
+        // 1. Explicit 204 status without `call_next` or `skip_rest` stops before `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(early_no_content), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(depot.get_typed::<Vec<&str>>().unwrap(), &["early_204"]);
+
+        // 2. Explicit 200 OK status without `call_next` or `skip_rest` stops before `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(early_ok), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(depot.get_typed::<Vec<&str>>().unwrap(), &["early_200"]);
+
+        // 3. Header-only before-middleware still advances to `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(header_only), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(
+            depot.get_typed::<Vec<&str>>().unwrap(),
+            &["header_only", "goal"]
+        );
     }
 }
