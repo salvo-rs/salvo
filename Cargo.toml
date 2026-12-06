@@ -92,7 +92,7 @@ local-ip-address = "0.6"
 mime = "0.3"
 mime-infer = "4"
 moka = "0.12"
-multra = "1"
+multra = "2"
 multimap = "0.10"
 native-tls = "0.2"
 nix = { version = "0.32", default-features = false }
