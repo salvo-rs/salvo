@@ -6,12 +6,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-07
+
+### Added
+
+- Expose `Request::normalized_path()` and re-export `HyperHandler` for custom
+  middleware and `Coupler` implementations.
+- Add sharded, self-healing Tower layer compatibility with `compat_sharded`.
+- Support optional per-response CSRF token masking and keyed `BcryptCipher`.
+- Add `without_signing` session constructors for stores that already authenticate
+  their payloads or use high-entropy server-side tokens.
+- Support Subresource Integrity for Scalar, RapiDoc, and ReDoc assets, and add
+  expiration sweeping for the TUS disk store.
+
 ### Changed
 
 - Upgrade session support to saysion 0.5. Custom session stores use native async
   trait methods and structured `SessionError` values. Read-only session renewal
   uses `touch_session` to preserve concurrent data writes; malformed tokens and
   lifecycle conflicts use saysion's error predicates.
+- Upgrade multipart parsing to multra 2.0 and enforce stage and part-count limits.
+- Align `#[endpoint]` extraction, return types, and parameter destructuring with
+  `#[handler]`; preserve handler identity and OpenAPI metadata through wrappers.
+- Reduce routing allocations with inline path segments and unboxed built-in
+  filters, deduplicate directory scans, and avoid copying OpenAPI response bodies.
+- Parse `#[craft]` attributes with syn to preserve spans and remove regex usage.
+
+### Fixed
+
+- Fall back from HEAD to GET routes, guard dot segments, reap idle connection
+  tasks, and preserve middleware short-circuiting on 400, 404, and 405 responses.
+- Validate HTTP/1.1 transport schemes and request-target forms, handle complete
+  HTTP/3 buffers, and correct WebSocket version and upgrade negotiation.
+- Bound range parsing and cached body reads, validate JSON extraction shapes,
+  and preserve body failures when extracting `Option<T>`.
+- Harden OIDC refresh budgets, session cookie parsing and HMAC name binding,
+  CSRF proof verification, and embedded SVG content disposition.
+- Correct CORS preflight grants and cache variation, bound blocking compression
+  tasks, skip compression for default SSE responses, and preserve flash on 3xx.
+- Honor custom rustls providers, avoid unsupported native-tls HTTP/2 negotiation,
+  harden ACME renewal, and fix proxy URL and status handling.
+- Preserve OpenTelemetry propagator context and avoid counting rejected requests
+  or clock jumps in rate guards; bound TUS metadata parsing and Moka store limits.
+- Omit connection-specific headers on HTTP/2 and HTTP/3 timeouts and discard
+  partially parsed cookies after errors.
 
 ## [1.2.2] - 2026-12-02
 
