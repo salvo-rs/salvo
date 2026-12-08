@@ -2,6 +2,8 @@
 //! document.
 //!
 //! [components]: https://spec.openapis.org/oas/latest.html#components-object
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -383,7 +385,28 @@ impl Components {
     /// If a key from `other` is already present in `self`, the existing value is kept and
     /// the duplicate from `other` is dropped.
     pub fn append(&mut self, other: &mut Self) {
-        self.naming.merge_from(&other.naming);
+        let _ = self.append_with_renames(other);
+    }
+
+    pub(crate) fn append_with_renames(&mut self, other: &mut Self) -> BTreeMap<String, String> {
+        let existing_schema_names: BTreeSet<String> = self.schemas.keys().cloned().collect();
+        let incoming_schema_names: BTreeSet<String> = other.schemas.keys().cloned().collect();
+        let renames = self.naming.merge_with_renames(
+            &other.naming,
+            &existing_schema_names,
+            &incoming_schema_names,
+        );
+        if !renames.is_empty() {
+            for (old_name, new_name) in &renames {
+                if let Some(schema) = other.schemas.remove(old_name)
+                    && !self.schemas.contains_key(new_name)
+                {
+                    other.schemas.insert(new_name.clone(), schema);
+                }
+            }
+            rewrite_components_schema_refs(other, &renames);
+        }
+
         other
             .schemas
             .retain(|name, _| !self.schemas.contains_key(name));
@@ -441,6 +464,8 @@ impl Components {
             .extensions
             .retain(|name, _| !self.extensions.contains_key(name));
         self.extensions.append(&mut other.extensions);
+
+        renames
     }
 
     /// Add openapi extensions (`x-something`) for [`Components`].
@@ -465,6 +490,235 @@ impl Components {
             && self.path_items.is_empty()
             && self.media_types.is_empty()
             && self.extensions.is_empty()
+    }
+}
+
+fn rewrite_schema_ref_str(ref_location: &mut String, renames: &BTreeMap<String, String>) {
+    let Some(raw) = ref_location.strip_prefix("#/components/schemas/") else {
+        return;
+    };
+    if let Some(new_name) = renames.get(raw) {
+        *ref_location = format!("#/components/schemas/{new_name}");
+        return;
+    }
+    let unescaped = raw.replace("~1", "/").replace("~0", "~");
+    if unescaped != raw
+        && let Some(new_name) = renames.get(&unescaped)
+    {
+        let escaped = new_name.replace('~', "~0").replace('/', "~1");
+        *ref_location = format!("#/components/schemas/{escaped}");
+    }
+}
+
+fn rewrite_discriminator(
+    discriminator: &mut Option<crate::schema::Discriminator>,
+    renames: &BTreeMap<String, String>,
+) {
+    if let Some(disc) = discriminator {
+        for target in disc.mapping.values_mut() {
+            rewrite_schema_ref_str(target, renames);
+        }
+    }
+}
+
+fn rewrite_ref_or_schema(schema: &mut RefOr<Schema>, renames: &BTreeMap<String, String>) {
+    match schema {
+        RefOr::Ref(r) => rewrite_schema_ref_str(&mut r.ref_location, renames),
+        RefOr::Type(s) => rewrite_schema(s, renames),
+    }
+}
+
+fn rewrite_schema(schema: &mut Schema, renames: &BTreeMap<String, String>) {
+    match schema {
+        Schema::Boolean(_) => {}
+        Schema::OneOf(one_of) => {
+            for item in &mut one_of.items {
+                rewrite_ref_or_schema(item, renames);
+            }
+            rewrite_discriminator(&mut one_of.discriminator, renames);
+        }
+        Schema::AllOf(all_of) => {
+            for item in &mut all_of.items {
+                rewrite_ref_or_schema(item, renames);
+            }
+            rewrite_discriminator(&mut all_of.discriminator, renames);
+        }
+        Schema::AnyOf(any_of) => {
+            for item in &mut any_of.items {
+                rewrite_ref_or_schema(item, renames);
+            }
+            rewrite_discriminator(&mut any_of.discriminator, renames);
+        }
+        Schema::Array(array) => {
+            if let crate::schema::ArrayItems::RefOrSchema(item) = &mut array.items {
+                rewrite_ref_or_schema(item, renames);
+            }
+            for item in &mut array.prefix_items {
+                rewrite_ref_or_schema(item, renames);
+            }
+        }
+        Schema::Object(obj) => {
+            for prop in obj.properties.values_mut() {
+                rewrite_ref_or_schema(prop, renames);
+            }
+            if let Some(add) = &mut obj.additional_properties
+                && let crate::schema::AdditionalProperties::RefOr(inner) = add.as_mut()
+            {
+                rewrite_ref_or_schema(inner, renames);
+            }
+        }
+    }
+}
+
+fn rewrite_encoding(encoding: &mut super::Encoding, renames: &BTreeMap<String, String>) {
+    for header in encoding.headers.values_mut() {
+        rewrite_header(header, renames);
+    }
+    for nested in encoding.encoding.values_mut() {
+        rewrite_encoding(nested, renames);
+    }
+    for nested in &mut encoding.prefix_encoding {
+        rewrite_encoding(nested, renames);
+    }
+}
+
+fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
+    if let Some(schema) = &mut content.schema {
+        rewrite_ref_or_schema(schema, renames);
+    }
+    if let Some(item_schema) = &mut content.item_schema {
+        rewrite_ref_or_schema(item_schema, renames);
+    }
+    for encoding in content.encoding.values_mut() {
+        rewrite_encoding(encoding, renames);
+    }
+    for encoding in &mut content.prefix_encoding {
+        rewrite_encoding(encoding, renames);
+    }
+}
+
+fn rewrite_header(header: &mut Header, renames: &BTreeMap<String, String>) {
+    if let Some(schema) = &mut header.schema {
+        rewrite_ref_or_schema(schema, renames);
+    }
+}
+
+fn rewrite_parameter(param: &mut Parameter, renames: &BTreeMap<String, String>) {
+    if let Some(schema) = &mut param.schema {
+        rewrite_ref_or_schema(schema, renames);
+    }
+}
+
+fn rewrite_request_body(body: &mut RequestBody, renames: &BTreeMap<String, String>) {
+    for content in body.contents.values_mut() {
+        rewrite_content(content, renames);
+    }
+}
+
+fn rewrite_response(response: &mut Response, renames: &BTreeMap<String, String>) {
+    for content in response.contents.values_mut() {
+        rewrite_content(content, renames);
+    }
+    for header in response.headers.values_mut() {
+        rewrite_header(header, renames);
+    }
+}
+
+fn rewrite_callback(callback: &mut Callback, renames: &BTreeMap<String, String>) {
+    for path_item in callback.0.values_mut() {
+        rewrite_path_item(path_item, renames);
+    }
+}
+
+fn rewrite_operation(op: &mut super::Operation, renames: &BTreeMap<String, String>) {
+    for param in op.parameters.iter_inline_mut() {
+        rewrite_parameter(param, renames);
+    }
+    if let Some(RefOr::Type(body)) = &mut op.request_body {
+        rewrite_request_body(body, renames);
+    }
+    for resp in op.responses.values_mut() {
+        if let RefOr::Type(r) = resp {
+            rewrite_response(r, renames);
+        }
+    }
+    for cb in op.callbacks.values_mut() {
+        if let RefOr::Type(callback) = cb {
+            rewrite_callback(callback, renames);
+        }
+    }
+}
+
+fn rewrite_path_item(path_item: &mut PathItem, renames: &BTreeMap<String, String>) {
+    for param in path_item.parameters.iter_inline_mut() {
+        rewrite_parameter(param, renames);
+    }
+    for op in path_item.operations.values_mut() {
+        rewrite_operation(op, renames);
+    }
+    for op in path_item.additional_operations.values_mut() {
+        rewrite_operation(op, renames);
+    }
+}
+
+fn rewrite_components_schema_refs(components: &mut Components, renames: &BTreeMap<String, String>) {
+    for schema in components.schemas.values_mut() {
+        rewrite_ref_or_schema(schema, renames);
+    }
+    for resp in components.responses.values_mut() {
+        if let RefOr::Type(r) = resp {
+            rewrite_response(r, renames);
+        }
+    }
+    for param in components.parameters.values_mut() {
+        if let RefOr::Type(p) = param {
+            rewrite_parameter(p, renames);
+        }
+    }
+    for body in components.request_bodies.values_mut() {
+        if let RefOr::Type(b) = body {
+            rewrite_request_body(b, renames);
+        }
+    }
+    for header in components.headers.values_mut() {
+        if let RefOr::Type(h) = header {
+            rewrite_header(h, renames);
+        }
+    }
+    for cb in components.callbacks.values_mut() {
+        if let RefOr::Type(callback) = cb {
+            rewrite_callback(callback, renames);
+        }
+    }
+    for path_item in components.path_items.values_mut() {
+        if let RefOr::Type(p) = path_item {
+            rewrite_path_item(p, renames);
+        }
+    }
+    for media_type in components.media_types.values_mut() {
+        if let RefOr::Type(content) = media_type {
+            rewrite_content(content, renames);
+        }
+    }
+}
+
+pub(super) fn rewrite_paths_schema_refs(
+    paths: &mut super::path::Paths,
+    renames: &BTreeMap<String, String>,
+) {
+    for path_item in paths.values_mut() {
+        rewrite_path_item(path_item, renames);
+    }
+}
+
+pub(super) fn rewrite_webhooks_schema_refs(
+    webhooks: &mut PropMap<String, RefOr<PathItem>>,
+    renames: &BTreeMap<String, String>,
+) {
+    for path_item in webhooks.values_mut() {
+        if let RefOr::Type(p) = path_item {
+            rewrite_path_item(p, renames);
+        }
     }
 }
 
@@ -576,5 +830,82 @@ mod tests {
             RefOr::Ref(_) => panic!("unexpected ref"),
         }
         assert!(a.parameters.contains_key("only_b"));
+    }
+
+    #[test]
+    fn merge_and_nest_disambiguate_colliding_schema_names_and_rewrite_refs() {
+        struct FirstShared;
+        struct SecondShared;
+
+        let mut doc_a = crate::OpenApi::new("Doc A", "1.0.0");
+        let name_a = doc_a
+            .components
+            .naming
+            .assign_name::<FirstShared>(crate::naming::NameRule::Force("Shared"));
+        assert_eq!(name_a, "Shared");
+        doc_a.components.schemas.insert(
+            name_a.clone(),
+            crate::Object::new().property("from_a", crate::Object::with_type(crate::BasicType::String)),
+        );
+        doc_a.paths.insert(
+            "/a",
+            PathItem::new(
+                PathItemType::Get,
+                Operation::new().add_response(
+                    "200",
+                    Response::new("ok")
+                        .add_content("application/json", Content::new(Ref::from_schema_name("Shared"))),
+                ),
+            ),
+        );
+
+        let mut doc_b = crate::OpenApi::new("Doc B", "1.0.0");
+        let name_b = doc_b
+            .components
+            .naming
+            .assign_name::<SecondShared>(crate::naming::NameRule::Force("Shared"));
+        assert_eq!(name_b, "Shared");
+        doc_b.components.schemas.insert(
+            name_b.clone(),
+            crate::Object::new().property("from_b", crate::Object::with_type(crate::BasicType::Integer)),
+        );
+        doc_b.paths.insert(
+            "/b",
+            PathItem::new(
+                PathItemType::Post,
+                Operation::new()
+                    .request_body(
+                        RequestBody::new().add_content(
+                            "application/json",
+                            Content::new(Ref::from_schema_name("Shared")),
+                        ),
+                    )
+                    .add_response(
+                        "200",
+                        Response::new("ok").add_content(
+                            "application/json",
+                            Content::new(Ref::from_schema_name("Shared")),
+                        ),
+                    ),
+            ),
+        );
+
+        let nested = doc_a.nest("/v2", doc_b);
+        let value = serde_json::to_value(&nested).unwrap();
+
+        assert!(value["components"]["schemas"]["Shared"]["properties"]["from_a"].is_object());
+        assert!(value["components"]["schemas"]["Shared2"]["properties"]["from_b"].is_object());
+        assert_eq!(
+            value["paths"]["/a"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Shared"
+        );
+        assert_eq!(
+            value["paths"]["/v2/b"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Shared2"
+        );
+        assert_eq!(
+            value["paths"]["/v2/b"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Shared2"
+        );
     }
 }

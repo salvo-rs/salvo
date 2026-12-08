@@ -1,5 +1,5 @@
 use std::any::TypeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, LazyLock};
 
@@ -118,15 +118,45 @@ impl NameRegistry {
         self.entries.insert(name, (type_id, type_name))
     }
 
-    /// Merge entries from `other` that do not collide with existing keys in `self`.
-    pub(crate) fn merge_from(&mut self, other: &Self) {
+    /// Reconcile entries from `other` into `self`, returning `old_name -> new_name`
+    /// for any `other` entries whose name had to be remapped due to a type-owner
+    /// or schema-name collision.
+    pub(crate) fn merge_with_renames(
+        &mut self,
+        other: &Self,
+        existing_schema_names: &BTreeSet<String>,
+        incoming_schema_names: &BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
+        let mut renames = BTreeMap::new();
         for (name, owner) in &other.entries {
-            if !self.entries.contains_key(name)
-                && !self.entries.values().any(|existing| existing == owner)
+            if let Some((existing_name, _)) = self
+                .entries
+                .iter()
+                .find(|(_, existing_owner)| *existing_owner == owner)
             {
-                self.entries.insert(name.clone(), *owner);
+                if existing_name != name && existing_schema_names.contains(existing_name) {
+                    renames.insert(name.clone(), existing_name.clone());
+                }
+                continue;
             }
+            if !self.entries.contains_key(name) && !existing_schema_names.contains(name) {
+                self.entries.insert(name.clone(), *owner);
+                continue;
+            }
+            let mut count = 2;
+            let mut candidate = format!("{name}{count}");
+            while self.entries.contains_key(&candidate)
+                || existing_schema_names.contains(&candidate)
+                || other.entries.contains_key(&candidate)
+                || incoming_schema_names.contains(&candidate)
+            {
+                count += 1;
+                candidate = format!("{name}{count}");
+            }
+            self.entries.insert(candidate.clone(), *owner);
+            renames.insert(name.clone(), candidate);
         }
+        renames
     }
 
     /// Assign (or return the already-assigned) name for `T`.

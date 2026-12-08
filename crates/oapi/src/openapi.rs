@@ -325,11 +325,15 @@ impl OpenApi {
     #[must_use]
     pub fn merge(mut self, mut other: Self) -> Self {
         self.servers.append(&mut other.servers);
+        let renames = self.components.append_with_renames(&mut other.components);
+        if !renames.is_empty() {
+            self::components::rewrite_paths_schema_refs(&mut other.paths, &renames);
+            self::components::rewrite_webhooks_schema_refs(&mut other.webhooks, &renames);
+        }
         self.paths.append(&mut other.paths);
         for (name, item) in std::mem::take(&mut other.webhooks) {
             self.webhooks.insert(name, item);
         }
-        self.components.append(&mut other.components);
         self.security.append(&mut other.security);
         self.tags.append(&mut other.tags);
         self.deduplicate_auto_operation_ids();
@@ -369,23 +373,25 @@ impl OpenApi {
     /// and returns the composed path for the API Specification.
     #[must_use]
     pub fn nest_with_path_composer<P: Into<String>, F: Fn(&str, &str) -> String>(
-        mut self,
+        self,
         path: P,
         mut other: Self,
         composer: F,
     ) -> Self {
         let path: String = path.into();
 
-        // Take paths out of other, prefix them, and insert into self
+        // Take paths out of other, prefix them, and put them back on other so `merge`
+        // can rewrite any colliding component `$ref`s before inserting into `self`.
         let mut other_paths = std::mem::take(&mut other.paths);
+        let mut composed_paths = Paths::new();
         for (item_path, item) in other_paths.iter() {
             let composed = composer(&path, item_path);
-            self.paths.insert(composed, item.clone());
+            composed_paths.insert(composed, item.clone());
         }
-        other.paths.extensions = std::mem::take(&mut other_paths.extensions);
+        composed_paths.extensions = std::mem::take(&mut other_paths.extensions);
+        other.paths = composed_paths;
 
-        // Merge the remaining parts (servers, components, security, tags)
-        // Paths in other are already empty so merge won't duplicate them
+        // Merge the remaining parts (servers, paths, webhooks, components, security, tags)
         self.merge(other)
     }
 
