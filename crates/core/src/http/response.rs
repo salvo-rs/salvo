@@ -236,6 +236,17 @@ impl Response {
     #[cfg(feature = "cookie")]
     #[inline]
     #[must_use]
+    pub(crate) fn with_request_cookies(req: &crate::http::Request) -> Self {
+        if let Some(cookies) = req.cookies.get() {
+            Self::with_cookies(cookies.clone())
+        } else {
+            Self::with_cookie_headers(req.headers())
+        }
+    }
+
+    #[cfg(feature = "cookie")]
+    #[inline]
+    #[must_use]
     pub(crate) fn with_cookie_headers(request_headers: &HeaderMap) -> Self {
         let original_cookie_headers: SmallVec<[HeaderValue; 1]> = request_headers
             .get_all(http::header::COOKIE)
@@ -1025,6 +1036,26 @@ mod test {
         assert!(!res.has_cookie_changes());
         assert_eq!(res.cookies().iter().count(), 0);
         assert_eq!(res.cookies().delta().count(), 0);
+    }
+
+    #[cfg(feature = "cookie")]
+    #[test]
+    fn test_with_request_cookies_preserves_initialized_jar() {
+        let mut req = crate::http::Request::new();
+        req.cookies_mut()
+            .add_original(cookie::Cookie::new("sid", "value"));
+
+        let mut res = Response::with_request_cookies(&req);
+        assert_eq!(res.cookie("sid").map(|cookie| cookie.value()), Some("value"));
+
+        res.cookies_mut().remove(cookie::Cookie::new("sid", ""));
+        let hyper_res = res.strip_to_hyper();
+        let set_cookie = hyper_res
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("expected Set-Cookie removal header");
+        assert!(set_cookie.starts_with("sid=;"));
     }
 
     #[cfg(feature = "cookie")]

@@ -116,7 +116,10 @@ impl<'a> Payload<'a> {
 }
 
 fn can_direct_deserialize_json_body(metadata: &Metadata) -> bool {
-    if metadata.rename_all.is_some() || metadata.fields.is_empty() {
+    if metadata.rename_all.is_some()
+        || metadata.deny_unknown_fields
+        || metadata.fields.is_empty()
+    {
         return false;
     }
     metadata.fields.iter().all(|field| {
@@ -1570,5 +1573,24 @@ mod tests {
         assert!(req.queries.get().is_none());
         #[cfg(feature = "cookie")]
         assert!(req.cookies.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn deny_unknown_fields_still_ignores_unmapped_json_body_members() {
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct BodyOnly {
+            id: i64,
+        }
+
+        let mut req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1,"extra":2}"#)
+            .build();
+
+        let mut depot = Depot::new();
+        let extracted: BodyOnly = req.extract(&mut depot).await.unwrap();
+        assert_eq!(extracted, BodyOnly { id: 1 });
     }
 }

@@ -86,6 +86,8 @@ pub struct Metadata {
     pub rename_all: Option<RenameRule>,
     /// Rename rule for all fields of this type defined by serde.
     pub serde_rename_all: Option<RenameRule>,
+    /// Whether `#[serde(deny_unknown_fields)]` is set on this type.
+    pub deny_unknown_fields: bool,
 }
 
 impl Metadata {
@@ -98,6 +100,7 @@ impl Metadata {
             fields: vec![],
             rename_all: None,
             serde_rename_all: None,
+            deny_unknown_fields: false,
         }
     }
 
@@ -140,6 +143,13 @@ impl Metadata {
     #[must_use]
     pub fn serde_rename_all(mut self, serde_rename_all: impl Into<Option<RenameRule>>) -> Self {
         self.serde_rename_all = serde_rename_all.into();
+        self
+    }
+
+    /// Sets whether `#[serde(deny_unknown_fields)]` is enabled on this type.
+    #[must_use]
+    pub fn deny_unknown_fields(mut self, deny_unknown_fields: bool) -> Self {
+        self.deny_unknown_fields = deny_unknown_fields;
         self
     }
 
