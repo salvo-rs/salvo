@@ -136,7 +136,12 @@ impl FlowCtrl {
     }
 
     #[inline]
-    fn should_skip_after_handler(&self, res: &Response, called_next: bool) -> bool {
+    fn should_skip_after_handler(
+        &self,
+        res: &Response,
+        called_next: bool,
+        handler_modified_status: bool,
+    ) -> bool {
         if self.catching.unwrap_or_default() {
             return false;
         }
@@ -146,10 +151,7 @@ impl FlowCtrl {
         if called_next {
             return false;
         }
-        match self.baseline_status {
-            None => res.status_modified || res.status_code.is_some(),
-            Some(baseline) => res.status_modified || res.status_code != Some(baseline),
-        }
+        handler_modified_status
     }
 
     /// Returns the control for the connection serving this handler flow.
@@ -205,9 +207,15 @@ impl FlowCtrl {
             let handler = self.handlers[self.cursor].take();
             self.cursor = next_cursor;
             if let Some(handler) = handler {
+                let prev_status_code = res.status_code;
+                let prev_status_modified = res.status_modified;
+                res.status_modified = false;
                 handler.handle(req, depot, res, self).await;
+                let handler_modified_status =
+                    res.status_modified || res.status_code != prev_status_code;
+                res.status_modified |= prev_status_modified;
                 let called_next = self.cursor > next_cursor;
-                if self.should_skip_after_handler(res, called_next) {
+                if self.should_skip_after_handler(res, called_next, handler_modified_status) {
                     self.skip_rest();
                     return true;
                 }
@@ -413,6 +421,41 @@ mod tests {
         assert_eq!(
             depot.get_typed::<Vec<&str>>().unwrap(),
             &["header_only", "goal"]
+        );
+
+        // 4. Around-style middleware setting 200 OK before `call_next` still allows
+        // downstream header-only middleware to advance to `goal`.
+        #[handler]
+        async fn around_ok(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("around_ok");
+            res.status_code(StatusCode::OK);
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![
+            Arc::new(around_ok),
+            Arc::new(header_only),
+            Arc::new(goal),
+        ]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            depot.get_typed::<Vec<&str>>().unwrap(),
+            &["around_ok", "header_only", "goal"]
         );
     }
 }
