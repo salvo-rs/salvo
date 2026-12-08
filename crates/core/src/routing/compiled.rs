@@ -52,7 +52,7 @@ struct TrieNode {
     min_order: usize,
     literals: HashMap<Box<str>, Self>,
     params: Vec<(Box<str>, Self)>,
-    catch_alls: Vec<CatchAllBranch>,
+    catch_all_branches: Vec<CatchAllBranch>,
     leaves: Vec<CompiledLeaf>,
 }
 
@@ -62,7 +62,7 @@ impl TrieNode {
             min_order: usize::MAX,
             literals: HashMap::new(),
             params: Vec::new(),
-            catch_alls: Vec::new(),
+            catch_all_branches: Vec::new(),
             leaves: Vec::new(),
         }
     }
@@ -292,7 +292,7 @@ impl CompiledRouter {
                 CompiledSegment::CatchAll { name, mode } => {
                     debug_assert_eq!(idx + 1, segments.len());
                     if let Some(branch) = node
-                        .catch_alls
+                        .catch_all_branches
                         .iter_mut()
                         .find(|b| &b.name == name && b.mode == *mode)
                     {
@@ -301,7 +301,7 @@ impl CompiledRouter {
                         }
                         branch.leaves.push(leaf);
                     } else {
-                        node.catch_alls.push(CatchAllBranch {
+                        node.catch_all_branches.push(CatchAllBranch {
                             min_order: order,
                             name: name.clone(),
                             mode: *mode,
@@ -460,7 +460,7 @@ impl CompiledRouter {
                 steps.push(NextStep::Param(param_name.as_ref(), param_child));
             }
         }
-        for branch in &node.catch_alls {
+        for branch in &node.catch_all_branches {
             let rem_segments = parts_len.saturating_sub(depth);
             let tail_matches = match branch.mode {
                 WildcardMode::Any => true,
