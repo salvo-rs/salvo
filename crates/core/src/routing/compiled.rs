@@ -273,12 +273,11 @@ impl CompiledRouter {
                 }
                 CompiledSegment::Param(name) => {
                     let pos = node.params.iter().position(|(n, _)| n == name);
-                    let child_idx = match pos {
-                        Some(i) => i,
-                        None => {
-                            node.params.push((name.clone(), TrieNode::new()));
-                            node.params.len() - 1
-                        }
+                    let child_idx = if let Some(i) = pos {
+                        i
+                    } else {
+                        node.params.push((name.clone(), TrieNode::new()));
+                        node.params.len() - 1
                     };
                     node = &mut node.params[child_idx].1;
                     node.record_order(order);
