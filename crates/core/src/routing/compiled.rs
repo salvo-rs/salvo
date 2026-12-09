@@ -692,6 +692,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compiled_chain_respects_successful_status_and_explicit_delegation() {
+        #[handler]
+        async fn early(res: &mut Response) {
+            res.status_code(StatusCode::NO_CONTENT);
+        }
+
+        #[handler]
+        async fn around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            res.status_code(StatusCode::OK);
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        #[handler]
+        async fn header_only(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-hoop", http::HeaderValue::from_static("1"));
+        }
+
+        #[handler]
+        async fn goal() -> StatusCode {
+            StatusCode::CREATED
+        }
+
+        let router = Router::new()
+            .push(Router::with_path("early").hoop(early).get(goal))
+            .push(
+                Router::with_path("around")
+                    .hoop(around)
+                    .hoop(header_only)
+                    .get(goal),
+            );
+        assert!(CompiledRouter::try_compile(&router, &[], None).is_some());
+        let service = Service::new(router);
+
+        let early_response = TestClient::get("http://localhost/early")
+            .send(&service)
+            .await;
+        assert_eq!(early_response.status_code, Some(StatusCode::NO_CONTENT));
+        let delegated = TestClient::get("http://localhost/around")
+            .send(&service)
+            .await;
+        assert_eq!(delegated.status_code, Some(StatusCode::CREATED));
+        assert_eq!(delegated.headers()["x-hoop"], "1");
+    }
+
+    #[tokio::test]
     async fn compiled_service_chain_supports_hoops_splice_and_custom_filter_fallback() {
         #[handler]
         async fn step_a(
