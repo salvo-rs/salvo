@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
-use std::future::pending;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::task::{Context, Poll, ready};
 
 use headers::{Allow, HeaderMapExt, HeaderValue};
 use http::header::{ALT_SVC, CONTENT_TYPE};
@@ -14,8 +14,10 @@ use crate::conn::SocketAddr;
 use crate::fuse::FuseConfig;
 use crate::handler::{Handler, WhenHoop};
 use crate::http::body::{ReqBody, ResBody};
+#[cfg(feature = "matched-path")]
+use crate::http::request::MatchedPath;
 use crate::http::{Mime, Request, Response, StatusCode, StatusError};
-use crate::routing::{FlowCtrl, PathState, Router};
+use crate::routing::{CompiledRouter, CompiledServiceMatch, FlowCtrl, PathState, Router};
 use crate::{ConnCtrl, Depot, async_trait};
 
 /// Service http request.
@@ -29,14 +31,15 @@ use crate::{ConnCtrl, Depot, async_trait};
 #[non_exhaustive]
 pub struct Service {
     /// The router of this service.
-    pub router: Arc<Router>,
+    router: Arc<Router>,
     /// The catcher of this service.
-    pub catcher: Option<Arc<Catcher>>,
+    catcher: Option<Arc<Catcher>>,
     /// These hoops will always be called when request received.
-    pub hoops: Vec<Arc<dyn Handler>>,
+    hoops: Vec<Arc<dyn Handler>>,
     /// The allowed media types of this service.
-    pub allowed_media_types: Arc<Vec<Mime>>,
+    allowed_media_types: Arc<Vec<Mime>>,
     reject_dot_segments: bool,
+    compiled_state: OnceLock<Arc<HyperHandlerState>>,
 }
 
 impl Debug for Service {
@@ -64,6 +67,7 @@ impl Service {
             hoops: vec![],
             allowed_media_types: Arc::new(vec![]),
             reject_dot_segments: false,
+            compiled_state: OnceLock::new(),
         }
     }
 
@@ -72,6 +76,27 @@ impl Service {
     #[must_use]
     pub fn router(&self) -> Arc<Router> {
         self.router.clone()
+    }
+
+    /// Returns the configured [`Catcher`], if any.
+    #[inline]
+    #[must_use]
+    pub fn catcher_ref(&self) -> Option<&Arc<Catcher>> {
+        self.catcher.as_ref()
+    }
+
+    /// Returns the service-level middleware handlers.
+    #[inline]
+    #[must_use]
+    pub fn hoops(&self) -> &[Arc<dyn Handler>] {
+        &self.hoops
+    }
+
+    /// Returns the allowed response media types.
+    #[inline]
+    #[must_use]
+    pub fn allowed_media_types_ref(&self) -> &Arc<Vec<Mime>> {
+        &self.allowed_media_types
     }
 
     /// When the response code is 400-599 and the body is empty, capture and set the error page
@@ -105,6 +130,7 @@ impl Service {
     #[inline]
     #[must_use]
     pub fn catcher(mut self, catcher: impl Into<Arc<Catcher>>) -> Self {
+        self.compiled_state = OnceLock::new();
         self.catcher = Some(catcher.into());
         self
     }
@@ -113,6 +139,7 @@ impl Service {
     #[inline]
     #[must_use]
     pub fn hoop<H: Handler>(mut self, hoop: H) -> Self {
+        self.compiled_state = OnceLock::new();
         self.hoops.push(Arc::new(hoop));
         self
     }
@@ -126,6 +153,7 @@ impl Service {
         H: Handler,
         F: Fn(&Request, &Depot) -> bool + Send + Sync + 'static,
     {
+        self.compiled_state = OnceLock::new();
         self.hoops.push(Arc::new(WhenHoop {
             inner: hoop,
             filter,
@@ -154,6 +182,7 @@ impl Service {
     where
         T: Into<Arc<Vec<Mime>>>,
     {
+        self.compiled_state = OnceLock::new();
         self.allowed_media_types = allowed_media_types.into();
         self
     }
@@ -167,8 +196,30 @@ impl Service {
     #[inline]
     #[must_use]
     pub fn reject_dot_segments(mut self, reject: bool) -> Self {
+        self.compiled_state = OnceLock::new();
         self.reject_dot_segments = reject;
         self
+    }
+
+    #[inline]
+    fn shared_state(&self) -> Arc<HyperHandlerState> {
+        self.compiled_state
+            .get_or_init(|| {
+                let compiled_router = CompiledRouter::try_compile(
+                    &self.router,
+                    &self.hoops,
+                    Some(&DEFAULT_STATUS_OK_HANDLER),
+                );
+                Arc::new(HyperHandlerState {
+                    router: self.router.clone(),
+                    compiled_router,
+                    catcher: self.catcher.clone(),
+                    hoops: Arc::from(self.hoops.as_slice()),
+                    allowed_media_types: self.allowed_media_types.clone(),
+                    reject_dot_segments: self.reject_dot_segments,
+                })
+            })
+            .clone()
     }
 
     #[doc(hidden)]
@@ -187,13 +238,7 @@ impl Service {
             local_addr,
             remote_addr,
             http_scheme,
-            state: Arc::new(HyperHandlerState {
-                router: self.router.clone(),
-                catcher: self.catcher.clone(),
-                hoops: self.hoops.clone(),
-                allowed_media_types: self.allowed_media_types.clone(),
-                reject_dot_segments: self.reject_dot_segments,
-            }),
+            state: self.shared_state(),
             fuse_config,
             conn_ctrl,
             alt_svc_h3,
@@ -250,8 +295,9 @@ static DEFAULT_STATUS_OK_HANDLER: LazyLock<Arc<dyn Handler>> =
 #[doc(hidden)]
 pub(crate) struct HyperHandlerState {
     pub(crate) router: Arc<Router>,
+    pub(crate) compiled_router: Option<CompiledRouter>,
     pub(crate) catcher: Option<Arc<Catcher>>,
-    pub(crate) hoops: Vec<Arc<dyn Handler>>,
+    pub(crate) hoops: Arc<[Arc<dyn Handler>]>,
     pub(crate) allowed_media_types: Arc<Vec<Mime>>,
     pub(crate) reject_dot_segments: bool,
 }
@@ -367,7 +413,7 @@ impl HyperHandler {
         let mut depot = Depot::new();
 
         async move {
-            let path = req.uri().path().to_owned();
+            let path = req.raw_uri().path().to_owned();
             let mut path_state = PathState::from_borrowed_path(&path);
             let mut allowed = Vec::new();
             let mut method_not_allowed = false;
@@ -376,7 +422,7 @@ impl HyperHandler {
             {
                 res.status_code = Some(StatusCode::BAD_REQUEST);
                 if !state.hoops.is_empty() {
-                    let mut ctrl = FlowCtrl::with_baseline_status(
+                    let mut ctrl = FlowCtrl::with_baseline_chain(
                         state.hoops.clone(),
                         conn_ctrl.clone(),
                         StatusCode::BAD_REQUEST,
@@ -388,6 +434,63 @@ impl HyperHandler {
                 }
                 if res.status_code == Some(StatusCode::BAD_REQUEST) && res.body.is_none() {
                     res.render(StatusError::bad_request().brief("invalid request path"));
+                }
+            } else if let Some(compiled) = &state.compiled_router {
+                match compiled.match_for_service(req.method(), &mut path_state) {
+                    CompiledServiceMatch::Matched(leaf) => {
+                        let chain = leaf.service_chain.clone();
+                        #[cfg(feature = "matched-path")]
+                        {
+                            req.matched_path = if leaf.matched_path.is_empty() {
+                                MatchedPath::Empty
+                            } else {
+                                MatchedPath::Shared(leaf.matched_path.clone())
+                            };
+                        }
+                        path_state.params.seal();
+                        req.params = path_state.params;
+                        let mut ctrl = FlowCtrl::with_chain(chain, conn_ctrl.clone());
+                        ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                        if res.status_code.is_none() {
+                            res.status_code = Some(StatusCode::OK);
+                        }
+                    }
+                    CompiledServiceMatch::MethodNotAllowed(methods) => {
+                        allowed = methods;
+                        method_not_allowed = true;
+                        if !state.hoops.is_empty() {
+                            path_state.params.seal();
+                            req.params = path_state.params;
+                            res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                            let mut ctrl = FlowCtrl::with_baseline_chain(
+                                state.hoops.clone(),
+                                conn_ctrl.clone(),
+                                StatusCode::METHOD_NOT_ALLOWED,
+                            );
+                            ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                            if res.status_code.is_none() {
+                                res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                            }
+                        } else {
+                            res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                        }
+                    }
+                    CompiledServiceMatch::NotFound => {
+                        if !state.hoops.is_empty() {
+                            path_state.params.seal();
+                            req.params = path_state.params;
+                            res.status_code = Some(StatusCode::NOT_FOUND);
+                            let mut ctrl = FlowCtrl::with_baseline_chain(
+                                state.hoops.clone(),
+                                conn_ctrl.clone(),
+                                StatusCode::NOT_FOUND,
+                            );
+                            ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                            if res.status_code.is_none() {
+                                res.status_code = Some(StatusCode::NOT_FOUND);
+                            }
+                        }
+                    }
                 }
             } else {
                 let mut matched = state.router.detect(&mut req, &mut path_state).await;
@@ -409,7 +512,11 @@ impl HyperHandler {
                     req.params = path_state.params;
                     #[cfg(feature = "matched-path")]
                     {
-                        req.matched_path = path_state.matched_parts.join("/");
+                        req.matched_path = if path_state.matched_parts.is_empty() {
+                            MatchedPath::Empty
+                        } else {
+                            MatchedPath::Owned(path_state.matched_parts.join("/"))
+                        };
                     }
                     // Set default status code before service hoops executed.
                     // We hope all hoops in service can get the correct status code.
@@ -435,7 +542,7 @@ impl HyperHandler {
                         StatusCode::NOT_FOUND
                     };
                     res.status_code = Some(fallback_status);
-                    let mut ctrl = FlowCtrl::with_baseline_status(
+                    let mut ctrl = FlowCtrl::with_baseline_chain(
                         state.hoops.clone(),
                         conn_ctrl.clone(),
                         fallback_status,
@@ -560,55 +667,56 @@ impl HyperHandler {
     }
 }
 
+/// Named response future returned by [`HyperHandler`] when serving Hyper connections.
+#[allow(missing_debug_implementations)]
+pub struct HyperHandlerFuture {
+    inner: Option<Pin<Box<dyn Future<Output = Response> + Send>>>,
+    conn_ctrl: ConnCtrl,
+}
+
+impl Future for HyperHandlerFuture {
+    type Output = Result<HyperResponse<ResBody>, hyper::Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Pending;
+        };
+        let response = ready!(inner.as_mut().poll(cx));
+        this.inner = None;
+        // Leave an aborted response pending until the driver closes the connection.
+        // The completed dispatch future has already been removed.
+        if this.conn_ctrl.is_aborted() {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(response.into_hyper()))
+        }
+    }
+}
+
 impl<B> HyperService<HyperRequest<B>> for HyperHandler
 where
     B: Into<ReqBody>,
 {
     type Response = HyperResponse<ResBody>;
     type Error = hyper::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = HyperHandlerFuture;
 
     #[inline]
-    fn call(
-        &self,
-        #[cfg(not(feature = "fix-http1-request-uri"))] req: HyperRequest<B>,
-        #[cfg(feature = "fix-http1-request-uri")] mut req: HyperRequest<B>,
-    ) -> Self::Future {
+    fn call(&self, req: HyperRequest<B>) -> Self::Future {
         // The request target is client-controlled, including its scheme in
         // absolute-form requests. Security decisions must use the listener's
-        // connection scheme, independently of URI normalization below.
+        // connection scheme, independently of lazy HTTP/1 URI authority resolution.
         let scheme = self.http_scheme.clone();
-        // https://github.com/hyperium/hyper/issues/1310
-        #[cfg(feature = "fix-http1-request-uri")]
-        if req.uri().scheme().is_none()
-            && req.uri().path().starts_with('/')
-            && let Some(host) = req
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|host| host.to_str().ok())
-                .and_then(|host| host.parse::<http::uri::Authority>().ok())
-        {
-            let mut uri_parts = req.uri().clone().into_parts();
-            uri_parts.scheme = Some(scheme.clone());
-            uri_parts.authority = Some(host);
-            if let Ok(uri) = http::uri::Uri::from_parts(uri_parts) {
-                *req.uri_mut() = uri;
-            }
-        }
         let mut request = Request::from_hyper(req, scheme);
+        #[cfg(feature = "fix-http1-request-uri")]
+        request.defer_http1_uri_fix();
         request.body.set_fuse_config(self.fuse_config);
-        let response = self.handle(request);
-        let conn_ctrl = self.conn_ctrl.clone();
-        Box::pin(async move {
-            let response = response.await;
-            // Do not return a response to Hyper after a handler abort. Yielding
-            // Pending here lets the connection driver observe the abort signal
-            // and drop the entire protocol connection first.
-            if conn_ctrl.is_aborted() {
-                pending::<()>().await;
-            }
-            Ok(response.into_hyper())
-        })
+        HyperHandlerFuture {
+            inner: Some(Box::pin(self.handle(request))),
+            conn_ctrl: self.conn_ctrl.clone(),
+        }
     }
 }
 
@@ -1191,6 +1299,36 @@ mod tests {
             .await;
 
         assert_eq!(res.status_code, Some(StatusCode::OK));
+    }
+
+    #[test]
+    fn hyper_handler_can_be_polled_again_after_a_connection_abort() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        use hyper::service::Service as _;
+
+        #[handler]
+        async fn abort_connection(conn: &mut crate::ConnCtrl) {
+            conn.abort();
+        }
+
+        let service = Service::new(Router::new().goal(abort_connection));
+        let conn = crate::ConnCtrl::new();
+        let handler = service.hyper_handler(
+            crate::conn::SocketAddr::Unknown,
+            crate::conn::SocketAddr::Unknown,
+            http::uri::Scheme::HTTP,
+            None,
+            conn.clone(),
+            None,
+        );
+        let mut response =
+            std::pin::pin!(handler.call(hyper::Request::new(crate::http::ReqBody::None)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(response.as_mut().poll(&mut cx).is_pending());
+        assert!(conn.is_aborted());
+        assert!(response.as_mut().poll(&mut cx).is_pending());
     }
 
     #[tokio::test]

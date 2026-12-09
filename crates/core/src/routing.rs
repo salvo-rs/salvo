@@ -427,6 +427,8 @@
 
 pub mod filters;
 pub use filters::*;
+mod compiled;
+pub(crate) use compiled::{CompiledRouter, CompiledSegment, CompiledServiceMatch, WildcardMode};
 mod router;
 pub use router::Router;
 
