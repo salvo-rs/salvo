@@ -253,6 +253,41 @@ pub fn default_url_path_getter(req: &Request, _depot: &Depot) -> Option<String> 
     Some(path)
 }
 
+fn normalize_route_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn strip_route_prefix<'a>(raw_path: &'a str, normalized_prefix: &str) -> Option<&'a str> {
+    if normalized_prefix.is_empty() {
+        return Some(raw_path);
+    }
+    if raw_path == normalized_prefix {
+        return Some("");
+    }
+    raw_path
+        .strip_prefix(normalized_prefix)
+        .filter(|rest| rest.starts_with('/'))
+}
+
+/// URL path getter that strips a static route prefix on segment boundaries.
+///
+/// Returns `None` when the request path equals `prefix` or does not match `prefix` on a
+/// `/` segment boundary. Prefer [`Proxy::url_path_prefix`] when non-matching paths should be
+/// rejected with `400 Bad Request` rather than forwarded to the upstream root.
+#[must_use]
+pub fn prefix_url_path_getter(prefix: impl AsRef<str>) -> UrlPartGetter {
+    let normalized = normalize_route_prefix(prefix.as_ref());
+    Box::new(move |req, _depot| {
+        let rest = strip_route_prefix(req.uri().path(), &normalized)?;
+        (!rest.is_empty()).then(|| rest.to_owned())
+    })
+}
+
 fn contains_ambiguous_path(path: &str, allow_path_parameters: bool) -> bool {
     let bytes = path.as_bytes();
     let mut segment_start = 0;
@@ -309,21 +344,28 @@ pub fn default_url_query_getter(req: &Request, _depot: &Depot) -> Option<String>
     req.uri().query().map(Into::into)
 }
 
-/// Default host header getter.
+/// Bare hostname getter (omits non-default ports).
 ///
-/// This getter returns only the host name from the request URI. It does not include a non-default
-/// port. Use [`standard_host_header_getter`] when the forwarded `Host` header should include a
-/// non-default port from the upstream URI.
-pub fn default_host_header_getter(
+/// Returns only the host name from the upstream URI without any port suffix. Prefer
+/// [`default_host_header_getter`] / [`standard_host_header_getter`] for RFC 9110 compliance.
+pub fn bare_host_header_getter(
     forward_uri: &Uri,
     _req: &Request,
     _depot: &Depot,
 ) -> Option<String> {
-    if let Some(host) = forward_uri.host() {
-        return Some(String::from(host));
-    }
+    forward_uri.host().map(String::from)
+}
 
-    None
+/// Default host header getter (RFC 9110 compliant).
+///
+/// Returns the upstream host and includes the port whenever it differs from the default port
+/// for the scheme. To omit non-default ports, configure [`bare_host_header_getter`].
+pub fn default_host_header_getter(
+    forward_uri: &Uri,
+    req: &Request,
+    depot: &Depot,
+) -> Option<String> {
+    standard_host_header_getter(forward_uri, req, depot)
 }
 
 /// Standards-compliant host header getter.
@@ -334,7 +376,7 @@ pub fn default_host_header_getter(
 pub fn standard_host_header_getter(
     forward_uri: &Uri,
     req: &Request,
-    _depot: &Depot,
+    depot: &Depot,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::with_capacity(2);
 
@@ -351,26 +393,30 @@ pub fn standard_host_header_getter(
     }
 
     if parts.is_empty() {
-        default_host_header_getter(forward_uri, req, _depot)
+        bare_host_header_getter(forward_uri, req, depot)
     } else {
         Some(parts.join(":"))
     }
 }
 
-/// Preserve original host header getter. Propagates the original request host header to the proxied
-/// request.
+/// Preserve original host header getter. Propagates the original request `Host` header (or
+/// HTTP/2–HTTP/3 `:authority` URI component) to the proxied request, falling back to
+/// [`standard_host_header_getter`].
 pub fn preserve_original_host_header_getter(
     forward_uri: &Uri,
     req: &Request,
-    _depot: &Depot,
+    depot: &Depot,
 ) -> Option<String> {
     if let Some(host_header) = req.headers().get(HOST)
         && let Ok(host) = host_header.to_str()
     {
         return Some(host.to_owned());
     }
+    if let Some(authority) = req.uri().authority() {
+        return Some(authority.as_str().to_owned());
+    }
 
-    default_host_header_getter(forward_uri, req, _depot)
+    standard_host_header_getter(forward_uri, req, depot)
 }
 
 /// Handler that can proxy request to other server.
@@ -398,6 +444,7 @@ where
     pub path_parameters_allowed: bool,
     /// Flag to drop the inbound `Authorization` header before forwarding.
     pub strip_authorization_header_enabled: bool,
+    url_path_prefix: Option<String>,
 }
 
 impl<U, C> Debug for Proxy<U, C>
@@ -434,7 +481,7 @@ where
     ///
     /// The default host header getter is [`standard_host_header_getter`], which forwards the
     /// upstream host and includes a non-default port (RFC 7230 / RFC 9110). To forward only
-    /// the bare host name, configure [`default_host_header_getter`] via
+    /// the bare host name, configure [`bare_host_header_getter`] via
     /// [`Self::host_header_getter`].
     #[must_use]
     pub fn new(upstreams: U, client: C) -> Self {
@@ -448,6 +495,7 @@ where
             strict_path_normalization_enabled: true,
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
+            url_path_prefix: None,
         }
     }
 
@@ -466,7 +514,20 @@ where
             strict_path_normalization_enabled: true,
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
+            url_path_prefix: None,
         }
+    }
+
+    /// Strips a static route prefix on `/` segment boundaries from the incoming request path
+    /// before joining with the upstream URI, without requiring a `{**rest}` wildcard parameter.
+    ///
+    /// Requests whose path does not match `prefix` on a segment boundary fail closed with
+    /// `400 Bad Request` instead of silently forwarding to the upstream root.
+    #[inline]
+    #[must_use]
+    pub fn url_path_prefix(mut self, prefix: impl AsRef<str>) -> Self {
+        self.url_path_prefix = Some(normalize_route_prefix(prefix.as_ref()));
+        self
     }
 
     /// Set URL path getter.
@@ -480,6 +541,7 @@ where
     where
         G: Fn(&Request, &Depot) -> Option<String> + Send + Sync + 'static,
     {
+        self.url_path_prefix = None;
         self.url_path_getter = Box::new(url_path_getter);
         self
     }
@@ -600,14 +662,23 @@ where
             return Err(Error::other("upstreams is empty"));
         }
 
-        let path = (self.url_path_getter)(req, depot).unwrap_or_else(|| {
-            // A `None` from the path getter means "no extra path"; the request is
-            // forwarded to the upstream root. Log it so a misconfigured custom getter
-            // (one that fails to extract the intended segment) is observable instead
-            // of silently proxying to the upstream root.
-            tracing::debug!("url_path_getter returned None; forwarding to upstream root path");
-            String::new()
-        });
+        let path = if let Some(prefix) = &self.url_path_prefix {
+            let Some(stripped) = strip_route_prefix(req.uri().path(), prefix) else {
+                return Err(Error::other(
+                    "request path does not match configured proxy prefix",
+                ));
+            };
+            stripped.to_owned()
+        } else {
+            (self.url_path_getter)(req, depot).unwrap_or_else(|| {
+                // A `None` from the path getter means "no extra path"; the request is
+                // forwarded to the upstream root. Log it so a misconfigured custom getter
+                // (one that fails to extract the intended segment) is observable instead
+                // of silently proxying to the upstream root.
+                tracing::debug!("url_path_getter returned None; forwarding to upstream root path");
+                String::new()
+            })
+        };
         if path.contains('\0') {
             return Err(Error::other("NUL in proxy path"));
         }
@@ -1237,8 +1308,12 @@ mod tests {
 
         let uri_with_port = Uri::from_str("http://host.tld:8080/test").unwrap();
         assert_eq!(
-            default_host_header_getter(&uri_with_port, &req, &depot),
+            bare_host_header_getter(&uri_with_port, &req, &depot),
             Some("host.tld".to_owned())
+        );
+        assert_eq!(
+            default_host_header_getter(&uri_with_port, &req, &depot),
+            Some("host.tld:8080".to_owned())
         );
         assert_eq!(
             standard_host_header_getter(&uri_with_port, &req, &depot),
@@ -1965,6 +2040,39 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             "http://backend.example/?x=1&y=2"
         );
 
+        let prefixed_proxy =
+            Proxy::new("http://backend.example/v1", HyperClient::default()).url_path_prefix("/api");
+        let mut exact_req =
+            salvo_core::test::TestClient::get("http://local.example/api?x=1").build();
+        assert_eq!(
+            prefixed_proxy
+                .build_proxied_request(&mut exact_req, &depot)
+                .await
+                .unwrap()
+                .uri()
+                .to_string(),
+            "http://backend.example/v1?x=1"
+        );
+        let mut nested_req =
+            salvo_core::test::TestClient::get("http://local.example/api/users/42?x=1").build();
+        assert_eq!(
+            prefixed_proxy
+                .build_proxied_request(&mut nested_req, &depot)
+                .await
+                .unwrap()
+                .uri()
+                .to_string(),
+            "http://backend.example/v1/users/42?x=1"
+        );
+        let mut mismatch_req =
+            salvo_core::test::TestClient::get("http://local.example/api2/users").build();
+        assert!(
+            prefixed_proxy
+                .build_proxied_request(&mut mismatch_req, &depot)
+                .await
+                .is_err()
+        );
+
         let ws_uri: Uri = "ws://backend.example:9001/socket".parse().unwrap();
         assert_eq!(
             standard_host_header_getter(&ws_uri, &req, &depot).as_deref(),
@@ -1975,6 +2083,23 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             standard_host_header_getter(&wss_default, &req, &depot).as_deref(),
             Some("backend.example")
         );
+        assert_eq!(
+            default_host_header_getter(&ws_uri, &req, &depot).as_deref(),
+            Some("backend.example:9001")
+        );
+        assert_eq!(
+            bare_host_header_getter(&ws_uri, &req, &depot).as_deref(),
+            Some("backend.example")
+        );
+        let h2_req = salvo_core::test::TestClient::get("https://edge.example:8443/v1").build();
+        assert_eq!(
+            preserve_original_host_header_getter(&ws_uri, &h2_req, &depot).as_deref(),
+            Some("edge.example:8443")
+        );
+        let getter = prefix_url_path_getter("/api");
+        assert_eq!(getter(&exact_req, &depot), None);
+        assert_eq!(getter(&nested_req, &depot).as_deref(), Some("/users/42"));
+        assert_eq!(getter(&mismatch_req, &depot), None);
 
         struct TimeoutClient;
         impl Client for TimeoutClient {

@@ -57,13 +57,14 @@ async fn main() {
     // Configure CSRF token finder in form data
     let form_finder = FormFinder::new("csrf_token");
 
-    // Initialize different CSRF protection methods
-    let bcrypt_csrf = bcrypt_cookie_csrf(form_finder.clone());
-    let hmac_csrf = hmac_cookie_csrf(*b"01234567012345670123456701234567", form_finder.clone());
-    let aes_gcm_cookie_csrf =
-        aes_gcm_cookie_csrf(*b"01234567012345670123456701234567", form_finder.clone());
-    let ccp_cookie_csrf =
-        ccp_cookie_csrf(*b"01234567012345670123456701234567", form_finder.clone());
+    let secret = *b"01234567012345670123456701234567";
+
+    // Initialize different CSRF protection methods with unprefixed cookies for plain HTTP local dev.
+    // Production HTTPS deployments should use `*_cookie_csrf(...)` or `CookieStore::host_prefixed()`.
+    let bcrypt_csrf = bcrypt_csrf(secret, CookieStore::unprefixed(), form_finder.clone());
+    let hmac_csrf = hmac_csrf(secret, CookieStore::unprefixed(), form_finder.clone());
+    let aes_gcm_cookie_csrf = aes_gcm_csrf(secret, CookieStore::unprefixed(), form_finder.clone());
+    let ccp_cookie_csrf = ccp_csrf(secret, CookieStore::unprefixed(), form_finder.clone());
 
     // Configure router with different CSRF protection endpoints
     let router = Router::new()
