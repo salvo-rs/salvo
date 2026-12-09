@@ -715,6 +715,8 @@ where
         // connection scheme, independently of lazy HTTP/1 URI authority resolution.
         let scheme = self.http_scheme.clone();
         let mut request = Request::from_hyper(req, scheme);
+        #[cfg(feature = "fix-http1-request-uri")]
+        request.defer_http1_uri_fix();
         request.body.set_fuse_config(self.fuse_config);
         HyperHandlerFuture {
             inner: Box::pin(self.handle(request)),

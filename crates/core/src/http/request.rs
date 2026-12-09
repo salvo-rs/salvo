@@ -241,7 +241,7 @@ pub struct Request {
     #[cfg(feature = "fix-http1-request-uri")]
     fixed_uri: OnceLock<Uri>,
     #[cfg(feature = "fix-http1-request-uri")]
-    needs_http1_uri_fix: bool,
+    pending_http1_host: Option<HeaderValue>,
 
     // The request headers.
     headers: HeaderMap,
@@ -315,7 +315,7 @@ impl Request {
             #[cfg(feature = "fix-http1-request-uri")]
             fixed_uri: OnceLock::new(),
             #[cfg(feature = "fix-http1-request-uri")]
-            needs_http1_uri_fix: false,
+            pending_http1_host: None,
             headers: HeaderMap::default(),
             body: ReqBody::default(),
             extensions: Extensions::default(),
@@ -369,16 +369,13 @@ impl Request {
         #[cfg(feature = "cookie")]
         let cookies = cookies_from_headers(&headers);
 
-        #[cfg(feature = "fix-http1-request-uri")]
-        let needs_http1_uri_fix = uri.scheme().is_none() && uri.path().starts_with('/');
-
         Self {
             queries: OnceLock::new(),
             uri,
             #[cfg(feature = "fix-http1-request-uri")]
             fixed_uri: OnceLock::new(),
             #[cfg(feature = "fix-http1-request-uri")]
-            needs_http1_uri_fix,
+            pending_http1_host: None,
             headers,
             body: body.into(),
             extensions,
@@ -507,7 +504,7 @@ impl Request {
         #[cfg(feature = "fix-http1-request-uri")]
         {
             self.fixed_uri = OnceLock::new();
-            self.needs_http1_uri_fix = false;
+            self.pending_http1_host = None;
         }
         self.version = version;
         self.headers = headers;
@@ -518,6 +515,13 @@ impl Request {
     #[inline]
     pub(crate) fn raw_uri(&self) -> &Uri {
         &self.uri
+    }
+
+    #[cfg(feature = "fix-http1-request-uri")]
+    pub(crate) fn defer_http1_uri_fix(&mut self) {
+        if self.uri.scheme().is_none() && self.uri.path().starts_with('/') {
+            self.pending_http1_host = self.headers.get(http::header::HOST).cloned();
+        }
     }
 
     /// Returns a reference to the associated URI.
@@ -532,12 +536,11 @@ impl Request {
     #[inline]
     pub fn uri(&self) -> &Uri {
         #[cfg(feature = "fix-http1-request-uri")]
-        if self.needs_http1_uri_fix {
+        if let Some(host) = &self.pending_http1_host {
             return self.fixed_uri.get_or_init(|| {
-                if let Some(host) = self
-                    .headers
-                    .get(http::header::HOST)
-                    .and_then(|host| host.to_str().ok())
+                if let Some(host) = host
+                    .to_str()
+                    .ok()
                     .and_then(|host| host.parse::<http::uri::Authority>().ok())
                 {
                     let mut uri_parts = self.uri.clone().into_parts();
@@ -569,11 +572,11 @@ impl Request {
     #[inline]
     pub fn uri_mut(&mut self) -> &mut Uri {
         #[cfg(feature = "fix-http1-request-uri")]
-        if self.needs_http1_uri_fix {
+        if self.pending_http1_host.is_some() {
             let resolved = self.uri().clone();
             self.uri = resolved;
             self.fixed_uri = OnceLock::new();
-            self.needs_http1_uri_fix = false;
+            self.pending_http1_host = None;
         }
         &mut self.uri
     }
@@ -587,7 +590,7 @@ impl Request {
         #[cfg(feature = "fix-http1-request-uri")]
         {
             self.fixed_uri = OnceLock::new();
-            self.needs_http1_uri_fix = false;
+            self.pending_http1_host = None;
         }
         self.queries = OnceLock::new();
     }
@@ -682,6 +685,11 @@ impl Request {
     /// scheme after validating the source, such as a trusted TLS-terminating proxy.
     #[inline]
     pub fn scheme_mut(&mut self) -> &mut Scheme {
+        #[cfg(feature = "fix-http1-request-uri")]
+        if self.pending_http1_host.is_some() {
+            // Resolve the URI with the connection scheme before allowing it to change.
+            let _ = self.uri_mut();
+        }
         self.has_explicit_scheme = true;
         &mut self.scheme
     }
@@ -2039,6 +2047,34 @@ fn is_length_limit_error(error: &(dyn StdError + 'static)) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "fix-http1-request-uri")]
+    #[test]
+    fn only_server_uri_fix_uses_the_original_host_and_scheme() {
+        let incoming = || {
+            hyper::Request::builder()
+                .uri("/path")
+                .header(http::header::HOST, "original.example")
+                .body(ReqBody::None)
+                .unwrap()
+        };
+
+        let direct = Request::from_hyper(incoming(), Scheme::HTTPS);
+        assert_eq!(direct.uri(), "/path");
+
+        let mut served = Request::from_hyper(incoming(), Scheme::HTTPS);
+        served.defer_http1_uri_fix();
+        served.headers_mut().insert(
+            http::header::HOST,
+            HeaderValue::from_static("rewritten.example"),
+        );
+        assert_eq!(served.uri(), "https://original.example/path");
+
+        let mut served = Request::from_hyper(incoming(), Scheme::HTTPS);
+        served.defer_http1_uri_fix();
+        *served.scheme_mut() = Scheme::HTTP;
+        assert_eq!(served.uri(), "https://original.example/path");
+    }
+
     use serde::{Deserialize, Serialize};
 
     use super::*;
