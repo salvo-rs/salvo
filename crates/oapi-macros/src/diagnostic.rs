@@ -104,7 +104,7 @@ impl From<Diagnostic> for syn::Error {
                     message.push_str(": ");
                     message.push_str(&child.message);
                 }
-                syn::Error::new(span, message)
+                Self::new(span, message)
             }
         }
     }

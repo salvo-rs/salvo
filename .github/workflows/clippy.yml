@@ -35,7 +35,38 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets --all-features --message-format=json -- \
-            -D clippy::await_holding_lock -D clippy::if_let_mutex -D clippy::dbg_macro \
+            -D clippy::await_holding_lock \
+            -D clippy::dbg_macro \
+            -D clippy::empty_enums \
+            -D clippy::enum_glob_use \
+            -D clippy::equatable_if_let \
+            -D clippy::exit \
+            -D clippy::filter_map_next \
+            -D clippy::fn_params_excessive_bools \
+            -D clippy::future_not_send \
+            -D clippy::if_let_mutex \
+            -D clippy::implicit_clone \
+            -D clippy::imprecise_flops \
+            -D clippy::inefficient_to_string \
+            -D clippy::linkedlist \
+            -D clippy::lossy_float_literal \
+            -D clippy::macro_use_imports \
+            -D clippy::manual_let_else \
+            -D clippy::mem_forget \
+            -D clippy::needless_borrow \
+            -D clippy::needless_continue \
+            -D clippy::option_option \
+            -D clippy::redundant_clone \
+            -D clippy::ref_option \
+            -D clippy::rest_pat_in_fully_bound_structs \
+            -D clippy::return_self_not_must_use \
+            -D clippy::single_match_else \
+            -D clippy::str_to_string \
+            -D clippy::suboptimal_flops \
+            -D clippy::todo \
+            -D clippy::uninlined_format_args \
+            -D clippy::unnested_or_patterns \
+            -D rustdoc::broken_intra_doc_links \
             2> >(tee clippy-artifacts/stderr.log >&2) | tee clippy-artifacts/diagnostics.jsonl
       - name: Preserve lint evidence
         if: always()

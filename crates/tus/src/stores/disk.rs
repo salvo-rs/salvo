@@ -609,8 +609,8 @@ impl DiskStore {
             Err(err) => return Err(err),
         };
         let info: UploadInfo = meta.clone().into();
-        if !crate::handlers::upload_expiration(self, &info)
-            .is_some_and(|expires_at| chrono::Utc::now() > expires_at)
+        if crate::handlers::upload_expiration(self, &info)
+            .is_none_or(|expires_at| chrono::Utc::now() <= expires_at)
         {
             return Ok(false);
         }
@@ -665,8 +665,8 @@ impl DiskStore {
             };
 
             let info: UploadInfo = meta.into();
-            if !crate::handlers::upload_expiration(self, &info)
-                .is_some_and(|expires_at| chrono::Utc::now() > expires_at)
+            if crate::handlers::upload_expiration(self, &info)
+                .is_none_or(|expires_at| chrono::Utc::now() <= expires_at)
             {
                 continue;
             }

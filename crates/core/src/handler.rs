@@ -484,8 +484,8 @@ macro_rules! handler_tuple_impls {
         {
             async fn handle(&self, req: &mut Request, depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
                 $(
-                    if !ctrl.is_ceased() && (ctrl.is_catching() || !res.is_stamped()) {
-                        self.$idx.handle(req, depot, res, ctrl).await;
+                    if ctrl.call_handler(&self.$idx, req, depot, res).await {
+                        return;
                     }
                 )+
             }
@@ -555,6 +555,57 @@ mod tests {
         }
 
         let _handler: HoopedHandler = hello.hooped();
+    }
+
+    #[tokio::test]
+    async fn tuple_handler_short_circuits_nested_success_without_skipping_around_delegation() {
+        #[handler]
+        async fn around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            res.status_code(StatusCode::OK);
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        #[handler]
+        async fn early_success() -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        #[handler]
+        async fn header_only(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-tuple", http::HeaderValue::from_static("ran"));
+        }
+
+        #[handler]
+        async fn goal() -> StatusCode {
+            StatusCode::CREATED
+        }
+
+        let router = crate::Router::new()
+            .push(
+                crate::Router::with_path("early")
+                    .hoop(((early_success, header_only), header_only))
+                    .get(goal),
+            )
+            .push(crate::Router::with_path("around").get((around, header_only)));
+        let service = crate::Service::new(router);
+
+        let early = TestClient::get("http://localhost/early")
+            .send(&service)
+            .await;
+        assert_eq!(early.status_code, Some(StatusCode::NO_CONTENT));
+        assert!(!early.headers().contains_key("x-tuple"));
+
+        let delegated = TestClient::get("http://localhost/around")
+            .send(&service)
+            .await;
+        assert_eq!(delegated.status_code, Some(StatusCode::OK));
+        assert_eq!(delegated.headers()["x-tuple"], "ran");
     }
 
     #[tokio::test]

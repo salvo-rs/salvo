@@ -240,6 +240,7 @@ impl ComponentSchema {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn map_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -328,6 +329,7 @@ impl ComponentSchema {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn vec_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -394,7 +396,7 @@ impl ComponentSchema {
             let _ = pop_feature!(features => Feature::Inline(_));
             let schema = if no_recursion {
                 quote! {{
-                    let name = #oapi::oapi::naming::assign_name::<#item>(#oapi::oapi::naming::NameRule::Auto);
+                    let name = components.assign_name::<#item>(#oapi::oapi::naming::NameRule::Auto);
                     #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(name))
                 }}
             } else if inline {
@@ -487,6 +489,7 @@ impl ComponentSchema {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn non_generic_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -696,7 +699,7 @@ impl ComponentSchema {
 
                         let schema = quote! {
                             {
-                                let name = #oapi::oapi::naming::assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto);
+                                let name = components.assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto);
                                 #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::new(format!("#/components/schemas/{}", name)))
                             }
                         };
@@ -764,11 +767,10 @@ impl ComponentSchema {
                             let description_tokens = description_stream.to_token_stream();
                             let has_description = !description_tokens.is_empty();
 
-                            let schema = if type_path.is_ident("Self") && compose_context.is_some()
+                            let schema = if let Some(context) = compose_context
+                                && type_path.is_ident("Self")
                             {
-                                let generics = &compose_context
-                                    .expect("checked compose context")
-                                    .generics_ident;
+                                let generics = &context.generics_ident;
                                 quote! {{
                                     let __salvo_self_arguments = #generics.iter().map(|schema| schema.clone()
                                         .unwrap_or_else(|| #oapi::oapi::RefOr::from(true))).collect();
