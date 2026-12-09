@@ -16,9 +16,11 @@
 //! | `catcher-html` | Built-in HTML error pages | ✔️ |
 //! | `catcher-json` | Built-in JSON error responses | ✔️ |
 //! | `catcher-xml` | Built-in XML error responses | ✔️ |
+//! | `fs` | Filesystem serving (`NamedFile`) and MIME/charset detection | ✔️ |
+//! | `multipart` | `multipart/*` form and file upload parsing | ✔️ |
 //! | `http2-cleartext` | Support for HTTP 2 over cleartext TCP | ❌ |
 //! | `quinn` | Use [quinn](https://crates.io/crates/quinn) to support HTTP 3 protocol | ❌ |
-//! | `test` | Utilities for testing application | ✔️ |
+//! | `test` | Utilities for testing application | ❌ |
 //! | `acme` | Automatically obtain certificates through ACME | ❌ |
 //! | `rustls` | TLS built on [`rustls`](https://crates.io/crates/rustls) | ❌ |
 //! | `openssl` | TLS built on [`openssl-tls`](https://crates.io/crates/openssl) | ❌ |
@@ -167,7 +169,7 @@ cfg_feature! {
     pub use salvo_cache as cache;
 }
 cfg_feature! {
-    #![feature = "compression"]
+    #![feature = "_compression"]
     #[doc(no_inline)]
     pub use salvo_compression as compression;
 }
@@ -259,7 +261,7 @@ pub mod prelude {
         pub use salvo_extra::catch_panic::CatchPanic;
     }
     cfg_feature! {
-        #![feature = "compression"]
+        #![feature = "_compression"]
         pub use salvo_compression::{Compression, CompressionAlgo, CompressionLevel};
     }
     cfg_feature! {

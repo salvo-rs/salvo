@@ -104,7 +104,8 @@ def reuse_dependency_lock(previous, manifest, checkout, log):
     baseline = tomllib.loads(lock.read_text(encoding="utf-8"))
     # Path package versions follow the checked-out revision. Refresh only those
     # entries offline. Cargo may prune unused optional dependencies, but every
-    # remaining external package must retain its complete locked entry.
+    # remaining external package must keep its identity, checksum and edges
+    # to other retained packages.
     packages = [package["name"] for package in baseline["package"] if "source" not in package]
     arguments = ["cargo", "update", "--offline", "--manifest-path", str(manifest)]
     for package in packages:
@@ -118,10 +119,30 @@ def reuse_dependency_lock(previous, manifest, checkout, log):
 
     before = external_packages(baseline)
     after = external_packages(current)
-    if any(before.get(key) != package for key, package in after.items()):
+    removed = before.keys() - after.keys()
+
+    def dependency_ids(packages):
+        aliases = {}
+        for name, version, source in packages:
+            key = (name, version, source)
+            for alias in (name, f"{name} {version}", f"{name} {version} ({source})"):
+                aliases.setdefault(alias, []).append(key)
+        return {alias: keys[0] for alias, keys in aliases.items() if len(keys) == 1}
+
+    before_ids = dependency_ids(before)
+    after_ids = dependency_ids(after)
+    for key, package in after.items():
+        original = before.get(key)
+        if original is not None:
+            original_fields = {k: v for k, v in original.items() if k != "dependencies"}
+            current_fields = {k: v for k, v in package.items() if k != "dependencies"}
+            original_edges = {before_ids.get(dep, dep) for dep in original.get("dependencies", [])}
+            current_edges = {after_ids.get(dep, dep) for dep in package.get("dependencies", [])}
+            if original_fields == current_fields and original_edges - removed == current_edges:
+                continue
         raise RuntimeError("before/after external dependency locks differ; stop the comparison")
     return [{"name": name, "version": version, "source": source}
-            for name, version, source in sorted(before.keys() - after.keys())]
+            for name, version, source in sorted(removed)]
 
 
 def runtime_costs(args, output):

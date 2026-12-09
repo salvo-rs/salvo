@@ -77,7 +77,10 @@ mod parameter;
 pub use parameter::CookieParam;
 pub use parameter::{HeaderParam, PathParam, QueryParam};
 mod payload;
-pub use payload::{FormBody, FormFile, FormFiles, JsonBody};
+pub use payload::{FormBody, JsonBody};
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub use payload::{FormFile, FormFiles};
 mod case;
 use std::fmt::Debug;
 
@@ -130,6 +133,7 @@ fn map_optional_extract<T, E: std::any::Any>(
                     ParseError::PayloadTooLarge => return Err(ParseError::PayloadTooLarge),
                     ParseError::Io(e) => return Err(ParseError::other(e.to_string())),
                     ParseError::Hyper(e) => return Err(ParseError::other(e.to_string())),
+                    #[cfg(feature = "multipart")]
                     ParseError::Multer(e) => return Err(ParseError::other(e.to_string())),
                     ParseError::Utf8(e) => return Err(ParseError::Utf8(*e)),
                     _ => {}

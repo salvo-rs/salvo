@@ -63,6 +63,11 @@ impl<C> StraightStream<C> {
             observer,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn get_ref(&self) -> &C {
+        &self.inner
+    }
 }
 
 fn timed_out(kind: &'static str) -> Error {

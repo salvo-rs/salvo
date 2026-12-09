@@ -17,8 +17,10 @@ authors = [
 ]
 
 [features]
-default = []
+default = ["fs", "multipart"]
 full = [
+    "fs",
+    "multipart",
     "swagger-ui",
     "scalar",
     "rapidoc",
@@ -58,6 +60,8 @@ preserve-order = ["preserve-path-order", "preserve-prop-order"]
 preserve-path-order = []
 preserve-prop-order = []
 compact_str = ["salvo-oapi-macros/compact_str", "dep:compact_str"]
+fs = ["salvo_core/fs"]
+multipart = ["salvo_core/multipart"]
 rfc9457 = ["salvo_core/rfc9457"]
 
 [dependencies]

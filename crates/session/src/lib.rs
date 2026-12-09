@@ -557,7 +557,12 @@ where
                 && !session.data_changed()
                 && replaced_sessions.is_empty()
                 && loaded_id.as_deref() == Some(active_id.as_str());
-            match self.store.store_session(session).await {
+            let saved = if passive_renewal_only {
+                self.store.touch_session(session).await
+            } else {
+                self.store.store_session(session).await
+            };
+            match saved {
                 Ok(cookie_value) => {
                     if !self
                         .destroy_replaced_loaded(
@@ -578,7 +583,7 @@ where
                         res.add_cookie(cookie);
                     }
                 }
-                Err(e) if passive_renewal_only && e.downcast_ref::<SessionConflict>().is_some() => {
+                Err(e) if passive_renewal_only && e.is_conflict() => {
                     tracing::debug!(
                         error = ?e,
                         "skipping passive renewal of concurrently removed or rotated session"
@@ -627,12 +632,7 @@ where
         let session = match cookie_value {
             Some(cookie_value) => match self.store.load_session(cookie_value).await {
                 Ok(session) => session,
-                Err(error)
-                    if error
-                        .downcast_ref::<saysion::base64::DecodeError>()
-                        .is_some()
-                        || error.downcast_ref::<SessionConflict>().is_some() =>
-                {
+                Err(error) if error.is_invalid_token() || error.is_conflict() => {
                     tracing::debug!(
                         error = ?error,
                         "ignoring unrecognized or conflicted session cookie value"
@@ -878,31 +878,28 @@ mod tests {
         operation: &'static str,
     }
 
-    #[async_trait]
     impl SessionStore for FailingStore {
         async fn load_session(&self, value: String) -> saysion::Result<Option<Session>> {
             if self.operation == "load" {
-                return Err(saysion::Error::msg("injected load failure"));
+                return Err(saysion::SessionError::backend(std::io::Error::other(
+                    "injected load failure",
+                )));
             }
-            // Model a remote backend's serialization boundary: MemoryStore clones
-            // share interior state and would mutate before store_session is called.
-            match self.inner.load_session(value).await? {
-                Some(session) => {
-                    let encoded = CookieStore.store_session(session).await?.unwrap();
-                    CookieStore.load_session(encoded).await
-                }
-                None => Ok(None),
-            }
+            self.inner.load_session(value).await
         }
         async fn store_session(&self, session: Session) -> saysion::Result<Option<String>> {
             if self.operation == "save" {
-                return Err(saysion::Error::msg("injected save failure"));
+                return Err(saysion::SessionError::backend(std::io::Error::other(
+                    "injected save failure",
+                )));
             }
             self.inner.store_session(session).await
         }
         async fn destroy_session(&self, session: Session) -> saysion::Result {
             if self.operation == "destroy" {
-                return Err(saysion::Error::msg("injected destroy failure"));
+                return Err(saysion::SessionError::backend(std::io::Error::other(
+                    "injected destroy failure",
+                )));
             }
             self.inner.destroy_session(session).await
         }

@@ -306,6 +306,8 @@ impl EndpointOutRegister for writing::Redirect {
     }
 }
 
+#[cfg(feature = "fs")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
 impl EndpointOutRegister for salvo_core::fs::NamedFile {
     fn register(components: &mut Components, operation: &mut Operation) {
         // `NamedFile::send_with_method` infers `Content-Type` dynamically at runtime and

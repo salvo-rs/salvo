@@ -30,7 +30,7 @@ mime-infer = { workspace = true }
 path-slash = { workspace = true }
 percent-encoding = { workspace = true }
 rust-embed = { workspace = true, optional = true }
-salvo_core = { workspace = true, default-features = false }
+salvo_core = { workspace = true, default-features = false, features = ["fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 time = { workspace = true, features = ["formatting", "macros", "serde"] }

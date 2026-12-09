@@ -32,11 +32,12 @@ default = [
     "catcher-xml",
     "cookie",
     "fix-http1-request-uri",
+    "fs",
+    "multipart",
     "server",
     "server-handle",
     "http1",
     "http2",
-    "test",
     "aws-lc-rs",
     "matched-path",
 ]
@@ -47,6 +48,8 @@ full = [
     "catcher-xml",
     "cookie",
     "fix-http1-request-uri",
+    "fs",
+    "multipart",
     "server",
     "server-handle",
     "http1",
@@ -71,6 +74,7 @@ full = [
     "compression",
     "logging",
     "proxy",
+    "proxy-reqwest",
     "concurrency-limiter",
     "size-limiter",
     "rate-limiter",
@@ -83,11 +87,16 @@ full = [
     "cache",
     "cors",
     "csrf",
+    "csrf-bcrypt",
+    "csrf-aes-gcm",
+    "csrf-ccp",
     "flash",
     "session",
     "serve-static",
+    "serve-static-embed",
     "otel",
     "oapi",
+    "oapi-full",
     "rfc9457",
     "aws-lc-rs",
     "matched-path",
@@ -99,6 +108,8 @@ catcher-html = ["salvo_core/catcher-html"]
 catcher-json = ["salvo_core/catcher-json"]
 catcher-xml = ["salvo_core/catcher-xml"]
 fix-http1-request-uri = ["salvo_core/fix-http1-request-uri"]
+fs = ["salvo_core/fs", "salvo-oapi?/fs"]
+multipart = ["salvo_core/multipart", "salvo-oapi?/multipart"]
 server = ["salvo_core/server"]
 server-handle = ["salvo_core/server-handle"]
 http1 = ["salvo_core/http1"]
@@ -109,7 +120,7 @@ rustls = ["salvo_core/rustls"]
 native-tls = ["salvo_core/native-tls"]
 openssl = ["salvo_core/openssl"]
 unix = ["salvo_core/unix"]
-acme = ["salvo-acme"]
+acme = ["dep:salvo-acme"]
 socket2 = ["salvo_core/socket2"]
 anyhow = ["salvo_core/anyhow", "salvo-oapi?/anyhow"]
 eyre = ["salvo_core/eyre", "salvo-oapi?/eyre"]
@@ -122,9 +133,20 @@ _jwt-auth = ["dep:salvo-jwt-auth"]
 jwt-auth = ["_jwt-auth", "salvo-jwt-auth/aws-lc-rs"]
 jwt-auth-ring = ["_jwt-auth", "salvo-jwt-auth/ring"]
 catch-panic = ["salvo_extra/catch-panic"]
-compression = ["dep:salvo-compression"]
+_compression = ["dep:salvo-compression"]
+compression = [
+    "compression-brotli",
+    "compression-gzip",
+    "compression-deflate",
+    "compression-zstd",
+]
+compression-brotli = ["_compression", "salvo-compression/brotli"]
+compression-gzip = ["_compression", "salvo-compression/gzip"]
+compression-deflate = ["_compression", "salvo-compression/deflate"]
+compression-zstd = ["_compression", "salvo-compression/zstd"]
 logging = ["salvo_extra/logging"]
-proxy = ["salvo-proxy"]
+proxy = ["dep:salvo-proxy"]
+proxy-reqwest = ["proxy", "salvo-proxy/reqwest-client"]
 concurrency-limiter = ["salvo_extra/concurrency-limiter"]
 size-limiter = ["salvo_extra/size-limiter"]
 sse = ["salvo_extra/sse"]
@@ -134,43 +156,71 @@ websocket = ["salvo_extra/websocket"]
 request-id = ["salvo_extra/request-id"]
 caching-headers = ["salvo_extra/caching-headers"]
 tower-compat = ["salvo_extra/tower-compat"]
-cache = ["dep:salvo-cache"]
+cache = ["dep:salvo-cache", "salvo-cache/moka-store"]
 cors = ["dep:salvo-cors"]
 csrf = ["dep:salvo-csrf"]
+csrf-bcrypt = ["csrf", "salvo-csrf/bcrypt-cipher"]
+csrf-aes-gcm = ["csrf", "salvo-csrf/aes-gcm-cipher"]
+csrf-ccp = ["csrf", "salvo-csrf/ccp-cipher"]
 flash = ["dep:salvo-flash"]
-rate-limiter = ["dep:salvo-rate-limiter"]
-session = ["dep:salvo-session"]
-serve-static = ["dep:salvo-serve-static"]
+rate-limiter = [
+    "dep:salvo-rate-limiter",
+    "salvo-rate-limiter/moka-store",
+    "salvo-rate-limiter/fixed-guard",
+    "salvo-rate-limiter/sliding-guard",
+]
+session = [
+    "dep:salvo-session",
+    "salvo-csrf?/session-store",
+    "salvo-flash?/session-store",
+]
+serve-static = ["dep:salvo-serve-static", "fs"]
+serve-static-embed = ["serve-static", "salvo-serve-static/embed"]
 otel = ["dep:salvo-otel"]
-oapi = ["dep:salvo-oapi"]
+oapi = [
+    "dep:salvo-oapi",
+    "salvo-oapi/swagger-ui",
+    "salvo-oapi/scalar",
+    "salvo-oapi/rapidoc",
+    "salvo-oapi/redoc",
+]
+oapi-full = ["oapi", "salvo-oapi/full"]
 rfc9457 = ["salvo_core/rfc9457", "salvo-oapi?/rfc9457"]
 aws-lc-rs = [
     "salvo_core/aws-lc-rs",
+    "salvo-acme?/aws-lc-rs",
     "salvo-proxy?/aws-lc-rs",
 ]
-ring = ["salvo_core/ring", "salvo-proxy?/ring"]
+ring = [
+    "salvo_core/ring",
+    "salvo-acme?/ring",
+    "salvo-proxy?/ring",
+]
 matched-path = ["salvo_core/matched-path", "salvo-otel?/matched-path"]
 tls12 = ["salvo_core/tls12"]
-tus = ["dep:salvo-tus"]
+tus = ["dep:salvo-tus", "fs"]
 
 [dependencies]
 salvo_core = { workspace = true }
 salvo_extra = { workspace = true, optional = true }
-salvo-acme = { workspace = true, features = ["full"], optional = true }
-salvo-compression = { workspace = true, features = ["full"], optional = true }
+salvo-acme = { workspace = true, optional = true }
+salvo-compression = { workspace = true, optional = true }
 salvo-jwt-auth = { workspace = true, default-features = false, features = ["oidc"], optional = true }
-salvo-cache = { workspace = true, features = ["full"], optional = true }
+salvo-cache = { workspace = true, optional = true }
 salvo-cors = { workspace = true, optional = true }
-salvo-csrf = { workspace = true, features = ["full"], optional = true }
-salvo-flash = { workspace = true, features = ["full"], optional = true }
-salvo-rate-limiter = { workspace = true, features = ["full"], optional = true }
+salvo-csrf = { workspace = true, features = ["cookie-store", "hmac-cipher"], optional = true }
+salvo-flash = { workspace = true, features = ["cookie-store"], optional = true }
+salvo-rate-limiter = { workspace = true, optional = true }
 salvo-session = { workspace = true, optional = true }
-salvo-serve-static = { workspace = true, features = ["full"], optional = true }
-salvo-proxy = { workspace = true, features = ["full"], optional = true }
+salvo-serve-static = { workspace = true, optional = true }
+salvo-proxy = { workspace = true, features = ["hyper-client", "unix-sock-client"], optional = true }
 salvo-otel = { workspace = true, optional = true }
-salvo-oapi = { workspace = true, features = ["full"], optional = true }
+salvo-oapi = { workspace = true, optional = true }
 salvo-craft = { workspace = true, optional = true }
 salvo-tus = { workspace = true, optional = true }
+
+[dev-dependencies]
+salvo_core = { workspace = true, features = ["test"] }
 
 [lints]
 workspace = true

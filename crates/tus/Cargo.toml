@@ -19,7 +19,7 @@ default    = []
 file-store = []
 
 [dependencies]
-salvo_core    = { workspace = true, default-features = false }
+salvo_core    = { workspace = true, default-features = false, features = ["fs"] }
 thiserror     = { workspace = true }
 base64        = { workspace = true }
 tokio         = { workspace = true }
