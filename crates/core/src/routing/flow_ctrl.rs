@@ -15,8 +15,10 @@ use crate::{ConnCtrl, Depot, Handler};
 /// logic after later handlers have finished, or [`FlowCtrl::skip_rest`] to stop
 /// the remaining handlers.
 ///
-/// **Note:** when the response becomes stamped, remaining handlers are skipped.
-/// See [`Response::is_stamped`] for the exact status-code behavior.
+/// A stamped response skips the remaining handlers in a regular flow. A handler
+/// that sets a successful status and returns without calling
+/// [`FlowCtrl::call_next`] also ends the flow. Call [`FlowCtrl::call_next`]
+/// explicitly when setting a successful status ahead of downstream handlers.
 ///
 /// # Example
 ///
