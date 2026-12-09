@@ -844,8 +844,9 @@ mod tests {
             .assign_name::<FirstShared>(crate::naming::NameRule::Force("Shared"));
         assert_eq!(name_a, "Shared");
         doc_a.components.schemas.insert(
-            name_a.clone(),
-            crate::Object::new().property("from_a", crate::Object::with_type(crate::BasicType::String)),
+            name_a,
+            crate::Object::new()
+                .property("from_a", crate::Object::with_type(crate::BasicType::String)),
         );
         doc_a.paths.insert(
             "/a",
@@ -853,8 +854,10 @@ mod tests {
                 PathItemType::Get,
                 Operation::new().add_response(
                     "200",
-                    Response::new("ok")
-                        .add_content("application/json", Content::new(Ref::from_schema_name("Shared"))),
+                    Response::new("ok").add_content(
+                        "application/json",
+                        Content::new(Ref::from_schema_name("Shared")),
+                    ),
                 ),
             ),
         );
@@ -866,20 +869,21 @@ mod tests {
             .assign_name::<SecondShared>(crate::naming::NameRule::Force("Shared"));
         assert_eq!(name_b, "Shared");
         doc_b.components.schemas.insert(
-            name_b.clone(),
-            crate::Object::new().property("from_b", crate::Object::with_type(crate::BasicType::Integer)),
+            name_b,
+            crate::Object::new().property(
+                "from_b",
+                crate::Object::with_type(crate::BasicType::Integer),
+            ),
         );
         doc_b.paths.insert(
             "/b",
             PathItem::new(
                 PathItemType::Post,
                 Operation::new()
-                    .request_body(
-                        RequestBody::new().add_content(
-                            "application/json",
-                            Content::new(Ref::from_schema_name("Shared")),
-                        ),
-                    )
+                    .request_body(RequestBody::new().add_content(
+                        "application/json",
+                        Content::new(Ref::from_schema_name("Shared")),
+                    ))
                     .add_response(
                         "200",
                         Response::new("ok").add_content(
@@ -896,15 +900,18 @@ mod tests {
         assert!(value["components"]["schemas"]["Shared"]["properties"]["from_a"].is_object());
         assert!(value["components"]["schemas"]["Shared2"]["properties"]["from_b"].is_object());
         assert_eq!(
-            value["paths"]["/a"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            value["paths"]["/a"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"],
             "#/components/schemas/Shared"
         );
         assert_eq!(
-            value["paths"]["/v2/b"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            value["paths"]["/v2/b"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ["$ref"],
             "#/components/schemas/Shared2"
         );
         assert_eq!(
-            value["paths"]["/v2/b"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            value["paths"]["/v2/b"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"],
             "#/components/schemas/Shared2"
         );
     }
