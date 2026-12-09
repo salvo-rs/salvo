@@ -87,12 +87,11 @@ impl Borrow<str> for JsonKey<'_> {
 pub(crate) enum Payload<'a> {
     FormData(&'a FormData),
     JsonStr(&'a str),
-    JsonObjectBytes(&'a [u8]),
     // Behind an `Arc` so cloning a `Payload` (e.g. once per flattened field) is a
     // refcount bump instead of rebuilding the whole map.
     JsonMap(Arc<HashMap<JsonKey<'a>, &'a RawValue>>),
 }
-impl<'a> Payload<'a> {
+impl Payload<'_> {
     #[allow(dead_code)]
     pub(crate) fn is_form_data(&self) -> bool {
         matches!(*self, Self::FormData(_))
@@ -101,49 +100,8 @@ impl<'a> Payload<'a> {
         matches!(*self, Self::JsonStr(_))
     }
     pub(crate) fn is_json_map(&self) -> bool {
-        matches!(*self, Self::JsonMap(_) | Self::JsonObjectBytes(_))
+        matches!(*self, Self::JsonMap(_))
     }
-    fn into_json_map_or_self(self) -> Result<Self, ValError> {
-        match self {
-            Self::JsonObjectBytes(bytes) => {
-                let map = serde_json::from_slice::<HashMap<JsonKey<'a>, &'a RawValue>>(bytes)
-                    .map_err(ValError::custom)?;
-                Ok(Self::JsonMap(Arc::new(map)))
-            }
-            other => Ok(other),
-        }
-    }
-}
-
-fn can_direct_deserialize_json_body(metadata: &Metadata) -> bool {
-    if metadata.rename_all.is_some()
-        || metadata.deny_unknown_fields
-        || metadata.fields.is_empty()
-    {
-        return false;
-    }
-    metadata.fields.iter().all(|field| {
-        if field.flatten
-            || field.rename.is_some()
-            || !field.aliases.is_empty()
-            || field.value_delimiter.is_some()
-            || field
-                .decl_name
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_digit())
-        {
-            return false;
-        }
-        let sources = if !field.sources.is_empty() {
-            &field.sources
-        } else {
-            &metadata.default_sources
-        };
-        sources.len() == 1
-            && sources[0].from == SourceFrom::Body
-            && matches!(sources[0].parser, SourceParser::Json | SourceParser::Smart)
-    })
 }
 
 fn body_field_count(metadata: &Metadata) -> usize {
@@ -247,22 +205,15 @@ impl<'de> RequestDeserializer<'de> {
                 && let Some(data) = request.payload.get()
                 && !data.is_empty()
             {
-                if can_direct_deserialize_json_body(metadata)
-                    && data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-                {
-                    payload = Some(Payload::JsonObjectBytes(data));
-                } else {
-                    // https://github.com/serde-rs/json/issues/903
-                    payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(data)
-                    {
-                        Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
-                        Err(e) => {
-                            tracing::debug!(error = ?e, "`RequestDeserializer` json payload is not a map");
-                            let raw = serde_json::from_slice::<&RawValue>(data)?;
-                            Some(Payload::JsonStr(raw.get()))
-                        }
-                    };
-                }
+                // https://github.com/serde-rs/json/issues/903
+                payload = match serde_json::from_slice::<HashMap<JsonKey<'_>, &RawValue>>(data) {
+                    Ok(map) => Some(Payload::JsonMap(Arc::new(map))),
+                    Err(e) => {
+                        tracing::debug!(error = ?e, "`RequestDeserializer` json payload is not a map");
+                        let raw = serde_json::from_slice::<&RawValue>(data)?;
+                        Some(Payload::JsonStr(raw.get()))
+                    }
+                };
             }
         }
         Ok(RequestDeserializer {
@@ -314,15 +265,7 @@ impl<'de> RequestDeserializer<'de> {
         }
     }
 
-    fn ensure_materialized_payload(&mut self) -> Result<(), ValError> {
-        if let Some(payload) = self.payload.take() {
-            self.payload = Some(payload.into_json_map_or_self()?);
-        }
-        Ok(())
-    }
-
     fn has_value(mut self) -> Result<bool, ValError> {
-        self.ensure_materialized_payload()?;
         let metadata = self.metadata;
         for field in &metadata.fields {
             let present = if field.flatten {
@@ -567,7 +510,6 @@ impl<'de> RequestDeserializer<'de> {
                     let parser = self.real_parser(source);
                     match parser {
                         SourceParser::Json => {
-                            self.ensure_materialized_payload()?;
                             if let Some(payload) = &self.payload {
                                 match payload {
                                     Payload::FormData(form_data) => {
@@ -602,9 +544,6 @@ impl<'de> RequestDeserializer<'de> {
                                             return Ok(true);
                                         }
                                     }
-                                    Payload::JsonObjectBytes(_) => unreachable!(
-                                        "JsonObjectBytes is materialized before field-by-field lookup"
-                                    ),
                                     Payload::JsonStr(value) => {
                                         if body_field_count(self.metadata) > 1 {
                                             return Err(ValError::custom(
@@ -736,32 +675,10 @@ impl<'de> de::Deserializer<'de> for RequestDeserializer<'de> {
         visitor.visit_seq(&mut self)
     }
 
-    fn deserialize_struct<V>(
-        mut self,
-        name: &'static str,
-        fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        if !self.field_flatten
-            && let Some(Payload::JsonObjectBytes(bytes)) = self.payload
-        {
-            let mut de = serde_json::Deserializer::from_slice(bytes);
-            let value = de
-                .deserialize_struct(name, fields, visitor)
-                .map_err(ValError::custom)?;
-            de.end().map_err(ValError::custom)?;
-            return Ok(value);
-        }
-        visitor.visit_map(&mut self)
-    }
-
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
         bytes byte_buf unit unit_struct map
-        enum identifier ignored_any
+        struct enum identifier ignored_any
     }
 }
 
@@ -1541,7 +1458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_json_body_fast_path_skips_lazy_queries_and_cookies() {
+    async fn json_body_extraction_skips_lazy_queries_and_cookies() {
         #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
         #[serde(rename_all = "camelCase")]
         #[salvo(extract(default_source(from = "body", parse = "json")))]
@@ -1573,6 +1490,23 @@ mod tests {
         assert!(req.queries.get().is_none());
         #[cfg(feature = "cookie")]
         assert!(req.cookies.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn json_body_extraction_uses_last_duplicate_field() {
+        #[derive(Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct BodyOnly {
+            id: i64,
+        }
+
+        let mut req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1,"id":2}"#)
+            .build();
+
+        let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(extracted.id, 2);
     }
 
     #[tokio::test]

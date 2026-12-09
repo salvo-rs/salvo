@@ -196,7 +196,6 @@ struct ExtractibleArgs {
     default_sources: Vec<SourceInfo>,
     rename_all: Option<RenameRule>,
     serde_rename_all: Option<RenameRule>,
-    deny_unknown_fields: bool,
 }
 
 impl ExtractibleArgs {
@@ -241,8 +240,7 @@ impl ExtractibleArgs {
             }
         }
         let serde_container = serde_util::parse_container_for_deserialize(&attrs)?;
-        let serde_rename_all = serde_container.as_ref().and_then(|c| c.rename_all);
-        let deny_unknown_fields = serde_container.is_some_and(|c| c.deny_unknown_fields);
+        let serde_rename_all = serde_container.and_then(|c| c.rename_all);
         Ok(Self {
             ident,
             generics,
@@ -250,7 +248,6 @@ impl ExtractibleArgs {
             default_sources,
             rename_all,
             serde_rename_all,
-            deny_unknown_fields,
         })
     }
 }
@@ -349,11 +346,6 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
     } else {
         None
     };
-    let deny_unknown_fields = args.deny_unknown_fields.then(|| {
-        quote! {
-            metadata = metadata.deny_unknown_fields(true);
-        }
-    });
 
     for field in &mut args.fields {
         let field_ident = field
@@ -439,7 +431,6 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
         #(#default_sources)*
         #rename_all
         #serde_rename_all
-        #deny_unknown_fields
         #(#fields)*
         metadata
     };

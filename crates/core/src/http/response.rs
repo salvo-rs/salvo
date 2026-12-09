@@ -1046,7 +1046,10 @@ mod test {
             .add_original(cookie::Cookie::new("sid", "value"));
 
         let mut res = Response::with_request_cookies(&req);
-        assert_eq!(res.cookie("sid").map(|cookie| cookie.value()), Some("value"));
+        assert_eq!(
+            res.cookie("sid").map(|cookie| cookie.value()),
+            Some("value")
+        );
 
         res.cookies_mut().remove(cookie::Cookie::new("sid", ""));
         let hyper_res = res.strip_to_hyper();
