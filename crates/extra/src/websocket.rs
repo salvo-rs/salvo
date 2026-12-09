@@ -98,7 +98,6 @@ use salvo_core::http::headers::{
 };
 use salvo_core::http::{Method, StatusCode, StatusError};
 use salvo_core::rt::tokio::TokioIo;
-use salvo_core::conn::ConnCtrl;
 use salvo_core::{Error, Request, Response};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Bytes;
@@ -491,7 +490,7 @@ impl WebSocketUpgrade {
             // Doing this only after `OnUpgrade` is taken prevents a handshake that passes the
             // header checks but never upgrades from permanently disarming protection on the
             // shared keep-alive connection. No-op when the server runs without fuse protection.
-            let conn_ctrl = req.extensions().get::<ConnCtrl>().cloned();
+            let conn_ctrl = req.conn_ctrl().cloned();
             if let Some(conn_ctrl) = &conn_ctrl {
                 conn_ctrl.relax_timeouts();
             }

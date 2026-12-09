@@ -345,10 +345,10 @@ impl HyperHandler {
         let conn_ctrl = self.conn_ctrl.clone();
         req.local_addr = self.local_addr.clone();
         req.remote_addr = self.remote_addr.clone();
-        // Expose the connection control on the request so protocol-upgrade handlers
-        // (e.g. WebSocket) can relax the transport fuse timers for the long-lived
-        // connection they are about to take over.
-        req.extensions_mut().insert(conn_ctrl.clone());
+        // Expose the connection control inline on the request so protocol-upgrade handlers
+        // (e.g. WebSocket) and `Request::tls_info` can inspect it without allocating an
+        // `http::Extensions` map on every request.
+        req.conn_ctrl = Some(conn_ctrl.clone());
         #[cfg(feature = "response-observers")]
         let response_observers = Arc::new(crate::http::request::ResponseObservers::default());
         #[cfg(feature = "response-observers")]
@@ -358,7 +358,7 @@ impl HyperHandler {
         #[cfg(not(feature = "cookie"))]
         let mut res = Response::new();
         #[cfg(feature = "cookie")]
-        let mut res = Response::with_request_cookies(&req.cookies);
+        let mut res = Response::with_request_cookies(&req);
         if let Some(alt_svc_h3) = &self.alt_svc_h3
             && !res.headers().contains_key(ALT_SVC)
         {
@@ -1390,5 +1390,29 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(ok_res.status_code, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn inline_conn_ctrl_and_lazy_cookies_avoid_per_request_extensions_and_jar_parse() {
+        #[handler]
+        async fn inspect(req: &mut Request, res: &mut Response) {
+            assert!(req.conn_ctrl().is_some());
+            assert!(req.extensions().is_empty());
+            #[cfg(feature = "cookie")]
+            {
+                assert!(req.cookies.get().is_none());
+                assert!(res.cookies.get().is_none());
+            }
+            res.render("ok");
+        }
+
+        let service = Service::new(Router::with_path("inspect").get(inspect));
+        let res = TestClient::get("http://localhost/inspect")
+            .add_header("cookie", "sid=abc123; theme=dark", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        #[cfg(feature = "cookie")]
+        assert!(res.cookies.get().is_none());
     }
 }
