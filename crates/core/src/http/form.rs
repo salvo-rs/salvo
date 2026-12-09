@@ -1,19 +1,32 @@
 //! Form parse module.
+#[cfg(feature = "multipart")]
 use std::ffi::OsStr;
+#[cfg(feature = "multipart")]
 use std::io::Write;
+#[cfg(feature = "multipart")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "multipart")]
 use std::sync::Arc;
+#[cfg(feature = "multipart")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "multipart")]
 use base64::engine::Engine;
+#[cfg(feature = "multipart")]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::{Bytes, BytesMut};
-use futures_util::stream::{Stream, TryStream, TryStreamExt};
+#[cfg(feature = "multipart")]
+use futures_util::stream::TryStream;
+use futures_util::stream::{Stream, TryStreamExt};
 use mime::Mime;
 use multimap::MultiMap;
+#[cfg(feature = "multipart")]
 use multra::{Constraints, Field, Multipart, SizeLimit};
+#[cfg(feature = "multipart")]
 use rand::TryRng;
+#[cfg(feature = "multipart")]
 use rand::rngs::SysRng;
+#[cfg(feature = "multipart")]
 use tempfile::Builder;
 
 use crate::http::ParseError;
@@ -100,6 +113,8 @@ pub struct FormData {
     pub fields: MultiMap<String, String>,
     /// Name-value pairs for temporary files. Technically, these are form data parts with a
     /// filename specified in the part's `Content-Disposition`.
+    #[cfg(feature = "multipart")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
     pub files: MultiMap<String, FilePart>,
 }
 
@@ -110,24 +125,67 @@ impl FormData {
     pub fn new() -> Self {
         Self {
             fields: MultiMap::new(),
+            #[cfg(feature = "multipart")]
             files: MultiMap::new(),
         }
     }
 
-    /// Parse MIME `multipart/*` information from a stream as a `FormData`.
+    /// Parse MIME `multipart/*` or `application/x-www-form-urlencoded` information from a stream as
+    /// a `FormData`.
     pub(crate) async fn read<S, O, E>(
         headers: &HeaderMap,
         body: S,
-        limits: FormLimits,
+        #[cfg_attr(not(feature = "multipart"), allow(unused_variables))] limits: FormLimits,
     ) -> Result<Self, ParseError>
     where
         S: Stream<Item = Result<O, E>> + Send,
         O: Into<Bytes> + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        Self::read_with_directory(headers, body, limits, temporary_directory).await
+        #[cfg(feature = "multipart")]
+        {
+            Self::read_with_directory(headers, body, limits, temporary_directory).await
+        }
+        #[cfg(not(feature = "multipart"))]
+        {
+            Self::read_urlencoded_only(headers, body).await
+        }
     }
 
+    #[cfg(not(feature = "multipart"))]
+    async fn read_urlencoded_only<S, O, E>(headers: &HeaderMap, body: S) -> Result<Self, ParseError>
+    where
+        S: Stream<Item = Result<O, E>> + Send,
+        O: Into<Bytes> + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let content_type: Option<Mime> = headers
+            .get(CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        match content_type {
+            Some(content_type) if content_type.subtype() == mime::WWW_FORM_URLENCODED => {
+                futures_util::pin_mut!(body);
+                let mut data = BytesMut::new();
+                while let Some(chunk) = body.try_next().await.map_err(|e| {
+                    let err = e.into();
+                    if err.is::<http_body_util::LengthLimitError>() {
+                        ParseError::PayloadTooLarge
+                    } else {
+                        ParseError::other(err)
+                    }
+                })? {
+                    data.extend_from_slice(&chunk.into());
+                }
+                let mut form_data = Self::new();
+                form_data.fields = form_urlencoded::parse(&data).into_owned().collect();
+                Ok(form_data)
+            }
+            _ => Err(ParseError::InvalidContentType),
+        }
+    }
+
+    #[cfg(feature = "multipart")]
     async fn read_with_directory<S, O, E>(
         headers: &HeaderMap,
         body: S,
@@ -214,6 +272,9 @@ impl Default for FormData {
         Self::new()
     }
 }
+cfg_feature! {
+    #![feature = "multipart"]
+
 /// A file that is to be inserted into a `multipart/*` or alternatively an uploaded file that
 /// was received as part of `multipart/*` parsing.
 #[derive(Clone, Debug)]
@@ -486,8 +547,9 @@ fn text_nonce() -> String {
 
     URL_SAFE_NO_PAD.encode(raw)
 }
+}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "multipart"))]
 mod tests {
     use std::time::Duration;
 

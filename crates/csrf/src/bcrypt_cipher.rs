@@ -18,7 +18,7 @@ use super::CsrfCipher;
 pub struct BcryptCipher {
     cost: u32,
     token_size: usize,
-    secret: Option<[u8; 32]>,
+    secret: [u8; 32],
 }
 
 impl Debug for BcryptCipher {
@@ -30,24 +30,15 @@ impl Debug for BcryptCipher {
     }
 }
 
-impl Default for BcryptCipher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl BcryptCipher {
-    /// Create a new unkeyed `BcryptCipher`.
-    ///
-    /// When paired with [`CookieStore`](crate::CookieStore), prefer [`CookieStore::host_prefixed`]
-    /// or [`BcryptCipher::with_secret`] to bind proofs to a server secret.
+    /// Create a new `BcryptCipher` keyed with a 32-byte server secret.
     #[inline]
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(secret: [u8; 32]) -> Self {
         Self {
             cost: 8,
             token_size: 32,
-            secret: None,
+            secret,
         }
     }
 
@@ -55,33 +46,24 @@ impl BcryptCipher {
     #[inline]
     #[must_use]
     pub fn with_secret(secret: [u8; 32]) -> Self {
-        Self {
-            cost: 8,
-            token_size: 32,
-            secret: Some(secret),
-        }
+        Self::new(secret)
     }
 
-    /// Sets a 32-byte server secret mixed into every generated and verified bcrypt input.
+    /// Replaces the 32-byte server secret mixed into every generated and verified bcrypt input.
     #[inline]
     #[must_use]
     pub fn secret(mut self, secret: [u8; 32]) -> Self {
-        assert!(
-            self.token_size <= 40,
-            "keyed BcryptCipher token_size must be at most 40 so secret + token fits within 72 bytes"
-        );
-        self.secret = Some(secret);
+        self.secret = secret;
         self
     }
 
-    /// Sets the length of the token.
+    /// Sets the length of the token (`8..=40` so `secret + token` fits within bcrypt's 72-byte limit).
     #[inline]
     #[must_use]
     pub fn token_size(mut self, token_size: usize) -> Self {
-        let max_len = if self.secret.is_some() { 40 } else { 72 };
         assert!(
-            (8..=max_len).contains(&token_size),
-            "length must be between 8 and {max_len}"
+            (8..=40).contains(&token_size),
+            "length must be between 8 and 40"
         );
         self.token_size = token_size;
         self
@@ -166,15 +148,10 @@ impl CsrfCipher for BcryptCipher {
 
 impl BcryptCipher {
     fn bcrypt_input(&self, token: &[u8]) -> Vec<u8> {
-        match &self.secret {
-            Some(secret) => {
-                let mut buf = Vec::with_capacity(secret.len() + token.len());
-                buf.extend_from_slice(secret);
-                buf.extend_from_slice(token);
-                buf
-            }
-            None => token.to_vec(),
-        }
+        let mut buf = Vec::with_capacity(self.secret.len() + token.len());
+        buf.extend_from_slice(&self.secret);
+        buf.extend_from_slice(token);
+        buf
     }
 }
 
@@ -254,57 +231,57 @@ mod tests {
 
     #[test]
     fn test_bcrypt_cipher_new() {
-        let cipher = BcryptCipher::new();
+        let cipher = BcryptCipher::new([7u8; 32]);
         assert_eq!(cipher.cost, 8);
         assert_eq!(cipher.token_size, 32);
     }
 
     #[test]
     fn test_bcrypt_cipher_with_token_size() {
-        let cipher = BcryptCipher::new().token_size(16);
+        let cipher = BcryptCipher::new([7u8; 32]).token_size(16);
         assert_eq!(cipher.token_size, 16);
     }
 
     #[test]
     fn test_bcrypt_cipher_with_min_token_size() {
-        let cipher = BcryptCipher::new().token_size(8);
+        let cipher = BcryptCipher::new([7u8; 32]).token_size(8);
         assert_eq!(cipher.token_size, 8);
     }
 
     #[test]
-    #[should_panic(expected = "length must be between 8 and 72")]
+    #[should_panic(expected = "length must be between 8 and 40")]
     fn test_bcrypt_cipher_with_too_small_token_size() {
-        let _ = BcryptCipher::new().token_size(7);
+        let _ = BcryptCipher::new([7u8; 32]).token_size(7);
     }
 
     #[test]
-    #[should_panic(expected = "length must be between 8 and 72")]
+    #[should_panic(expected = "length must be between 8 and 40")]
     fn test_bcrypt_cipher_with_too_large_token_size() {
-        let _ = BcryptCipher::new().token_size(73);
+        let _ = BcryptCipher::new([7u8; 32]).token_size(41);
     }
 
     #[test]
     fn test_bcrypt_cipher_with_cost() {
-        let cipher = BcryptCipher::new().cost(10);
+        let cipher = BcryptCipher::new([7u8; 32]).cost(10);
         assert_eq!(cipher.cost, 10);
     }
 
     #[test]
     #[should_panic(expected = "cost must be between 4 and 31")]
     fn test_bcrypt_cipher_with_invalid_cost() {
-        let _ = BcryptCipher::new().cost(32);
+        let _ = BcryptCipher::new([7u8; 32]).cost(32);
     }
 
     #[test]
     fn test_bcrypt_cipher_verify_and_generate() {
-        let cipher = BcryptCipher::new();
+        let cipher = BcryptCipher::new([7u8; 32]).cost(4);
         let (token, proof) = cipher.generate();
         assert!(cipher.verify(&token, &proof));
     }
 
     #[test]
     fn test_bcrypt_cipher_verify_invalid_token() {
-        let cipher = BcryptCipher::new();
+        let cipher = BcryptCipher::new([7u8; 32]).cost(4);
         let (token, proof) = cipher.generate();
         let invalid_token = URL_SAFE_NO_PAD.encode(vec![0; token.len()]);
         assert!(!cipher.verify(&invalid_token, &proof));
@@ -314,14 +291,14 @@ mod tests {
     fn test_bcrypt_cipher_rejects_a_different_cost() {
         // Keep both test costs small: rejection is tested with a real hash, not
         // by ever evaluating an expensive attacker-selected cost.
-        let cipher = BcryptCipher::new().cost(4);
-        let (token, proof) = BcryptCipher::new().cost(5).generate();
+        let cipher = BcryptCipher::new([7u8; 32]).cost(4);
+        let (token, proof) = BcryptCipher::new([7u8; 32]).cost(5).generate();
         assert!(!cipher.verify(&token, &proof));
     }
 
     #[test]
     fn test_bcrypt_cipher_rejects_malformed_input() {
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = BcryptCipher::new([7u8; 32]).cost(4);
         let (token, proof) = cipher.generate();
         assert!(!cipher.verify(&format!("{token}A"), &proof));
         assert!(!cipher.verify(&token, &format!("{proof}A")));
@@ -333,10 +310,9 @@ mod tests {
     }
 
     #[test]
-    fn keyed_bcrypt_cipher_rejects_unkeyed_or_wrong_secret_proofs_and_hides_secret() {
-        let keyed = BcryptCipher::with_secret([0u8; 32]).cost(4);
+    fn keyed_bcrypt_cipher_rejects_wrong_secret_proofs_and_hides_secret() {
+        let keyed = BcryptCipher::new([0u8; 32]).cost(4);
         let other = BcryptCipher::with_secret([1u8; 32]).cost(4);
-        let unkeyed = BcryptCipher::new().cost(4);
 
         let debug = format!("{keyed:?}");
         assert!(debug.contains("token_size"));
@@ -345,9 +321,5 @@ mod tests {
         let (token, keyed_proof) = keyed.generate();
         assert!(keyed.verify(&token, &keyed_proof));
         assert!(!other.verify(&token, &keyed_proof));
-        assert!(!unkeyed.verify(&token, &keyed_proof));
-
-        let (unkeyed_token, unkeyed_proof) = unkeyed.generate();
-        assert!(!keyed.verify(&unkeyed_token, &unkeyed_proof));
     }
 }

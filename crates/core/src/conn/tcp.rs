@@ -30,6 +30,7 @@ use crate::service::HyperHandler;
 pub struct TcpListener<T> {
     local_addr: T,
     ttl: Option<u32>,
+    nodelay: bool,
     #[cfg(feature = "socket2")]
     backlog: Option<u32>,
 }
@@ -38,6 +39,7 @@ impl<T: Debug> Debug for TcpListener<T> {
         f.debug_struct("TcpListener")
             .field("local_addr", &self.local_addr)
             .field("ttl", &self.ttl)
+            .field("nodelay", &self.nodelay)
             .finish()
     }
 }
@@ -50,6 +52,7 @@ impl<T: ToSocketAddrs + Send + 'static> TcpListener<T> {
         Self {
             local_addr,
             ttl: None,
+            nodelay: false,
         }
     }
     /// Bind to socket address.
@@ -59,6 +62,7 @@ impl<T: ToSocketAddrs + Send + 'static> TcpListener<T> {
         Self {
             local_addr,
             ttl: None,
+            nodelay: false,
             backlog: None,
         }
     }
@@ -118,6 +122,24 @@ impl<T: ToSocketAddrs + Send + 'static> TcpListener<T> {
         self
     }
 
+    /// Sets the `TCP_NODELAY` option on every accepted connection.
+    ///
+    /// When enabled, Nagle's algorithm is turned off for accepted sockets, so small
+    /// writes are sent at once instead of waiting until earlier data is acknowledged.
+    /// With Nagle on, a peer that delays its ACK can hold such a write back for tens of
+    /// milliseconds. Small writes are common with HTTP/2 frames, streamed responses,
+    /// server-sent events and WebSocket messages.
+    ///
+    /// The default is `false`: accepted sockets keep the operating system's setting,
+    /// which normally leaves Nagle's algorithm on.
+    ///
+    /// TLS listeners built from this listener apply the option to their TCP sockets too.
+    #[must_use]
+    pub fn nodelay(mut self, nodelay: bool) -> Self {
+        self.nodelay = nodelay;
+        self
+    }
+
     cfg_feature! {
         #![feature = "socket2"]
         /// Set backlog capacity.
@@ -147,7 +169,9 @@ where
             inner.set_ttl(ttl)?;
         }
 
-        Ok(inner.try_into()?)
+        let mut acceptor = TcpAcceptor::try_from(inner)?;
+        acceptor.set_nodelay(self.nodelay);
+        Ok(acceptor)
     }
 }
 /// `TcpAcceptor` is used to accept a TCP connection.
@@ -155,6 +179,7 @@ where
 pub struct TcpAcceptor {
     inner: TokioTcpListener,
     holdings: Vec<Holding>,
+    nodelay: bool,
     // Both the socket and the admission future survive a cancelled accept call.
     pending: Option<PendingAdmission<TcpStream>>,
 }
@@ -186,6 +211,21 @@ impl TcpAcceptor {
         self.inner.set_ttl(ttl)
     }
 
+    /// Returns whether `TCP_NODELAY` is set on accepted connections.
+    #[must_use]
+    pub fn nodelay(&self) -> bool {
+        self.nodelay
+    }
+
+    /// Sets whether `TCP_NODELAY` is set on connections accepted from now on.
+    ///
+    /// Use this when the acceptor is built from a [`tokio::net::TcpListener`] with
+    /// `TryFrom`; otherwise prefer [`TcpListener::nodelay`]. See that method for why
+    /// the option matters.
+    pub fn set_nodelay(&mut self, nodelay: bool) {
+        self.nodelay = nodelay;
+    }
+
     /// Convert this `TcpAcceptor` into a boxed `DynTcpAcceptor`.
     pub fn into_boxed(self) -> Box<dyn DynTcpAcceptor> {
         Box::new(ToDynTcpAcceptor(self))
@@ -207,6 +247,7 @@ impl TryFrom<TokioTcpListener> for TcpAcceptor {
         Ok(Self {
             inner,
             holdings,
+            nodelay: false,
             pending: None,
         })
     }
@@ -249,6 +290,13 @@ impl Acceptor for TcpAcceptor {
             let Some(admitted) = decision else { continue };
             let conn_ctrl = pending.conn_ctrl;
             let fuse_config = admitted.config;
+            // A failure here must not stop the accept loop: the connection still works,
+            // only with Nagle's algorithm on.
+            if self.nodelay
+                && let Err(error) = pending.incoming.set_nodelay(true)
+            {
+                tracing::debug!(?error, "failed to set TCP_NODELAY on accepted connection");
+            }
             return Ok(Accepted {
                 coupler: TcpCoupler::new(),
                 stream: StraightStream::new(
@@ -481,6 +529,40 @@ mod tests {
 
         let Accepted { mut stream, .. } = acceptor.accept(None).await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 150);
+    }
+
+    async fn accepted_nodelay(acceptor: &mut TcpAcceptor) -> bool {
+        let addr = acceptor.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let Accepted { stream, .. } =
+            tokio::time::timeout(Duration::from_secs(3), acceptor.accept(None))
+                .await
+                .unwrap()
+                .unwrap();
+        stream.get_ref().nodelay().unwrap()
+    }
+
+    #[tokio::test]
+    async fn nodelay_is_off_by_default() {
+        let mut acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        assert!(!acceptor.nodelay());
+        assert!(!accepted_nodelay(&mut acceptor).await);
+    }
+
+    #[tokio::test]
+    async fn nodelay_applies_to_accepted_connections() {
+        let mut acceptor = TcpListener::new("127.0.0.1:0").nodelay(true).bind().await;
+        assert!(acceptor.nodelay());
+        assert!(accepted_nodelay(&mut acceptor).await);
+    }
+
+    #[tokio::test]
+    async fn set_nodelay_applies_to_acceptor_from_tokio_listener() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut acceptor = TcpAcceptor::try_from(listener).unwrap();
+        assert!(!accepted_nodelay(&mut acceptor).await);
+        acceptor.set_nodelay(true);
+        assert!(accepted_nodelay(&mut acceptor).await);
     }
 
     struct AdmissionState {

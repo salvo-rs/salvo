@@ -19,19 +19,31 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["ring"]
-full = ["quinn", "ring"]
-aws-lc-rs = ["salvo_core/aws-lc-rs", "tokio-rustls/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
-ring = ["salvo_core/ring", "tokio-rustls/ring", "quinn?/rustls-ring"]
+default = ["aws-lc-rs"]
+full = ["quinn", "aws-lc-rs"]
+aws-lc-rs = [
+    "certon/aws-lc-rs",
+    "rcgen/aws_lc_rs",
+    "salvo_core/aws-lc-rs",
+    "tokio-rustls/aws-lc-rs",
+    "quinn?/rustls-aws-lc-rs",
+]
+ring = [
+    "certon/ring",
+    "rcgen/ring",
+    "salvo_core/ring",
+    "tokio-rustls/ring",
+    "quinn?/rustls-ring",
+]
 quinn = ["salvo_core/quinn", "dep:futures-util", "dep:quinn"]
 
 [dependencies]
-certon = { workspace = true }
+certon = { workspace = true, default-features = false, features = ["zerossl", "dns-01", "rsa-keys"] }
 futures-util = { workspace = true, features = ["io"], optional = true }
 quinn = { workspace = true, optional = true, default-features = false, features = [
     "runtime-tokio",
 ] }
-rcgen = { workspace = true }
+rcgen = { workspace = true, default-features = false, features = ["crypto", "pem"] }
 salvo_core = { workspace = true, features = ["http1", "http2", "rustls"] }
 sha2 = { workspace = true }
 tokio = { workspace = true }

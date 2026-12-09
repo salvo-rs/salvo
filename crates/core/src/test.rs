@@ -1,5 +1,5 @@
 //! Utilities for testing application.
-//! 
+//!
 //! # Example
 //!
 //! ```no_run
@@ -24,11 +24,11 @@
 //! mod tests {
 //!     use salvo_core::prelude::*;
 //!     use salvo_core::test::{ResponseExt, TestClient};
-//! 
+//!
 //!     #[tokio::test]
 //!     async fn test_hello() {
 //!         let service = Service::new(super::route());
-//! 
+//!
 //!         let content = TestClient::get("http://0.0.0.0:8698/")
 //!             .send(&service)
 //!             .await
@@ -41,10 +41,10 @@
 //! ```
 
 mod client;
-mod request;
-mod response;
 #[cfg(all(test, feature = "server", feature = "quinn"))]
 mod quinn_accept;
+mod request;
+mod response;
 pub use client::TestClient;
 pub use request::{RequestBuilder, SendTarget};
 pub use response::ResponseExt;

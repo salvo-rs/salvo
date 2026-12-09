@@ -28,7 +28,7 @@ quote.workspace = true
 syn = { workspace = true, features = ["full", "parsing", "visit-mut"] }
 
 [dev-dependencies]
-salvo = { path = "../salvo", features = ["oapi"] }
+salvo = { path = "../salvo", features = ["oapi", "test"] }
 tokio.workspace = true
 
 [lints]

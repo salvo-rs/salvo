@@ -24,7 +24,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_sessions_pair_cannot_be_injected_through_a_cookie() {
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = BcryptCipher::new([0x42; 32]).cost(4);
         let store = SessionStore::new();
         let mut attacker = Depot::new();
         attacker.set_session(Session::new());

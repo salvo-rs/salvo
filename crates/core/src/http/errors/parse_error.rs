@@ -77,6 +77,8 @@ pub enum ParseError {
     InvalidRange,
 
     /// A multra error. Variant name is kept for backward compatibility.
+    #[cfg(feature = "multipart")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
     #[error("multra error: {0}")]
     Multer(#[source] multra::Error),
 
@@ -101,6 +103,7 @@ pub enum ParseError {
     Other(BoxedError),
 }
 
+#[cfg(feature = "multipart")]
 impl From<multra::Error> for ParseError {
     fn from(error: multra::Error) -> Self {
         let mut source: &(dyn std::error::Error + 'static) = &error;
@@ -151,6 +154,7 @@ mod tests {
     use super::*;
     use crate::prelude::*;
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_native_limits_are_payload_too_large() {
         for error in [

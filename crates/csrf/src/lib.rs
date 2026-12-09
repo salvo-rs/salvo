@@ -68,23 +68,23 @@ cfg_feature! {
     mod bcrypt_cipher;
     pub use bcrypt_cipher::BcryptCipher;
 
-    /// Helper function to create a `Csrf` use `BcryptCipher`.
-    pub fn bcrypt_csrf<S>(store: S, finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, S> where S: CsrfStore {
-        Csrf::new(BcryptCipher::new(), store, finder)
+    /// Helper function to create a `Csrf` using a keyed `BcryptCipher`.
+    pub fn bcrypt_csrf<S>(secret: [u8; 32], store: S, finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, S> where S: CsrfStore {
+        Csrf::new(BcryptCipher::new(secret), store, finder)
     }
 }
 cfg_feature! {
     #![all(feature = "bcrypt-cipher", feature = "cookie-store")]
-    /// Helper function to create a `Csrf` use `BcryptCipher` and `CookieStore`.
-    pub fn bcrypt_cookie_csrf(finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, CookieStore> {
-        Csrf::new(BcryptCipher::new(), CookieStore::new(), finder)
+    /// Helper function to create a `Csrf` using a keyed `BcryptCipher` and `CookieStore`.
+    pub fn bcrypt_cookie_csrf(secret: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, CookieStore> {
+        Csrf::new(BcryptCipher::new(secret), CookieStore::new(), finder)
     }
 }
 cfg_feature! {
     #![all(feature = "bcrypt-cipher", feature = "session-store")]
-    /// Helper function to create a `Csrf` use `BcryptCipher` and `SessionStore`.
-    pub fn bcrypt_session_csrf(finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, SessionStore> {
-        Csrf::new(BcryptCipher::new(), SessionStore::new(), finder)
+    /// Helper function to create a `Csrf` using a keyed `BcryptCipher` and `SessionStore`.
+    pub fn bcrypt_session_csrf(secret: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<BcryptCipher, SessionStore> {
+        Csrf::new(BcryptCipher::new(secret), SessionStore::new(), finder)
     }
 }
 
@@ -297,7 +297,8 @@ where
 }
 
 impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
-    /// Create a new instance.
+    /// Create a new instance with [`CsrfRotationPolicy::PerSession`] and per-response BREACH
+    /// one-time-pad token masking enabled by default.
     #[inline]
     #[must_use]
     pub fn new(cipher: C, store: S, finder: impl CsrfTokenFinder) -> Self {
@@ -307,7 +308,7 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
             skipper: Box::new(default_skipper),
             finders: vec![Box::new(finder)],
             rotation_policy: CsrfRotationPolicy::PerSession,
-            token_masking: false,
+            token_masking: true,
         }
     }
 
@@ -339,10 +340,10 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
 
     /// Enables or disables per-response one-time-pad masking on [`CsrfDepotExt::csrf_token`].
     ///
-    /// When enabled, the stored session/cookie secret stays stable across browser tabs while
-    /// [`CsrfDepotExt::csrf_token`] exposes a freshly masked token (`m.<base64url>`) on every
-    /// response to mitigate BREACH compression side-channel attacks, and incoming unsafe
-    /// requests must submit a masked token matching the stored secret. Defaults to `false`.
+    /// When enabled (the default), the stored session/cookie secret stays stable across browser
+    /// tabs while [`CsrfDepotExt::csrf_token`] exposes a freshly masked token (`m.<base64url>`)
+    /// on every response to mitigate BREACH compression side-channel attacks, and incoming unsafe
+    /// requests must submit a masked token matching the stored secret.
     #[inline]
     #[must_use]
     pub fn token_masking(mut self, enabled: bool) -> Self {
@@ -558,16 +559,19 @@ mod tests {
         }
         let service = Service::new(
             Router::new()
-                .hoop(Csrf::new(
-                    AsyncCipher,
-                    CookieStore::new(),
-                    HeaderFinder::new("x-csrf-token"),
-                ))
+                .hoop(
+                    Csrf::new(
+                        AsyncCipher,
+                        CookieStore::new(),
+                        HeaderFinder::new("x-csrf-token"),
+                    )
+                    .token_masking(false),
+                )
                 .get(get_index)
                 .post(post_token),
         );
         let mut issued = TestClient::get("http://localhost/").send(&service).await;
-        let cookie = issued.cookie("salvo.csrf").unwrap().to_string();
+        let cookie = issued.cookie("__Host-salvo.csrf").unwrap().to_string();
         assert_eq!(issued.take_string().await.unwrap(), "token");
         let accepted = TestClient::post("http://localhost/")
             .add_header("cookie", cookie, true)
@@ -596,11 +600,14 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let service = Service::new(
             Router::new()
-                .hoop(Csrf::new(
-                    CountingCipher(calls.clone()),
-                    CookieStore::new(),
-                    HeaderFinder::new("x-csrf-token"),
-                ))
+                .hoop(
+                    Csrf::new(
+                        CountingCipher(calls.clone()),
+                        CookieStore::unprefixed(),
+                        HeaderFinder::new("x-csrf-token"),
+                    )
+                    .token_masking(false),
+                )
                 .post(post_index),
         );
 
@@ -671,10 +678,25 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestCipher(std::sync::atomic::AtomicUsize);
+
+    impl CsrfCipher for TestCipher {
+        fn verify(&self, token: &str, proof: &str) -> bool {
+            proof == format!("proof-{token}")
+        }
+        fn generate(&self) -> (String, String) {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let token = format!("secret-token-{n}");
+            let proof = format!("proof-{token}");
+            (token, proof)
+        }
+    }
+
     #[tokio::test]
     async fn test_extension_methods_require_valid_csrf_tokens() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -684,7 +706,8 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap().to_string();
+        assert!(token.starts_with("m."));
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap().to_string();
 
         for method in ["PROPFIND", "CUSTOM-WRITE"] {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -712,14 +735,15 @@ mod tests {
                 .send(&service)
                 .await;
             assert_eq!(res.status_code.unwrap(), StatusCode::OK, "{method}");
-            assert_eq!(res.take_string().await.unwrap(), token);
+            let next_masked = res.take_string().await.unwrap();
+            assert!(next_masked.starts_with("m."));
         }
     }
 
     #[tokio::test]
     async fn test_custom_skipper_replaces_safe_method_default() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         )
@@ -744,7 +768,7 @@ mod tests {
     #[tokio::test]
     async fn test_exposes_csrf_request_extensions() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -756,7 +780,7 @@ mod tests {
     #[tokio::test]
     async fn test_adds_csrf_cookie_sets_request_token() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -765,15 +789,15 @@ mod tests {
         let mut res = TestClient::get("http://127.0.0.1:5801").send(router).await;
 
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
-        assert_ne!(res.take_string().await.unwrap(), "");
-        assert_ne!(res.cookie("salvo.csrf"), None);
+        assert!(res.take_string().await.unwrap().starts_with("m."));
+        assert_ne!(res.cookie("__Host-salvo.csrf"), None);
     }
 
     #[cfg(feature = "session-store")]
     #[tokio::test]
     async fn test_session_store_without_session_middleware_returns_server_error() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             SessionStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -788,10 +812,11 @@ mod tests {
     #[tokio::test]
     async fn test_per_session_reuses_token_across_safe_requests() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
-        );
+        )
+        .token_masking(false);
         let router = Router::new().hoop(csrf).get(get_index);
         let service = Service::new(router);
 
@@ -800,7 +825,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token1 = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
         let cookie_header = cookie.to_string();
 
         let mut res = TestClient::get("http://127.0.0.1:5801")
@@ -816,10 +841,11 @@ mod tests {
     #[tokio::test]
     async fn test_per_request_rotates_token_across_safe_requests() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         )
+        .token_masking(false)
         .rotation_policy(CsrfRotationPolicy::PerRequest);
         let router = Router::new().hoop(csrf).get(get_index);
         let service = Service::new(router);
@@ -829,7 +855,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token1 = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
         let cookie_header = cookie.to_string();
 
         let mut res = TestClient::get("http://127.0.0.1:5801")
@@ -838,7 +864,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token2 = res.take_string().await.unwrap();
-        let rotated_cookie = res.cookie("salvo.csrf").unwrap();
+        let rotated_cookie = res.cookie("__Host-salvo.csrf").unwrap();
         let rotated_token = rotated_cookie.value().split_once('.').unwrap().0;
 
         assert_ne!(token1, token2);
@@ -848,10 +874,11 @@ mod tests {
     #[tokio::test]
     async fn test_per_request_rotates_token_after_successful_unsafe_request() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         )
+        .token_masking(false)
         .rotation_policy(CsrfRotationPolicy::PerRequest);
         let router = Router::new().hoop(csrf).get(get_index).post(post_token);
         let service = Service::new(router);
@@ -861,7 +888,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token1 = res.take_string().await.unwrap();
-        let cookie1 = res.cookie("salvo.csrf").unwrap();
+        let cookie1 = res.cookie("__Host-salvo.csrf").unwrap();
         let cookie1_header = cookie1.to_string();
 
         let mut res = TestClient::post("http://127.0.0.1:5801")
@@ -871,7 +898,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         let token2 = res.take_string().await.unwrap();
-        let cookie2 = res.cookie("salvo.csrf").unwrap();
+        let cookie2 = res.cookie("__Host-salvo.csrf").unwrap();
         let cookie2_header = cookie2.to_string();
         let rotated_token = cookie2.value().split_once('.').unwrap().0;
 
@@ -899,7 +926,7 @@ mod tests {
     #[tokio::test]
     async fn test_validates_token_in_header() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -912,7 +939,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -931,7 +958,7 @@ mod tests {
     #[tokio::test]
     async fn test_custom_skipper_bypasses_csrf_validation() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         )
@@ -947,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn test_validates_token_in_custom_header() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-mycsrf-header"),
         );
@@ -960,7 +987,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -979,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn test_validates_token_in_query() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("csrf-token"),
         );
@@ -992,7 +1019,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1024,7 +1051,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1057,7 +1084,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1072,13 +1099,10 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
         assert_eq!(res.take_string().await.unwrap(), "POST");
     }
+    #[cfg(feature = "bcrypt-cipher")]
     #[tokio::test]
     async fn test_validates_token_in_alternate_form() {
-        let csrf = Csrf::new(
-            BcryptCipher::new(),
-            CookieStore::new(),
-            FormFinder::new("my-csrf-token"),
-        );
+        let csrf = bcrypt_cookie_csrf([9u8; 32], FormFinder::new("my-csrf-token"));
         let router = Router::new().hoop(csrf).get(get_index).post(post_index);
         let service = Service::new(router);
 
@@ -1088,7 +1112,7 @@ mod tests {
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
         let csrf_token = res.take_string().await.unwrap();
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1106,7 +1130,7 @@ mod tests {
     #[tokio::test]
     async fn test_rejects_short_token() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -1118,7 +1142,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1140,7 +1164,7 @@ mod tests {
     #[tokio::test]
     async fn test_rejects_invalid_base64_token() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -1152,7 +1176,7 @@ mod tests {
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
 
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1174,7 +1198,7 @@ mod tests {
     #[tokio::test]
     async fn test_rejects_mismatched_token() {
         let csrf = Csrf::new(
-            BcryptCipher::new(),
+            TestCipher::default(),
             CookieStore::new(),
             HeaderFinder::new("x-csrf-token"),
         );
@@ -1191,7 +1215,7 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(res.status_code.unwrap(), StatusCode::OK);
-        let cookie = res.cookie("salvo.csrf").unwrap();
+        let cookie = res.cookie("__Host-salvo.csrf").unwrap();
 
         let res = TestClient::post("http://127.0.0.1:5801")
             .send(&service)
@@ -1213,8 +1237,7 @@ mod tests {
     #[cfg(feature = "hmac-cipher")]
     #[tokio::test]
     async fn token_masking_randomizes_each_response_and_accepts_multiple_tabs() {
-        let csrf =
-            hmac_cookie_csrf([7u8; 32], HeaderFinder::new("x-csrf-token")).token_masking(true);
+        let csrf = hmac_cookie_csrf([7u8; 32], HeaderFinder::new("x-csrf-token"));
         let router = Router::new().hoop(csrf).get(get_index).post(post_index);
         let service = Service::new(router);
 
@@ -1223,7 +1246,7 @@ mod tests {
             .await;
         assert_eq!(first.status_code, Some(StatusCode::OK));
         let cookie_pair = first
-            .cookie("salvo.csrf")
+            .cookie("__Host-salvo.csrf")
             .unwrap()
             .to_string()
             .split_once(';')

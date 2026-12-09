@@ -10,8 +10,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use salvo_core::routing::PathState;
-use salvo_core::test::TestClient;
-use salvo_core::{Router, handler};
+use salvo_core::{Request, Router, handler};
 
 #[handler]
 async fn goal() -> &'static str {
@@ -22,7 +21,8 @@ fn bench_detect(c: &mut Criterion, name: &str, router: &Router, url: &str) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("build runtime");
-    let mut req = TestClient::get(url).build();
+    let mut req = Request::default();
+    *req.uri_mut() = url.parse().expect("valid benchmark uri");
     let path = req.uri().path().to_owned();
     c.bench_function(name, |b| {
         b.iter(|| {
