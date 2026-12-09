@@ -50,8 +50,8 @@ The workspace now requires jsonwebtoken 12. Its RustCrypto backend uses
 0.10 family. A fresh root resolution on 2026-11-15 selected crypto-bigint
 0.7.11 and rsa 0.10.0 for JWT, removing the crypto-bigint 0.5 path reported in
 the dated 2026-11-09 snapshot above. cargo-audit against RustSec DB
-`02e2517f457a359fc6d3440ea4560c8ea188fee8` reported no findings under the existing
-RSA exception below. No new advisory exception was added.
+`02e2517f457a359fc6d3440ea4560c8ea188fee8` reported no findings under the RSA
+exception in effect at that time. No new advisory exception was added.
 
 The patched crypto-bigint range is `>=0.7.6`. Refresh and audit application
 lockfiles rather than assuming a compatible version range guarantees a patched
@@ -66,21 +66,11 @@ configuration are tested.
 Handle constructor errors during application configuration when upgrading.
 [Advisory](https://rustsec.org/advisories/RUSTSEC-2026-0387.html).
 
-## RSA exception: RUSTSEC-2023-0071
+## RSA advisory coverage
 
-Owner: Salvo maintainers. Review by **2027-01-23**, or whenever certon,
-jsonwebtoken, or cryptographic call sites change. The current path is
-`salvo-acme -> certon 0.4.0 -> rsa 0.9.10`, not certon 0.3. In certon 0.4,
-`crypto.rs` uses RSA for key generation, PKCS#1/PKCS#8 parsing and DER encoding;
-it does not call private-key decryption. ACME JWS uses ECDSA P-256, and TLS
-signing/handshakes use rustls providers. Salvo defaults new ACME keys to ECDSA.
-The optional JWT RustCrypto backend verifies RSA signatures with public keys.
-
-The current advisory lists rsa `>=0.10.0` as patched; certon 0.4 still requires
-the 0.9 series. This existing exception covers these reviewed call paths only;
-it does not say the resolved RSA version is fixed or suitable for private-key
-decryption. Review application code using jsonwebtoken/rsa directly separately,
-and remove the exception after a supported upstream migration or replacement.
+With certon 0.5, the default Salvo ACME provider uses AWS-LC for RSA keys.
+The ring configuration uses certon's optional `rsa` 0.10 dependency. The
+workspace no longer suppresses RUSTSEC-2023-0071 in dependency audits.
 [Advisory](https://rustsec.org/advisories/RUSTSEC-2023-0071.html).
 
 ## Examples: database dependency findings

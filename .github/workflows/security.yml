@@ -98,13 +98,6 @@ jobs:
           tool: cargo-audit
       - name: Verify audit findings remain non-blocking
         run: python3 .github/scripts/test_audit_policy.py
-      - name: Remind maintainers to review the rsa advisory exception
-        run: |
-          python3 - <<'PY'
-          import datetime
-          if datetime.datetime.now(datetime.timezone.utc).date() > datetime.date(2027, 1, 23):
-              print('::warning file=.cargo/audit.toml::Review the rsa advisory exception; the review date has passed.')
-          PY
       - name: Resolve dependencies
         run: cargo generate-lockfile --manifest-path '${{ matrix.workspace }}/Cargo.toml'
       - name: Audit dependencies (warnings only)

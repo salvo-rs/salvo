@@ -22,7 +22,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["aws-lc-rs"]
 full = ["quinn", "aws-lc-rs"]
 aws-lc-rs = [
-    "certon/aws-lc-rs",
+    "certon/aws-lc-rsa-keys",
     "rcgen/aws_lc_rs",
     "salvo_core/aws-lc-rs",
     "tokio-rustls/aws-lc-rs",
@@ -30,6 +30,7 @@ aws-lc-rs = [
 ]
 ring = [
     "certon/ring",
+    "certon/rsa-keys",
     "rcgen/ring",
     "salvo_core/ring",
     "tokio-rustls/ring",
@@ -38,7 +39,7 @@ ring = [
 quinn = ["salvo_core/quinn", "dep:futures-util", "dep:quinn"]
 
 [dependencies]
-certon = { workspace = true, default-features = false, features = ["zerossl", "dns-01", "rsa-keys"] }
+certon = { workspace = true, default-features = false, features = ["zerossl", "dns-01"] }
 futures-util = { workspace = true, features = ["io"], optional = true }
 quinn = { workspace = true, optional = true, default-features = false, features = [
     "runtime-tokio",
