@@ -72,13 +72,6 @@ async fn get_message() -> Json<ApiResponse<String>> {
 async fn main() {
     tracing_subscriber::fmt().init();
 
-    // Custom your OpenApi naming style. You should set it before using OpenApi.
-    salvo::oapi::naming::set_namer(
-        salvo::oapi::naming::FlexNamer::new()
-            .short_mode(true)
-            .generic_delimiter('_', '_'),
-    );
-
     let router = Router::new()
         .push(Router::with_path("i32").post(use_i32))
         .push(Router::with_path("u64").post(use_u64))
@@ -86,7 +79,13 @@ async fn main() {
         .push(Router::with_path("city").get(get_city))
         .push(Router::with_path("message").get(get_message));
 
-    let doc = OpenApi::new("test api", "0.0.1").merge_router(&router);
+    let doc = OpenApi::new("test api", "0.0.1")
+        .namer(
+            salvo::oapi::naming::FlexNamer::new()
+                .short_mode(true)
+                .generic_delimiter('_', '_'),
+        )
+        .merge_router(&router);
 
     let router = router
         .unshift(doc.into_router("/api-doc/openapi.json"))

@@ -36,7 +36,7 @@ mod shadowed {
     }
     #[::salvo_oapi::endpoint(status_codes(::salvo_core::http::StatusCode::OK))]
     pub(super) fn documented(value: Parameters) -> String {
-        value.value.to_owned()
+        value.value
     }
 }
 

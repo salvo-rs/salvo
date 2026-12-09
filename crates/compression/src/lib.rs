@@ -503,7 +503,7 @@ impl Compression {
                 .find(|(name, _)| name == "identity")
                 .map(|(_, q)| *q);
             selected
-                .filter(|(_, _, q)| !identity_q.is_some_and(|identity| identity > *q))
+                .filter(|(_, _, q)| identity_q.is_none_or(|identity| identity <= *q))
                 .map(|(algo, level, _)| (algo, level))
         }
     }
@@ -781,10 +781,10 @@ fn strip_digests(headers: &mut http::HeaderMap) {
         .collect();
     let declaration = names.join(", ");
     headers.remove("trailer");
-    if !declaration.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&declaration) {
-            headers.insert("trailer", value);
-        }
+    if !declaration.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&declaration)
+    {
+        headers.insert("trailer", value);
     }
 }
 

@@ -226,13 +226,17 @@ async fn each_erased_endpoint_instance_keeps_its_own_metadata() {
         doc["paths"]["/wide"]["get"]["operationId"]
     );
 
-    use salvo::oapi::naming::{FlexNamer, NameRule, Namer, set_namer};
+    use salvo::oapi::naming::{FlexNamer, NameRegistry, NameRule, Namer};
     let short_namer = FlexNamer::new()
         .short_mode(true)
         .generic_delimiter('_', '_');
-    set_namer(short_namer.clone());
-    let short_doc = to_value(OpenApi::new("short names", "1").merge_router(&router)).unwrap();
-    let expected = short_namer.assign_name(
+    let short_doc = to_value(
+        OpenApi::new("short names", "1")
+            .namer(short_namer.clone())
+            .merge_router(&router),
+    )
+    .unwrap();
+    let expected = NameRegistry::with_namer(short_namer).assign_name_for_type_id(
         Typed::<u32>::value().type_id(),
         std::any::type_name_of_val(&Typed::<u32>::value),
         NameRule::Auto,
@@ -246,15 +250,25 @@ async fn each_erased_endpoint_instance_keeps_its_own_metadata() {
 
     struct CustomNamer;
     impl Namer for CustomNamer {
-        fn assign_name(&self, _id: std::any::TypeId, name: &'static str, rule: NameRule) -> String {
+        fn assign_name(
+            &self,
+            _registry: &NameRegistry,
+            _id: std::any::TypeId,
+            name: &'static str,
+            rule: NameRule,
+        ) -> String {
             match rule {
                 NameRule::Auto => format!("configured-{}", name.replace("::", "_")),
                 NameRule::Force(name) => name.to_owned(),
             }
         }
     }
-    set_namer(CustomNamer);
-    let custom_doc = to_value(OpenApi::new("custom names", "1").merge_router(&router)).unwrap();
+    let custom_doc = to_value(
+        OpenApi::new("custom names", "1")
+            .namer(CustomNamer)
+            .merge_router(&router),
+    )
+    .unwrap();
     for path in ["/text", "/number", "/borrowed", "/wide", "/ordinary"] {
         assert!(
             custom_doc["paths"][path]["get"]["operationId"]
@@ -275,7 +289,6 @@ async fn each_erased_endpoint_instance_keeps_its_own_metadata() {
             .unwrap()
             .ends_with("_value")
     );
-    set_namer(FlexNamer::new());
 
     let service = salvo::Service::new(router);
     for (path, expected) in [

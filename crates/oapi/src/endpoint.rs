@@ -1,13 +1,14 @@
-use std::any::TypeId;
-use std::fmt::{self, Debug, Formatter};
-
 #[cfg(feature = "rfc9457")]
 use salvo_core::http::Problem;
 use salvo_core::http::StatusCode;
 use salvo_core::prelude::StatusError;
 use salvo_core::writing;
 
-use crate::{Components, Operation, Response, ToResponse, ToResponses, ToSchema};
+use crate::{Components, Content, Operation, Response, ToResponse, ToResponses, ToSchema};
+
+/// Function pointer exposed via [`salvo_core::Handler::type_data`] to build an
+/// endpoint's [`Operation`] while registering its schemas directly into [`Components`].
+pub type EndpointCreator = fn(&mut Components) -> Operation;
 
 /// Represents an endpoint.
 ///
@@ -79,7 +80,10 @@ where
 impl EndpointOutRegister for StatusError {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        let responses = Self::to_responses(components);
+        let mut responses = Self::to_responses(components);
+        if let Some(error_default) = crate::prop_map_remove(&mut responses, "default") {
+            operation.record_problem_response(components, error_default);
+        }
         operation.merge_responses(components, responses);
     }
 }
@@ -92,7 +96,7 @@ where
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
         let mut responses = Self::to_responses(components);
-        if let Some(problem_default) = responses.remove("default") {
+        if let Some(problem_default) = crate::prop_map_remove(&mut responses, "default") {
             operation.record_problem_response(components, problem_default);
         }
         operation.merge_responses(components, responses);
@@ -134,15 +138,63 @@ impl EndpointOutRegister for StatusCode {
                 ),
             );
         }
-        let err_responses = StatusError::to_responses(components);
-        operation.merge_responses(components, err_responses);
+        let status_error_schema = StatusError::to_schema(components);
+        for err in [
+            StatusError::bad_request(),
+            StatusError::unauthorized(),
+            StatusError::payment_required(),
+            StatusError::forbidden(),
+            StatusError::not_found(),
+            StatusError::method_not_allowed(),
+            StatusError::not_acceptable(),
+            StatusError::proxy_authentication_required(),
+            StatusError::request_timeout(),
+            StatusError::conflict(),
+            StatusError::gone(),
+            StatusError::length_required(),
+            StatusError::precondition_failed(),
+            StatusError::payload_too_large(),
+            StatusError::uri_too_long(),
+            StatusError::unsupported_media_type(),
+            StatusError::range_not_satisfiable(),
+            StatusError::expectation_failed(),
+            StatusError::im_a_teapot(),
+            StatusError::misdirected_request(),
+            StatusError::unprocessable_entity(),
+            StatusError::locked(),
+            StatusError::failed_dependency(),
+            StatusError::upgrade_required(),
+            StatusError::precondition_required(),
+            StatusError::too_many_requests(),
+            StatusError::request_header_fields_too_large(),
+            StatusError::unavailable_for_legal_reasons(),
+            StatusError::internal_server_error(),
+            StatusError::not_implemented(),
+            StatusError::bad_gateway(),
+            StatusError::service_unavailable(),
+            StatusError::gateway_timeout(),
+            StatusError::http_version_not_supported(),
+            StatusError::variant_also_negotiates(),
+            StatusError::insufficient_storage(),
+            StatusError::loop_detected(),
+            StatusError::not_extended(),
+            StatusError::network_authentication_required(),
+        ] {
+            operation.merge_response(
+                components,
+                err.code.as_str(),
+                Response::new(err.brief).add_content(
+                    "application/json",
+                    Content::new(status_error_schema.clone()),
+                ),
+            );
+        }
     }
 }
 impl EndpointOutRegister for salvo_core::Error {
     #[inline]
     fn register(components: &mut Components, operation: &mut Operation) {
-        let responses = Self::to_responses(components);
-        operation.merge_responses(components, responses);
+        StatusError::register(components, operation);
     }
 }
 
@@ -315,7 +367,6 @@ where
         if let Some(tuple_from_inner) = inner.status_tuple_response.tuple.take() {
             operation.record_tuple_response(components, tuple_from_inner);
         }
-        #[cfg(feature = "rfc9457")]
         if let Some(problem_from_inner) = inner.status_tuple_response.problem.take() {
             operation.record_problem_response(components, problem_from_inner);
         }
@@ -325,12 +376,12 @@ where
         if let Some(untracked_default) = inner.status_tuple_response.untracked_default.take() {
             operation.record_tuple_response(components, untracked_default);
         }
-        if let Some(default_response) = inner.responses.remove("default")
+        if let Some(default_response) = crate::prop_map_remove(&mut inner.responses, "default")
             && !default_was_auto
         {
             operation.record_tuple_response(components, default_response);
         }
-        if let Some(mut response) = inner.responses.remove("200") {
+        if let Some(mut response) = crate::prop_map_remove(&mut inner.responses, "200") {
             if let crate::RefOr::Type(res) = &mut response
                 && res.description == "Ok"
             {
@@ -350,40 +401,6 @@ impl EndpointOutRegister for (StatusCode, ()) {
         StatusCode::register(components, operation);
     }
 }
-
-/// A registry for all endpoints.
-#[doc(hidden)]
-#[non_exhaustive]
-pub struct EndpointRegistry {
-    /// The type id of the endpoint.
-    pub type_id: fn() -> TypeId,
-    /// The creator of the endpoint.
-    pub creator: fn() -> Endpoint,
-}
-
-impl Debug for EndpointRegistry {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EndpointRegistry").finish()
-    }
-}
-
-impl EndpointRegistry {
-    /// Save the endpoint information to the registry.
-    pub const fn save(type_id: fn() -> TypeId, creator: fn() -> Endpoint) -> Self {
-        Self { type_id, creator }
-    }
-    /// Find the endpoint information from the registry.
-    #[must_use]
-    pub fn find(type_id: &TypeId) -> Option<fn() -> Endpoint> {
-        for record in inventory::iter::<Self> {
-            if (record.type_id)() == *type_id {
-                return Some(record.creator);
-            }
-        }
-        None
-    }
-}
-inventory::collect!(EndpointRegistry);
 
 #[cfg(feature = "anyhow")]
 impl EndpointOutRegister for anyhow::Error {

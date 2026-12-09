@@ -7,7 +7,6 @@
 //! `#[craft(endpoint(...))]`.
 
 mod craft;
-mod utils;
 
 use proc_macro::TokenStream;
 use syn::{Item, parse_macro_input};

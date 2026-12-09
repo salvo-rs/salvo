@@ -1,4 +1,3 @@
-use std::any::TypeId;
 use std::collections::BTreeSet;
 
 use salvo_core::Router;
@@ -99,10 +98,8 @@ pub(crate) enum OperationSlot {
 
 #[derive(Debug, Default)]
 pub(crate) struct NormNode {
-    // pub(crate) router_id: usize,
-    pub(crate) handler_type_id: Option<TypeId>,
     pub(crate) handler_type_name: Option<&'static str>,
-    pub(crate) handler_creator: Option<fn() -> crate::Endpoint>,
+    pub(crate) handler_creator: Option<crate::EndpointCreator>,
     pub(crate) method: Option<OperationSlot>,
     pub(crate) path: Option<String>,
     pub(crate) children: Vec<Self>,
@@ -153,7 +150,7 @@ impl NormNode {
                     // Router filters and all ancestor filters are conjunctive. A
                     // different method cannot override an earlier constraint: no
                     // request can reach this node or any of its descendants.
-                    if method.as_ref().is_some_and(|method| method != &current) {
+                    if method.as_ref().is_some_and(|method| *method != current) {
                         return node;
                     }
                     method = Some(current);
@@ -177,12 +174,11 @@ impl NormNode {
             Method::QUERY => OperationSlot::Standard(PathItemType::Query),
             _ => OperationSlot::Additional(method.as_str().to_owned()),
         });
-        node.handler_type_id = router.goal.as_ref().map(|h| h.type_id());
         node.handler_type_name = router.goal.as_ref().map(|h| h.type_name());
         node.handler_creator = router.goal.as_ref().and_then(|handler| {
             handler
                 .type_data()?
-                .downcast_ref::<fn() -> crate::Endpoint>()
+                .downcast_ref::<crate::EndpointCreator>()
                 .copied()
         });
         let routers = router.routers();

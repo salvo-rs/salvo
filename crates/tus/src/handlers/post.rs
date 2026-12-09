@@ -150,13 +150,10 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         _ => None,
     };
     if creation_with_upload && let Some(value) = req.headers().get(H_CONTENT_LENGTH) {
-        let content_length = match value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) {
-            Some(length) => length,
-            None => {
-                res.status_code =
-                    Some(TusError::Protocol(ProtocolError::InvalidInt(H_CONTENT_LENGTH)).status());
-                return;
-            }
+        let Some(content_length) = value.to_str().ok().and_then(|v| v.parse::<u64>().ok()) else {
+            res.status_code =
+                Some(TusError::Protocol(ProtocolError::InvalidInt(H_CONTENT_LENGTH)).status());
+            return;
         };
         if max_allowed.is_some_and(|limit| content_length > limit) {
             res.status_code = Some(TusError::Protocol(ProtocolError::ErrMaxSizeExceeded).status());

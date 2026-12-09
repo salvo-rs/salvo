@@ -438,7 +438,7 @@ impl Parameter<'_> {
                 Feature::ParameterIn(value) => Some(&value.0),
                 _ => None,
             })
-            .or_else(|| match self.container_attributes.default_parameter_in {
+            .or(match &self.container_attributes.default_parameter_in {
                 Some(Feature::DefaultParameterIn(value)) => Some(&value.0),
                 _ => None,
             })
@@ -449,11 +449,11 @@ impl Parameter<'_> {
                 Feature::Style(value) => Some(value.0),
                 _ => None,
             })
-            .or_else(|| match self.container_attributes.default_style {
+            .or(match self.container_attributes.default_style {
                 Some(Feature::DefaultStyle(value)) => Some(value.0),
                 _ => None,
             })
-            .unwrap_or_else(|| match location {
+            .unwrap_or(match location {
                 ParameterIn::Header | ParameterIn::Path => ParameterStyle::Simple,
                 _ => ParameterStyle::Form,
             });

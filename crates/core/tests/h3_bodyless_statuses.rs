@@ -90,7 +90,7 @@ async fn bodyless_statuses_send_no_data() {
             while let Some(mut data) = stream.recv_data().await.unwrap() {
                 body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
             }
-            println!("status {status} body {:?}", body);
+            println!("status {status} body {body:?}");
             assert!(
                 body.is_empty(),
                 "body forbidden for status {status}: {body:?}"

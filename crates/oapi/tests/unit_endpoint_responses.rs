@@ -77,9 +77,10 @@ async fn untyped_output_uses_fallback_only_when_no_responses_remain() {
     assert_eq!(described.as_object().unwrap().len(), 1);
     assert_eq!(described["201"]["description"], "Created");
     let result = &doc["paths"]["/result"]["get"]["responses"];
+    assert_eq!(result.as_object().unwrap().len(), 2);
     assert!(result.get("200").is_some());
-    assert!(result.get("400").is_some());
-    assert!(result.get("default").is_none());
+    assert!(result.get("default").is_some());
+    assert!(result.get("418").is_none());
     let service = salvo_core::Service::new(router);
     for (path, status) in [
         ("created", StatusCode::CREATED),

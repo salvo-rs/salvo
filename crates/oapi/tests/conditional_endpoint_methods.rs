@@ -53,8 +53,8 @@ impl Disabled {
 
 #[tokio::test]
 async fn configured_endpoint_handlers_and_metadata_agree() {
-    assert!(salvo_oapi::EndpointRegistry::find(&std::any::TypeId::of::<Disabled>()).is_none());
-    assert!(salvo_oapi::EndpointRegistry::find(&std::any::TypeId::of::<Conditional>()).is_some());
+    let _ = Disabled;
+    assert!(salvo_core::Handler::type_data(&Conditional).is_some());
     let router = Router::new()
         .push(Router::with_path("direct").get(Conditional))
         .push(Router::with_path("nested").get(Nested))

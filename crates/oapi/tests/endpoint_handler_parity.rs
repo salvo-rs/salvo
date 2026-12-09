@@ -484,7 +484,8 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     let maybe_dl_op = &spec["paths"]["/maybe-download"]["get"];
     assert!(maybe_dl_op["responses"]["200"].is_object());
     assert!(maybe_dl_op["responses"]["206"].is_object());
-    assert!(maybe_dl_op["responses"]["404"].is_object());
+    assert!(maybe_dl_op["responses"]["default"].is_object());
+    assert!(maybe_dl_op["responses"].get("418").is_none());
 
     // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
     // preserve both `application/json` (combining `ItemPayload` and the wildcard file

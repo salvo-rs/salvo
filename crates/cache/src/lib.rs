@@ -263,34 +263,31 @@ impl CacheIssuer for RequestIssuer {
             component(scheme);
         }
         if self.use_authority {
-            let authority = match req.uri().authority() {
-                Some(authority) => {
-                    // An absolute-form target may name another authority than
-                    // the Host header. Handlers can read either one, so such a
-                    // response must not be stored under either key.
-                    let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
-                    if let Some(host) = hosts.next()
-                        && (hosts.next().is_some()
-                            || !host
-                                .as_bytes()
-                                .eq_ignore_ascii_case(authority.as_str().as_bytes()))
-                    {
-                        return None;
-                    }
-                    authority.clone()
+            let authority = if let Some(authority) = req.uri().authority() {
+                // An absolute-form target may name another authority than
+                // the Host header. Handlers can read either one, so such a
+                // response must not be stored under either key.
+                let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
+                if let Some(host) = hosts.next()
+                    && (hosts.next().is_some()
+                        || !host
+                            .as_bytes()
+                            .eq_ignore_ascii_case(authority.as_str().as_bytes()))
+                {
+                    return None;
                 }
-                None => {
-                    let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
-                    let host = hosts.next()?;
-                    if hosts.next().is_some() {
-                        return None;
-                    }
-                    let host = host.to_str().ok()?;
-                    if host.contains('@') {
-                        return None;
-                    }
-                    host.parse::<salvo_core::http::uri::Authority>().ok()?
+                authority.clone()
+            } else {
+                let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
+                let host = hosts.next()?;
+                if hosts.next().is_some() {
+                    return None;
                 }
+                let host = host.to_str().ok()?;
+                if host.contains('@') {
+                    return None;
+                }
+                host.parse::<salvo_core::http::uri::Authority>().ok()?
             };
             let normalized_authority = authority.as_str().to_ascii_lowercase();
             component(&normalized_authority);
