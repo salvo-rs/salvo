@@ -6,7 +6,7 @@ use http::Method;
 use smallvec::SmallVec;
 
 use super::filters::{MethodFilter, PathFilter};
-use super::{DetectMatched, FilterInfo, PathState, Router};
+use super::{FilterInfo, PathState, Router};
 use crate::Handler;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,9 +30,6 @@ pub(crate) enum CompiledSegment {
 pub(crate) struct CompiledLeaf {
     pub(crate) order: usize,
     pub(crate) method: Option<Method>,
-    /// Route-level hoops (`Router` path from root to goal), used by `Router::detect`.
-    pub(crate) route_hoops: Arc<[Arc<dyn Handler>]>,
-    pub(crate) goal: Arc<dyn Handler>,
     /// Pre-flattened `[service_hoops..., route_hoops..., default_status_ok, goal]` for `Service`.
     pub(crate) service_chain: Arc<[Arc<dyn Handler>]>,
     #[cfg(feature = "matched-path")]
@@ -74,10 +71,10 @@ impl TrieNode {
     }
 }
 
-/// Immutable compressed segment/radix router compiled from a declarative [`Router`] tree.
+/// Immutable path-segment trie compiled from a declarative [`Router`] tree.
 ///
 /// Resolves route matching, `HEAD` -> `GET` fallback, and `405 Allow` discovery in a single
-/// `O(path_segments)` traversal without per-request middleware chain `Vec` allocations or
+/// trie traversal without per-request middleware chain `Vec` allocations or
 /// `matched_parts.join("/")` string allocations.
 #[derive(Clone)]
 pub(crate) struct CompiledRouter {
@@ -234,7 +231,6 @@ impl CompiledRouter {
                 Arc::from(template)
             };
 
-            let route_hoops: Arc<[Arc<dyn Handler>]> = Arc::from(hoops.as_slice());
             let mut full_chain = Vec::with_capacity(
                 service_hoops.len() + hoops.len() + usize::from(default_ok.is_some()) + 1,
             );
@@ -248,8 +244,6 @@ impl CompiledRouter {
             let leaf = CompiledLeaf {
                 order,
                 method: current_method,
-                route_hoops,
-                goal: goal.clone(),
                 service_chain: Arc::from(full_chain),
                 #[cfg(feature = "matched-path")]
                 matched_path,
@@ -331,7 +325,6 @@ impl CompiledRouter {
             &self.root,
             0,
             method,
-            true,
             path_state,
             &mut param_stack,
             &mut best_exact,
@@ -355,43 +348,6 @@ impl CompiledRouter {
         }
 
         CompiledServiceMatch::NotFound
-    }
-
-    /// Resolve a request for [`Router::detect`] (exact method match only).
-    pub(crate) fn detect_exact<'a>(
-        &'a self,
-        method: &Method,
-        path_state: &mut PathState<'_>,
-    ) -> Option<DetectMatched> {
-        let mut param_stack: SmallVec<[(&'a str, usize); 8]> = SmallVec::new();
-        let mut best_exact: Option<WinningMatch<'a>> = None;
-        let mut best_head: Option<WinningMatch<'a>> = None;
-        let mut allowed: SmallVec<[Method; 8]> = SmallVec::new();
-
-        self.search_node(
-            &self.root,
-            0,
-            method,
-            false,
-            path_state,
-            &mut param_stack,
-            &mut best_exact,
-            &mut best_head,
-            &mut allowed,
-        );
-
-        let winner = best_exact?;
-        Self::commit_winner(&winner, path_state);
-        #[cfg(feature = "matched-path")]
-        if !winner.leaf.matched_path.is_empty() {
-            path_state
-                .matched_parts
-                .extend(winner.leaf.matched_path.split('/').map(str::to_owned));
-        }
-        Some(DetectMatched {
-            hoops: winner.leaf.route_hoops.iter().cloned().collect(),
-            goal: winner.leaf.goal.clone(),
-        })
     }
 
     fn commit_winner(winner: &WinningMatch<'_>, path_state: &mut PathState<'_>) {
@@ -421,7 +377,6 @@ impl CompiledRouter {
         node: &'a TrieNode,
         depth: usize,
         method: &Method,
-        collect_fallbacks: bool,
         path_state: &mut PathState<'_>,
         param_stack: &mut SmallVec<[(&'a str, usize); 8]>,
         best_exact: &mut Option<WinningMatch<'a>>,
@@ -440,7 +395,6 @@ impl CompiledRouter {
             Self::inspect_leaves(
                 &node.leaves,
                 method,
-                collect_fallbacks,
                 param_stack,
                 CaptureKind::None,
                 best_exact,
@@ -488,7 +442,6 @@ impl CompiledRouter {
                         child,
                         depth + 1,
                         method,
-                        collect_fallbacks,
                         path_state,
                         param_stack,
                         best_exact,
@@ -502,7 +455,6 @@ impl CompiledRouter {
                         child,
                         depth + 1,
                         method,
-                        collect_fallbacks,
                         path_state,
                         param_stack,
                         best_exact,
@@ -516,7 +468,6 @@ impl CompiledRouter {
                     Self::inspect_leaves(
                         &branch.leaves,
                         method,
-                        collect_fallbacks,
                         param_stack,
                         CaptureKind::Tail {
                             depth,
@@ -535,7 +486,6 @@ impl CompiledRouter {
     fn inspect_leaves<'a>(
         leaves: &'a [CompiledLeaf],
         method: &Method,
-        collect_fallbacks: bool,
         param_stack: &SmallVec<[(&'a str, usize); 8]>,
         capture: CaptureKind<'a>,
         best_exact: &mut Option<WinningMatch<'a>>,
@@ -558,7 +508,7 @@ impl CompiledRouter {
                         capture: capture.clone(),
                     });
                 }
-            } else if collect_fallbacks {
+            } else {
                 if method == Method::HEAD
                     && leaf.method.as_ref() == Some(&Method::GET)
                     && best_head
