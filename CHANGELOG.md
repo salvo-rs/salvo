@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add opt-in `TcpListener::nodelay` and `TcpAcceptor::set_nodelay` to set
   `TCP_NODELAY` on accepted TCP connections, including those under TLS listeners.
 
+### Changed
+
+- Update to certon 0.5 and mime-infer 5. Custom ACME storage implementations
+  must return and verify lock tokens. Public certificate timestamps now use
+  `time::OffsetDateTime`. Extension-based responses now prefer the registered
+  media types for Debian packages and Wavefront OBJ files.
+
 ## [1.3.0] - 2026-12-07
 
 ### Added

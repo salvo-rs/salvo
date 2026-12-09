@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use certon::error::StorageError;
-use certon::storage::{KeyInfo, Storage};
+use certon::storage::{KeyInfo, LockToken, Storage};
 use salvo_core::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -13,7 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(crate) struct MemoryStorage {
     values: Mutex<HashMap<String, (Vec<u8>, KeyInfo)>>,
     locks: Mutex<HashMap<String, Arc<Semaphore>>>,
-    held: Mutex<HashMap<String, OwnedSemaphorePermit>>,
+    held: Mutex<HashMap<String, (LockToken, OwnedSemaphorePermit)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -106,7 +106,7 @@ impl Storage for MemoryStorage {
         Err(StorageError::NotFound(key.into()).into())
     }
 
-    async fn lock(&self, name: &str) -> certon::Result<()> {
+    async fn lock(&self, name: &str) -> certon::Result<LockToken> {
         let semaphore = lock(&self.locks)
             .entry(name.into())
             .or_insert_with(|| Arc::new(Semaphore::new(1)))
@@ -115,12 +115,16 @@ impl Storage for MemoryStorage {
             .acquire_owned()
             .await
             .map_err(|error| certon::Error::Other(error.to_string()))?;
-        lock(&self.held).insert(name.into(), permit);
-        Ok(())
+        let token = LockToken::new();
+        lock(&self.held).insert(name.into(), (token.clone(), permit));
+        Ok(token)
     }
 
-    async fn unlock(&self, name: &str) -> certon::Result<()> {
-        lock(&self.held).remove(name);
+    async fn unlock(&self, name: &str, token: &LockToken) -> certon::Result<()> {
+        let mut held = lock(&self.held);
+        if held.get(name).is_some_and(|(owner, _)| owner == token) {
+            held.remove(name);
+        }
         Ok(())
     }
 }
@@ -152,14 +156,28 @@ mod tests {
     #[tokio::test]
     async fn lock_waiters_do_not_enter_until_unlock() {
         let storage = MemoryStorage::default();
-        storage.lock("one").await.unwrap();
+        let first = storage.lock("one").await.unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(5), storage.lock("one"))
                 .await
                 .is_err()
         );
-        storage.unlock("one").await.unwrap();
-        storage.lock("one").await.unwrap();
-        storage.unlock("one").await.unwrap();
+        storage.unlock("one", &first).await.unwrap();
+        let second = storage.lock("one").await.unwrap();
+        storage.unlock("one", &first).await.unwrap();
+        assert!(
+            storage
+                .try_lock("one", std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.unlock("one", &second).await.unwrap();
+        let third = storage
+            .try_lock("one", std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+        storage.unlock("one", &third).await.unwrap();
     }
 }
