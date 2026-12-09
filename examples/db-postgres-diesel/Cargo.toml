@@ -11,7 +11,7 @@ diesel = { workspace = true, features = ["chrono", "postgres", "r2d2", "serde_js
 r2d2 = { workspace = true }
 dotenvy = { workspace = true }
 salvo = { workspace = true, features = ["oapi", "affix-state", "anyhow", "jwt-auth", "test", "cors"] }
-salvo-oapi = { workspace = true, features = ["swagger-ui"] }
+salvo-oapi = { workspace = true, features = ["swagger-ui", "chrono", "uuid"] }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features= ["macros"]}
 tracing = { workspace = true }

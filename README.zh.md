@@ -167,21 +167,6 @@ let listener = TcpListener::new("0.0.0.0:443")
     .quinn("0.0.0.0:443"); // HTTP/3 支持
 ```
 
-## CLI 工具
-
-```bash
-cargo install salvo-cli
-salvo new my_project
-```
-
-## 了解更多
-
-- [官方网站](https://salvo.rs)
-- [API 文档](https://docs.rs/salvo)
-- [示例代码](./examples/)
-- [mTLS 认证与基于客户端证书的授权](./examples/mtls-rustls/)
-- [按功能拆分的 crate](./crates/)
-
 ## 推荐项目
 
 - **[Savhub](https://github.com/savhub-ai/savhub)** - 轻松管理你的 AI 技能。基于 Salvo 构建的 AI 能力管理和分享平台。

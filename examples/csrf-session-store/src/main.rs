@@ -58,7 +58,8 @@ async fn main() {
     let form_finder = FormFinder::new("csrf_token");
 
     // Initialize different CSRF protection methods using session store
-    let bcrypt_csrf = bcrypt_session_csrf(form_finder.clone());
+    let bcrypt_csrf =
+        bcrypt_session_csrf(*b"01234567012345670123456701234567", form_finder.clone());
     let hmac_csrf = hmac_session_csrf(*b"01234567012345670123456701234567", form_finder.clone());
     let aes_gcm_session_csrf =
         aes_gcm_session_csrf(*b"01234567012345670123456701234567", form_finder.clone());

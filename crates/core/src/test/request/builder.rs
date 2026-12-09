@@ -2,21 +2,21 @@ use std::borrow::Borrow;
 use std::str;
 use std::sync::Arc;
 
-use base64::engine::{general_purpose, Engine};
+use base64::engine::{Engine, general_purpose};
 use http::header::{self, HeaderMap, HeaderValue, IntoHeaderName};
 use http::uri::Scheme;
 use url::Url;
 
-use crate::http::body::ReqBody;
 use crate::http::Method;
+use crate::http::body::ReqBody;
 use crate::routing::{FlowCtrl, Router};
 use crate::{Depot, Error, Handler, Request, Response, Service};
 
 /// The main way of building [`Request`].
 ///
 /// You can create a `RequestBuilder` using the `new` or `try_new` method, but the recommended way
-/// or use one of the simpler constructors available in the [`TestClient`](crate::test::TestClient) struct,
-/// such as `get`, `post`, etc.
+/// or use one of the simpler constructors available in the [`TestClient`](crate::test::TestClient)
+/// struct, such as `get`, `post`, etc.
 #[derive(Debug)]
 pub struct RequestBuilder {
     url: Url,
@@ -57,7 +57,9 @@ impl RequestBuilder {
         K: AsRef<str>,
         V: ToString,
     {
-        self.url.query_pairs_mut().append_pair(key.as_ref(), &value.to_string());
+        self.url
+            .query_pairs_mut()
+            .append_pair(key.as_ref(), &value.to_string());
         self
     }
 
@@ -79,7 +81,9 @@ impl RequestBuilder {
     {
         for pair in pairs.into_iter() {
             let (key, value) = pair.borrow();
-            self.url.query_pairs_mut().append_pair(key.as_ref(), &value.to_string());
+            self.url
+                .query_pairs_mut()
+                .append_pair(key.as_ref(), &value.to_string());
         }
         self
     }
@@ -111,19 +115,30 @@ impl RequestBuilder {
 
     /// Enable HTTP basic authentication.
     #[must_use]
-    pub fn basic_auth(self, username: impl std::fmt::Display, password: Option<impl std::fmt::Display>) -> Self {
+    pub fn basic_auth(
+        self,
+        username: impl std::fmt::Display,
+        password: Option<impl std::fmt::Display>,
+    ) -> Self {
         let auth = match password {
             Some(password) => format!("{username}:{password}"),
             None => format!("{username}:"),
         };
-        let encoded = format!("Basic {}", general_purpose::STANDARD.encode(auth.as_bytes()));
+        let encoded = format!(
+            "Basic {}",
+            general_purpose::STANDARD.encode(auth.as_bytes())
+        );
         self.add_header(header::AUTHORIZATION, encoded, true)
     }
 
     /// Enable HTTP bearer authentication.
     #[must_use]
     pub fn bearer_auth(self, token: impl Into<String>) -> Self {
-        self.add_header(header::AUTHORIZATION, format!("Bearer {}", token.into()), true)
+        self.add_header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token.into()),
+            true,
+        )
     }
 
     /// Sets the body of this request.
@@ -135,7 +150,8 @@ impl RequestBuilder {
 
     /// Sets the body of this request to be text.
     ///
-    /// If the `Content-Type` header is unset, it will be set to `text/plain` and the charset to UTF-8.
+    /// If the `Content-Type` header is unset, it will be set to `text/plain` and the charset to
+    /// UTF-8.
     #[must_use]
     pub fn text(mut self, body: impl Into<String>) -> Self {
         self.headers
@@ -157,7 +173,8 @@ impl RequestBuilder {
 
     /// Sets the body of this request to be the JSON representation of the given object.
     ///
-    /// If the `Content-Type` header is unset, it will be set to `application/json` and the charset to UTF-8.
+    /// If the `Content-Type` header is unset, it will be set to `application/json` and the charset
+    /// to UTF-8.
     #[must_use]
     pub fn json<T: serde::Serialize>(mut self, value: &T) -> Self {
         self.headers
@@ -168,7 +185,8 @@ impl RequestBuilder {
 
     /// Sets the body of this request to be the JSON representation of the given string.
     ///
-    /// If the `Content-Type` header is unset, it will be set to `application/json` and the charset to UTF-8.
+    /// If the `Content-Type` header is unset, it will be set to `application/json` and the charset
+    /// to UTF-8.
     #[must_use]
     pub fn raw_json(mut self, value: impl Into<String>) -> Self {
         self.headers
@@ -179,7 +197,8 @@ impl RequestBuilder {
 
     /// Sets the body of this request to be the URL-encoded representation of the given object.
     ///
-    /// If the `Content-Type` header is unset, it will be set to `application/x-www-form-urlencoded`.
+    /// If the `Content-Type` header is unset, it will be set to
+    /// `application/x-www-form-urlencoded`.
     #[must_use]
     pub fn form<T: serde::Serialize>(mut self, value: &T) -> Self {
         let body = serde_urlencoded::to_string(value)
@@ -187,23 +206,29 @@ impl RequestBuilder {
             .into_bytes();
         self.headers
             .entry(header::CONTENT_TYPE)
-            .or_insert(HeaderValue::from_static("application/x-www-form-urlencoded"));
+            .or_insert(HeaderValue::from_static(
+                "application/x-www-form-urlencoded",
+            ));
         self.body(body)
     }
     /// Sets the body of this request to be the URL-encoded representation of the given string.
     ///
-    /// If the `Content-Type` header is unset, it will be set to `application/x-www-form-urlencoded`.
+    /// If the `Content-Type` header is unset, it will be set to
+    /// `application/x-www-form-urlencoded`.
     #[must_use]
     pub fn raw_form(mut self, value: impl Into<String>) -> Self {
         self.headers
             .entry(header::CONTENT_TYPE)
-            .or_insert(HeaderValue::from_static("application/x-www-form-urlencoded"));
+            .or_insert(HeaderValue::from_static(
+                "application/x-www-form-urlencoded",
+            ));
         self.body(value.into())
     }
     /// Modify a header for this response.
     ///
-    /// When `overwrite` is set to `true`, If the header is already present, the value will be replaced.
-    /// When `overwrite` is set to `false`, The new header is always appended to the request, even if the header already exists.
+    /// When `overwrite` is set to `true`, If the header is already present, the value will be
+    /// replaced. When `overwrite` is set to `false`, The new header is always appended to the
+    /// request, even if the header already exists.
     #[must_use]
     pub fn add_header<N, V>(mut self, name: N, value: V, overwrite: bool) -> Self
     where
@@ -237,7 +262,9 @@ impl RequestBuilder {
             headers,
             body,
         } = self;
-        let mut req = hyper::Request::builder().method(method).uri(url.to_string());
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(url.to_string());
         *req.headers_mut().expect("`headers_mut` returns `None`") = headers;
         req.body(body).expect("invalid request body")
     }
@@ -250,12 +277,14 @@ impl RequestBuilder {
             // Expose the same Set-Cookie fields as the real transport, while
             // retaining the test helper's convenient cookie lookup. The retained
             // jar is a baseline, so serializing this response again is idempotent.
-            let mut visible = cookie::CookieJar::new();
-            for cookie in response.cookies.iter() {
-                visible.add_original(cookie.clone());
+            if let Some(cookies) = response.cookies.get_mut() {
+                let mut visible = cookie::CookieJar::new();
+                for cookie in cookies.iter() {
+                    visible.add_original(cookie.clone());
+                }
+                Response::flush_cookies_into(&mut response.headers, cookies);
+                *cookies = visible;
             }
-            Response::flush_cookies_into(&mut response.headers, &mut response.cookies);
-            response.cookies = visible;
             response
         }
         #[cfg(not(feature = "cookie"))]
@@ -263,7 +292,8 @@ impl RequestBuilder {
     }
 }
 
-/// Trait for sending request to target, such as [`Router`], [`Service`], [`Handler`] for test usage.
+/// Trait for sending request to target, such as [`Router`], [`Service`], [`Handler`] for test
+/// usage.
 pub trait SendTarget {
     /// Send request to target, such as [`Router`], [`Service`], [`Handler`].
     #[must_use = "future must be used"]
@@ -296,7 +326,7 @@ where
         #[cfg(not(feature = "cookie"))]
         let mut res = Response::new();
         #[cfg(feature = "cookie")]
-        let mut res = Response::with_request_cookies(&req.cookies);
+        let mut res = Response::with_request_cookies(&req);
         let mut ctrl = FlowCtrl::new(vec![self.clone()]);
         self.handle(&mut req, &mut depot, &mut res, &mut ctrl).await;
         res

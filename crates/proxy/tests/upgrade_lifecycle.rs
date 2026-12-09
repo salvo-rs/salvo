@@ -44,7 +44,7 @@ struct Endpoint {
 #[async_trait]
 impl Handler for Endpoint {
     async fn handle(&self, req: &mut Request, _: &mut Depot, res: &mut Response, _: &mut FlowCtrl) {
-        *self.state.ctrl.lock().unwrap() = req.extensions().get::<ConnCtrl>().cloned();
+        *self.state.ctrl.lock().unwrap() = req.conn_ctrl().cloned();
         let state = self.state.clone();
         let parked = self.parked;
         WebSocketUpgrade::new()

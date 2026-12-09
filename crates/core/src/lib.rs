@@ -16,9 +16,11 @@
 //! | `catcher-html` | Built-in HTML error pages | ✔️ |
 //! | `catcher-json` | Built-in JSON error responses | ✔️ |
 //! | `catcher-xml` | Built-in XML error responses | ✔️ |
+//! | `fs` | Filesystem serving (`NamedFile`) and MIME/charset detection | ✔️ |
+//! | `multipart` | `multipart/*` form and file upload parsing | ✔️ |
 //! | `http2-cleartext` | Support for HTTP 2 over cleartext TCP | ❌ |
 //! | `quinn` | Use [quinn](https://crates.io/crates/quinn)  to support HTTP 3 protocol | ❌ |
-//! | `test` | Utilities for testing application | ✔️ |
+//! | `test` | Utilities for testing application | ❌ |
 //! | `acme` | Automatically obtain certificates through ACME | ❌ |
 //! | `rustls` | TLS built on [`rustls`](https://crates.io/crates/rustls) | ❌ |
 //! | `openssl` | TLS built on [`openssl-tls`](https://crates.io/crates/openssl) | ❌ |
@@ -60,7 +62,10 @@ pub mod conn;
 mod depot;
 mod error;
 pub mod extract;
-pub mod fs;
+cfg_feature! {
+    #![feature = "fs"]
+    pub mod fs;
+}
 pub mod fuse;
 pub mod handler;
 pub mod http;
@@ -75,11 +80,10 @@ cfg_feature! {
     pub use self::server::Server;
 }
 mod service;
+#[cfg(any(test, feature = "test"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test")))]
+pub mod test;
 pub mod writing;
-cfg_feature! {
-    #![feature ="test"]
-    pub mod test;
-}
 cfg_feature! {
     #![feature ="quinn"]
     pub use proto::webtransport;
