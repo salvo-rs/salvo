@@ -318,6 +318,11 @@ impl<'a> PathState<'a> {
     }
 
     #[inline]
+    pub(crate) fn segment_at(&self, index: usize) -> Option<&str> {
+        self.parts.get(index).map(|part| part.as_str(&self.path))
+    }
+
+    #[inline]
     fn parts_iter(&self) -> impl Iterator<Item = &str> + '_ {
         self.parts.iter().map(|part| part.as_str(&self.path))
     }

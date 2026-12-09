@@ -4,6 +4,30 @@ use std::sync::Arc;
 use crate::http::{Request, Response, StatusCode};
 use crate::{ConnCtrl, Depot, Handler};
 
+#[derive(Default)]
+pub(crate) enum HandlerChain {
+    #[default]
+    Empty,
+    Shared(Arc<[Arc<dyn Handler>]>),
+    Owned(Vec<Arc<dyn Handler>>),
+}
+
+impl HandlerChain {
+    #[inline]
+    fn as_slice(&self) -> &[Arc<dyn Handler>] {
+        match self {
+            Self::Empty => &[],
+            Self::Shared(slice) => slice,
+            Self::Owned(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 /// Controls execution of a matched handler chain.
 ///
 /// When a request arrives, [`Router`] matches it against the routing tree. Salvo
@@ -50,7 +74,7 @@ pub struct FlowCtrl {
     is_skipped: bool,
     call_next_count: u64,
     pub(crate) cursor: usize,
-    pub(crate) handlers: Vec<Option<Arc<dyn Handler>>>,
+    pub(crate) handlers: HandlerChain,
     conn: ConnCtrl,
 }
 
@@ -76,7 +100,7 @@ impl FlowCtrl {
             is_skipped: false,
             call_next_count: 0,
             cursor: 0,
-            handlers: handlers.into_iter().map(Some).collect(),
+            handlers: HandlerChain::Owned(handlers),
             conn: ConnCtrl::new(),
         }
     }
@@ -92,7 +116,23 @@ impl FlowCtrl {
             is_skipped: false,
             call_next_count: 0,
             cursor: 0,
-            handlers: handlers.into_iter().map(Some).collect(),
+            handlers: HandlerChain::Owned(handlers),
+            conn,
+        }
+    }
+
+    /// Creates a handler flow from a pre-flattened shared handler slice without allocating.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_chain(chain: Arc<[Arc<dyn Handler>]>, conn: ConnCtrl) -> Self {
+        Self {
+            catching: None,
+            baseline_status: None,
+            is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
+            cursor: 0,
+            handlers: HandlerChain::Shared(chain),
             conn,
         }
     }
@@ -108,7 +148,7 @@ impl FlowCtrl {
             is_skipped: false,
             call_next_count: 0,
             cursor: 0,
-            handlers: handlers.into_iter().map(Some).collect(),
+            handlers: HandlerChain::Owned(handlers),
             conn,
         }
     }
@@ -117,8 +157,8 @@ impl FlowCtrl {
     /// been populated on the response before middleware runs.
     #[inline]
     #[must_use]
-    pub(crate) fn with_baseline_status(
-        handlers: Vec<Arc<dyn Handler>>,
+    pub(crate) fn with_baseline_chain(
+        chain: Arc<[Arc<dyn Handler>]>,
         conn: ConnCtrl,
         baseline: StatusCode,
     ) -> Self {
@@ -129,9 +169,20 @@ impl FlowCtrl {
             is_skipped: false,
             call_next_count: 0,
             cursor: 0,
-            handlers: handlers.into_iter().map(Some).collect(),
+            handlers: HandlerChain::Shared(chain),
             conn,
         }
+    }
+
+    pub(crate) fn splice_at_cursor(&mut self, hoops: &[Arc<dyn Handler>], inner: Arc<dyn Handler>) {
+        let existing = self.handlers.as_slice();
+        let split_at = self.cursor.min(existing.len());
+        let mut combined = Vec::with_capacity(existing.len() + hoops.len() + 1);
+        combined.extend_from_slice(&existing[..split_at]);
+        combined.extend(hoops.iter().cloned());
+        combined.push(inner);
+        combined.extend_from_slice(&existing[split_at..]);
+        self.handlers = HandlerChain::Owned(combined);
     }
 
     #[inline]
@@ -242,11 +293,9 @@ impl FlowCtrl {
         }
         let start = self.cursor;
         while self.cursor < self.handlers.len() {
-            let handler = self.handlers[self.cursor].take();
+            let handler = self.handlers.as_slice()[self.cursor].clone();
             self.cursor += 1;
-            if let Some(handler) = handler
-                && self.call_handler(handler.as_ref(), req, depot, res).await
-            {
+            if self.call_handler(handler.as_ref(), req, depot, res).await {
                 return true;
             }
         }

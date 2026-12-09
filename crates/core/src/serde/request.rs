@@ -422,7 +422,7 @@ impl<'de> RequestDeserializer<'de> {
                         self.field_vec_value =
                             Some(if let Some(delimiter) = field.value_delimiter {
                                 split_query_values(
-                                    self.request.uri().query(),
+                                    self.request.raw_uri().query(),
                                     query_name,
                                     value,
                                     delimiter,
