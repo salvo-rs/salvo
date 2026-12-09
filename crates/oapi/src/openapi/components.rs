@@ -398,7 +398,11 @@ impl Components {
         );
         if !renames.is_empty() {
             for (old_name, new_name) in &renames {
-                if let Some(schema) = other.schemas.remove(old_name)
+                #[cfg(feature = "preserve-prop-order")]
+                let removed = other.schemas.0.shift_remove(old_name);
+                #[cfg(not(feature = "preserve-prop-order"))]
+                let removed = other.schemas.remove(old_name);
+                if let Some(schema) = removed
                     && !self.schemas.contains_key(new_name)
                 {
                     other.schemas.insert(new_name.clone(), schema);
@@ -712,7 +716,7 @@ pub(super) fn rewrite_paths_schema_refs(
 }
 
 pub(super) fn rewrite_webhooks_schema_refs(
-    webhooks: &mut PropMap<String, RefOr<PathItem>>,
+    webhooks: &mut crate::PathMap<String, RefOr<PathItem>>,
     renames: &BTreeMap<String, String>,
 ) {
     for path_item in webhooks.values_mut() {
