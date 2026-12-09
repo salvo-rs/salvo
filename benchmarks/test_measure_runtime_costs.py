@@ -126,6 +126,18 @@ class ExternalDependencyLocks(unittest.TestCase):
             {field: package[field] for field in ("name", "version", "source")}
             for package in sorted(removed, key=lambda package: package["name"])])
 
+    def test_pruning_normalizes_dependency_ids_and_removes_only_pruned_edges(self):
+        old_rand = self.package("rand", "0.8.8")
+        new_rand = self.package("rand", "0.10.4")
+        before = self.package("consumer", dependencies=["rand 0.8.8", "rand 0.10.4"])
+        after = self.package("consumer", dependencies=["rand"])
+        self.assertEqual(self.reuse([before, old_rand, new_rand], [after, old_rand]), [
+            {field: new_rand[field] for field in ("name", "version", "source")}])
+        with self.assertRaisesRegex(RuntimeError, "external dependency locks differ"):
+            self.reuse(
+                [self.package("consumer", dependencies=["rand 0.8.8"]), old_rand, new_rand],
+                [after, new_rand])
+
     def test_identical_locks_have_no_removed_dependencies(self):
         packages = [self.package("bytes")]
         self.assertEqual(self.reuse(packages, packages), [])

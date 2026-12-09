@@ -48,7 +48,7 @@ salvo-craft = { version = "1.3.0", path = "crates/craft", default-features = fal
 salvo-craft-macros = { version = "1.3.0", path = "crates/craft-macros", default-features = false }
 salvo-tus = { version = "1.3.0", path = "crates/tus", default-features = false }
 
-certon = "0.4"
+certon = { version = "0.4", default-features = false }
 
 aead = "0.6"
 aes-gcm = "0.11"
@@ -110,7 +110,7 @@ proc-macro2 = "1"
 quinn = { version = "0.11.12", default-features = false }
 quote = "1"
 rand = "0.10"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
 aws-lc-rs = { version = "1", default-features = true }

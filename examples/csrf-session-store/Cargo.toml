@@ -6,7 +6,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-salvo = { workspace = true, features = ["csrf", "session"] }
+salvo = { workspace = true, features = ["csrf", "csrf-bcrypt", "csrf-aes-gcm", "csrf-ccp", "session"] }
 tokio = { workspace = true, features = ["macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

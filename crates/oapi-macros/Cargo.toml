@@ -42,7 +42,7 @@ salvo-serde-util = { workspace = true }
 syn = { workspace = true, features = ["full", "extra-traits", "visit", "visit-mut"] }
 
 [dev-dependencies]
-salvo = { path = "../salvo", features = ["oapi"], default-features = false }
+salvo = { path = "../salvo", features = ["oapi-full", "test"], default-features = false }
 serde_json = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }

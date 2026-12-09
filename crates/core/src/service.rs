@@ -199,8 +199,7 @@ impl Service {
             alt_svc_h3,
         }
     }
-    /// Handle new request, this function only used for test.
-    #[cfg(feature = "test")]
+    /// Handle a synthetic or in-process [`Request`] directly without a socket listener.
     #[inline]
     pub async fn handle(&self, request: impl Into<Request> + Send) -> Response {
         let request = request.into();

@@ -10,7 +10,7 @@ anyhow.workspace = true
 sea-orm = { workspace = true, features = ["with-chrono", "sqlx-postgres", "macros", "with-uuid", "with-time", "runtime-tokio", "runtime-tokio-native-tls", "runtime-tokio-rustls", "schema-sync", "entity-registry"] }
 dotenvy.workspace = true
 salvo = { workspace = true, features = ["oapi", "affix-state", "anyhow", "jwt-auth", "test", "cors"] }
-salvo-oapi = { workspace = true, features = ["swagger-ui"] }
+salvo-oapi = { workspace = true, features = ["swagger-ui", "chrono", "uuid"] }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features= ["macros"]}
 tracing.workspace = true
