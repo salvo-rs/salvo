@@ -1,6 +1,6 @@
 use crate::common::result::{BaseResponse, PageResult};
 use salvo::prelude::Json;
-use salvo::{Depot, Request, Response, Writer, async_trait};
+use salvo::{Depot, Request, Response, Writer};
 use thiserror::Error;
 #[derive(Error, Debug)]
 pub enum AppError {
@@ -16,7 +16,6 @@ pub enum AppError {
 pub type AppResult<T> = Result<Json<BaseResponse<T>>, AppError>;
 pub type AppResultPage<T> = Result<Json<BaseResponse<PageResult<T>>>, AppError>;
 
-#[async_trait]
 impl Writer for AppError {
     async fn write(mut self, _req: &mut Request, _: &mut Depot, res: &mut Response) {
         res.render(Json(BaseResponse {
