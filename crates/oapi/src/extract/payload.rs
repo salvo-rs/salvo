@@ -12,7 +12,10 @@ use crate::schema::AllOf;
 use crate::schema::AnyOf;
 #[cfg(feature = "multipart")]
 use crate::{Array, BasicType, KnownFormat, SchemaFormat};
-use crate::{Components, Content, Object, Operation, RefOr, RequestBody, Required, Schema, ToRequestBody, ToSchema};
+use crate::{
+    Components, Content, Object, Operation, RefOr, RequestBody, Required, Schema, ToRequestBody,
+    ToSchema,
+};
 
 // Resolve only the outer schema: nested references (including recursive types)
 // remain intact. A bounded traversal also handles cyclic reference aliases.
