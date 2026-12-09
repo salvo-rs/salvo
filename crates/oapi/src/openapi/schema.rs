@@ -25,6 +25,7 @@ use crate::{PropMap, RefOr};
 /// Describe an optional flattened field as either a valid child or an absent
 /// property group. Used by generated schemas.
 #[doc(hidden)]
+#[must_use]
 pub fn optional_flatten_schema(
     schema: RefOr<Schema>,
     parent: &Object,
@@ -100,6 +101,7 @@ pub fn optional_flatten_schema(
 /// Convert a map key's value schema to its JSON object-name representation.
 /// This is an implementation detail used by generated schemas.
 #[doc(hidden)]
+#[must_use]
 pub fn serialized_map_key_schema(
     mut key: RefOr<Schema>,
     components: &crate::Components,
@@ -307,7 +309,7 @@ fn prepare_known_properties(
                         let mut combined = AllOf::new().item(prepared);
                         if !reference.extensions.is_empty() {
                             let mut siblings = reference.extensions.clone();
-                            siblings.remove("propertyNames");
+                            crate::prop_map_remove(&mut siblings, "propertyNames");
                             if !siblings.is_empty() {
                                 let value = serde_json::to_value(&siblings)
                                     .expect("reference keywords serialize to JSON");
@@ -472,6 +474,7 @@ fn prepare_known_properties(
 /// Used by generated schemas when the concrete type of a flattened field may
 /// only become known during generic schema composition.
 #[doc(hidden)]
+#[must_use]
 pub fn flatten_all_of_schema(schema: AllOf, components: &crate::Components) -> AllOf {
     fn referenced<'a>(
         reference: &crate::Ref,
@@ -540,12 +543,12 @@ pub fn flatten_all_of_schema(schema: AllOf, components: &crate::Components) -> A
         own: Option<&std::collections::BTreeSet<String>>,
     ) {
         for keyword in ["additionalProperties", "unevaluatedProperties"] {
-            if let Some(value) = extensions.remove(keyword) {
+            if let Some(value) = crate::prop_map_remove(extensions, keyword) {
                 catch_all.push(value);
             }
         }
         if let Some(own) = own
-            && let Some(rule) = extensions.remove("propertyNames")
+            && let Some(rule) = crate::prop_map_remove(extensions, "propertyNames")
         {
             name_policies.push(flatten_names::NamePolicy {
                 rule,
@@ -571,10 +574,9 @@ pub fn flatten_all_of_schema(schema: AllOf, components: &crate::Components) -> A
                     let original =
                         serde_json::to_value(&reference).expect("schema serializes to JSON");
                     if let Some(own) = flatten_names::own_names(&original, components) {
-                        let rule = reference
-                            .extensions
-                            .remove("propertyNames")
-                            .expect("name policy exists");
+                        let rule =
+                            crate::prop_map_remove(&mut reference.extensions, "propertyNames")
+                                .expect("name policy exists");
                         name_policies.push(flatten_names::NamePolicy { rule, own });
                     } else {
                         // A local alias can still lead to an opaque owner.
@@ -964,6 +966,7 @@ pub fn register_schema(
 
 /// Resolve generated generic overrides without guessing a type alias's order.
 #[doc(hidden)]
+#[must_use]
 pub fn resolve_compose_bindings(
     declaration: &str,
     caller_module: &str,
@@ -1030,6 +1033,7 @@ pub fn resolve_compose_bindings(
 
 /// Apply a flattened map's key policy only to names not owned by fixed fields.
 #[doc(hidden)]
+#[must_use]
 pub fn with_flattened_map_key(
     mut object: Object,
     key: RefOr<Schema>,
@@ -1052,6 +1056,7 @@ pub fn with_flattened_map_key(
 
 /// Attach annotations to a property schema without mutating a shared component.
 #[doc(hidden)]
+#[must_use]
 pub fn annotate_schema(mut schema: RefOr<Schema>, mut annotations: Object) -> RefOr<Schema> {
     macro_rules! common {
         ($target:expr) => {{

@@ -386,10 +386,11 @@ impl Parameter {
         if let Some(allow_reserved) = allow_reserved {
             self.allow_reserved = Some(allow_reserved);
         }
-        if self.examples.is_empty() && examples.is_empty() {
-            if let Some(example) = example {
-                self.example = Some(example);
-            }
+        if self.examples.is_empty()
+            && examples.is_empty()
+            && let Some(example) = example
+        {
+            self.example = Some(example);
         }
         self.examples.extend(examples);
         if !self.examples.is_empty() {

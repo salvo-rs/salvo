@@ -771,8 +771,10 @@ mod tests {
     #[test]
     fn test_const_decoder_with_validation() {
         let key = DecodingKey::from_secret(b"test_secret").unwrap();
-        let mut validation = Validation::default();
-        validation.validate_exp = false;
+        let validation = Validation {
+            validate_exp: false,
+            ..Default::default()
+        };
         let decoder = ConstDecoder::with_validation(key, validation);
         assert!(format!("{decoder:?}").contains("ConstDecoder"));
     }

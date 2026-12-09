@@ -1,6 +1,6 @@
 //! Default schema names and configured delimiters produce valid component keys.
 #![allow(dead_code)]
-use salvo_oapi::naming::{FlexNamer, set_namer};
+use salvo_oapi::naming::FlexNamer;
 use salvo_oapi::{Components, RefOr, ToSchema};
 use serde_json::json;
 
@@ -42,8 +42,7 @@ fn names_are_valid_unique_and_references_resolve_in_each_naming_mode() {
         FlexNamer::new().generic_delimiter('_', '_'),
         FlexNamer::new().generic_delimiter('[', ']'),
     ] {
-        set_namer(namer);
-        let mut components = Components::new();
+        let mut components = Components::new().namer(namer);
         let references = [
             Wrapper::<String>::to_schema(&mut components),
             Wrapper::<u32>::to_schema(&mut components),

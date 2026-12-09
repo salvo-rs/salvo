@@ -25,17 +25,14 @@ async fn archive_item() -> &'static str {
 
 struct TypeDataEndpoint;
 
-fn custom_endpoint() -> salvo_oapi::Endpoint {
-    salvo_oapi::Endpoint {
-        operation: salvo_oapi::Operation::new().operation_id("custom_type_data_op"),
-        ..salvo_oapi::Endpoint::new(salvo_oapi::Operation::new(), salvo_oapi::Components::new())
-    }
+fn custom_endpoint(_components: &mut salvo_oapi::Components) -> salvo_oapi::Operation {
+    salvo_oapi::Operation::new().operation_id("custom_type_data_op")
 }
 
 #[async_trait]
 impl Handler for TypeDataEndpoint {
     fn type_data(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        static CREATOR: fn() -> salvo_oapi::Endpoint = custom_endpoint;
+        static CREATOR: salvo_oapi::EndpointCreator = custom_endpoint;
         Some(&CREATOR)
     }
 

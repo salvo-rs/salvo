@@ -1,11 +1,13 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
-use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Expr, Ident, ImplItem, Item, Lit, Pat, ReturnType, Signature, Type};
+use syn::{Expr, Generics, Ident, ImplItem, Item, Lit, Pat, ReturnType, Signature, Type};
 
 use crate::doc_comment::CommentAttributes;
-use crate::shared::{cfg_attributes, extract_arg_name, fresh_binding, reserved_identifiers};
+use crate::shared::{
+    binding_scope, cfg_attributes, extract_arg_name, fresh_binding, reserved_identifiers,
+    split_fn_generics_for_struct,
+};
 use crate::{
     Array, DiagLevel, DiagResult, Diagnostic, InputType, Operation, omit_type_path_lifetimes,
     parse_input_type, unwrapped_type,
@@ -26,46 +28,24 @@ fn type_name_suffix(ty: &Type) -> Ident {
     Ident::new(&encoded, Span::call_site())
 }
 
-fn metadata(
-    salvo: &syn::Path,
-    oapi: &syn::Path,
-    attr: &EndpointAttr,
-    name: &Ident,
-    type_path: &TokenStream,
+struct EndpointImplSpec<'a> {
+    salvo: &'a syn::Path,
+    oapi: &'a syn::Path,
+    attr: &'a EndpointAttr<'a>,
+    type_path: &'a TokenStream,
+    generics: &'a Generics,
+    hfn: TokenStream,
     modifiers: Vec<TokenStream>,
-    cfg: &[syn::Attribute],
-) -> DiagResult<TokenStream> {
-    metadata_inner(salvo, oapi, attr, name, type_path, modifiers, cfg, None)
+    cfg: &'a [syn::Attribute],
 }
 
-fn metadata_inner(
+fn build_creator_body(
     salvo: &syn::Path,
     oapi: &syn::Path,
-    attr: &EndpointAttr,
-    name: &Ident,
-    type_path: &TokenStream,
+    attr: &EndpointAttr<'_>,
     mut modifiers: Vec<TokenStream>,
-    cfg: &[syn::Attribute],
-    associated: Option<(&Ident, &Ident, &Ident)>,
+    auto_operation_id: TokenStream,
 ) -> DiagResult<TokenStream> {
-    let name = name.unraw();
-    let tfn = Ident::new(
-        &format!("__macro_gen_oapi_endpoint_type_id_{name}"),
-        Span::call_site(),
-    );
-    let cfn = Ident::new(
-        &format!("__macro_gen_oapi_endpoint_creator_{name}"),
-        Span::call_site(),
-    );
-    let owner: Type = syn::parse2(type_path.clone())?;
-    let metadata_trait = Ident::new(
-        &format!("__SalvoEndpointMetadata_{}", type_name_suffix(&owner)),
-        Span::mixed_site(),
-    );
-    let metadata_method = Ident::new(
-        &format!("__salvo_endpoint_create_{}", type_name_suffix(&owner)),
-        Span::mixed_site(),
-    );
     let opt = Operation::new(attr);
     modifiers.append(opt.modifiers()?.as_mut());
     let mut status_code_tokens = Vec::with_capacity(attr.status_codes.len());
@@ -73,9 +53,6 @@ fn metadata_inner(
         match expr {
             Expr::Lit(expr_lit) => match &expr_lit.lit {
                 Lit::Int(lit_int) => {
-                    // Validate the literal at expansion time so an out-of-range value
-                    // produces a clear compile error instead of a runtime `unwrap`
-                    // panic during route registration.
                     let code: u16 = lit_int.base10_parse().map_err(|e| {
                         Diagnostic::spanned(lit_int.span(), DiagLevel::Error, e.to_string())
                     })?;
@@ -107,30 +84,12 @@ fn metadata_inner(
     let status_codes = Array::from_iter(status_code_tokens);
     let modifiers = (!modifiers.is_empty()).then(|| {
         quote! {{
-            let components = &mut components;
             let operation = &mut operation;
             #(#modifiers)*
             operation.finalize_responses_with_components(components, status_codes);
         }}
     });
-    let allow_deprecated = attr
-        .deprecated
-        .unwrap_or_default()
-        .then(|| quote!(#[allow(deprecated)]));
-    let auto_operation_id = match associated {
-        Some((_, method, endpoint_type_id)) => {
-            quote!(#oapi::oapi::naming::namer().assign_name(
-                #endpoint_type_id,
-                ::std::any::type_name_of_val(&Self::#method),
-                #oapi::oapi::naming::NameRule::Auto,
-            ))
-        }
-        None => {
-            quote!(#oapi::oapi::naming::assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto))
-        }
-    };
-    let creator_body = quote! {
-        let mut components = #oapi::oapi::Components::new();
+    Ok(quote! {
         let status_codes: &[#salvo::http::StatusCode] = &#status_codes;
         let mut operation = #oapi::oapi::Operation::new();
         #modifiers
@@ -144,39 +103,67 @@ fn metadata_inner(
         if operation.responses.is_empty() {
             operation.responses.insert("default", #oapi::oapi::Response::new("Response"));
         }
-        #oapi::oapi::Endpoint { operation, components, }
+        operation
+    })
+}
+
+fn handler_and_metadata(spec: EndpointImplSpec<'_>) -> DiagResult<TokenStream> {
+    let EndpointImplSpec {
+        salvo,
+        oapi,
+        attr,
+        type_path,
+        generics,
+        hfn,
+        modifiers,
+        cfg,
+    } = spec;
+    let owner: Type = syn::parse2(type_path.clone())?;
+    let suffix = type_name_suffix(&owner);
+    let metadata_trait = Ident::new(
+        &format!("__SalvoEndpointMetadata_{suffix}"),
+        Span::mixed_site(),
+    );
+    let metadata_method = Ident::new(
+        &format!("__salvo_endpoint_create_{suffix}"),
+        Span::mixed_site(),
+    );
+    let allow_deprecated = attr
+        .deprecated
+        .unwrap_or_default()
+        .then(|| quote!(#[allow(deprecated)]));
+    let auto_operation_id = quote! {
+        components.assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto)
     };
-    if let Some((creator, _, endpoint_type_id)) = associated {
-        return Ok(quote! {
-            #allow_deprecated
-            fn #creator(#endpoint_type_id: ::std::any::TypeId) -> #oapi::oapi::Endpoint { #creator_body }
-        });
-    }
-    let stream = quote! {
+    let creator_body = build_creator_body(salvo, oapi, attr, modifiers, auto_operation_id)?;
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    Ok(quote! {
         #(#cfg)*
-        #allow_deprecated
         const _: () = {
-            // Evaluate expressions in the owner's impl scope, where Rust can
-            // expand macros without rewriting their tokens or nested Self scopes.
+            #allow_deprecated
             trait #metadata_trait {
-                fn #metadata_method() -> #oapi::oapi::Endpoint;
+                const CREATOR: #oapi::oapi::EndpointCreator;
+                fn #metadata_method(components: &mut #oapi::oapi::Components) -> #oapi::oapi::Operation;
             }
-            impl #metadata_trait for #type_path {
-                fn #metadata_method() -> #oapi::oapi::Endpoint { #creator_body }
+            #allow_deprecated
+            impl #impl_generics #metadata_trait for #type_path #where_clause {
+                const CREATOR: #oapi::oapi::EndpointCreator = <Self as #metadata_trait>::#metadata_method;
+                fn #metadata_method(components: &mut #oapi::oapi::Components) -> #oapi::oapi::Operation {
+                    #creator_body
+                }
             }
-            fn #tfn() -> ::std::any::TypeId {
-                ::std::any::TypeId::of::<#type_path>()
-            }
-            fn #cfn() -> #oapi::oapi::Endpoint {
-                <#type_path as #metadata_trait>::#metadata_method()
-            }
-            #oapi::oapi::__private::inventory::submit! {
-                #oapi::oapi::EndpointRegistry::save(#tfn, #cfn)
+            #allow_deprecated
+            #[#salvo::async_trait]
+            impl #impl_generics #salvo::Handler for #type_path #where_clause {
+                fn type_data(&self) -> ::std::option::Option<&(dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync)> {
+                    ::std::option::Option::Some(&<Self as #metadata_trait>::CREATOR)
+                }
+                #hfn
             }
         };
-    };
-    Ok(stream)
+    })
 }
+
 pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<TokenStream> {
     let salvo = crate::salvo_crate();
     let oapi = crate::oapi_crate();
@@ -191,7 +178,6 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
             let vis = &item_fn.vis;
             let sig = &mut item_fn.sig;
             let body = &item_fn.block;
-            let name = &sig.ident;
             let docs = item_fn
                 .attrs
                 .iter()
@@ -199,8 +185,6 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
                 .cloned()
                 .collect::<Vec<_>>();
 
-            // Only attributes applicable to the generated public type belong
-            // here; function-only attributes stay on the associated method.
             let public_attrs = item_fn.attrs.iter().filter(|attr| {
                 ["doc", "deprecated", "allow", "warn", "deny", "forbid"]
                     .iter()
@@ -210,15 +194,15 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
                 .iter()
                 .any(|attr| attr.path().is_ident("deprecated"))
                 .then(|| quote!(#[allow(deprecated)]));
-            let sdef = quote! {
-                #(#public_attrs)*
-                #[allow(non_camel_case_types)]
-                #[derive(Debug)]
-                #vis struct #name;
-            };
+
+            let split = split_fn_generics_for_struct(vis, sig, public_attrs);
+            let sdef = split.struct_def;
+            let type_path = &split.type_path;
+            let (inherent_impl_generics, _, inherent_where_clause) =
+                split.inherent_generics.split_for_impl();
             let inherent = quote! {
                 #allow_deprecated
-                impl #name {
+                impl #inherent_impl_generics #type_path #inherent_where_clause {
                     #(#attrs)*
                     #sig {
                         #body
@@ -234,45 +218,28 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
             };
 
             let (hfn, modifiers) = handle_fn(&salvo, &oapi, sig, &reserved)?;
-            let meta = metadata(
-                &salvo,
-                &oapi,
-                &attr,
-                name,
-                &quote! { #name },
+            let impl_block = handler_and_metadata(EndpointImplSpec {
+                salvo: &salvo,
+                oapi: &oapi,
+                attr: &attr,
+                type_path,
+                generics: &split.handler_generics,
+                hfn,
                 modifiers,
-                &[],
-            )?;
+                cfg: &[],
+            })?;
             let implementations = binding_scope(
                 sig,
                 body,
                 quote! {
                     #inherent
-                    #allow_deprecated
-                    #[#salvo::async_trait]
-                    impl #salvo::Handler for #name { #hfn }
+                    #impl_block
                 },
             );
-            Ok(quote! { #sdef #implementations #meta })
+            Ok(quote! { #sdef #implementations })
         }
         Item::Impl(item_impl) => {
             let attrs = &item_impl.attrs;
-
-            // The generated metadata registers the endpoint through top-level, non-generic
-            // helper functions (`TypeId::of::<Ty>()` / `assign_name::<Ty>()`) submitted to a
-            // static inventory. A generic `impl<T> Foo<T>` has no single concrete type to
-            // register, and the impl's parameters are out of scope in those helpers, so
-            // reject such impls with a clear error instead of emitting uncompilable code.
-            // (A concrete instantiation like `impl Foo<String>` carries no params here and
-            // is still accepted.)
-            if !item_impl.generics.params.is_empty() {
-                return Err(syn::Error::new_spanned(
-                    &item_impl.generics,
-                    "#[endpoint] does not support generic `impl` blocks; \
-                     implement it on a concrete type",
-                ));
-            }
-
             attr.doc_comments = Some(CommentAttributes::from_attributes(attrs).0);
             attr.deprecated = if attrs.iter().any(|attr| attr.path().is_ident("deprecated")) {
                 Some(true)
@@ -299,8 +266,14 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
                 ));
             }
             let ty = &item_impl.self_ty;
-            let (impl_generics, _, where_clause) = item_impl.generics.split_for_impl();
-            let name = type_name_suffix(ty);
+            let mut hdl_generics = item_impl.generics.clone();
+            if !hdl_generics.params.is_empty() {
+                hdl_generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(Self: 'static));
+            }
+            let type_path = quote! { #ty };
             let mut implementations = Vec::new();
             for method in methods {
                 let cfg = cfg_attributes(&method.attrs)?;
@@ -313,21 +286,16 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
                     }
                     Err(error) => return Err(error),
                 };
-                let meta = metadata(
-                    &salvo,
-                    &oapi,
-                    &attr,
-                    &name,
-                    &quote! { #ty },
+                implementations.push(handler_and_metadata(EndpointImplSpec {
+                    salvo: &salvo,
+                    oapi: &oapi,
+                    attr: &attr,
+                    type_path: &type_path,
+                    generics: &hdl_generics,
+                    hfn,
                     modifiers,
-                    &cfg,
-                )?;
-                implementations.push(quote! {
-                    #(#cfg)*
-                    #[#salvo::async_trait]
-                    impl #impl_generics #salvo::Handler for #ty #where_clause { #hfn }
-                    #meta
-                });
+                    cfg: &cfg,
+                })?);
             }
             Ok(quote! { #item_impl #(#implementations)* })
         }
@@ -336,115 +304,6 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
             "#[endpoint] must be added to `impl` or `fn`",
         )),
     }
-}
-
-fn binding_scope(sig: &Signature, body: &syn::Block, implementations: TokenStream) -> TokenStream {
-    use syn::visit::Visit;
-
-    struct Bindings<'a> {
-        name: &'a Ident,
-        found: bool,
-    }
-    impl Bindings<'_> {
-        fn matches(&self, ident: &Ident) -> bool {
-            ident.unraw() == self.name.unraw()
-        }
-
-        fn imported_name(&self, tree: &syn::UseTree, parent: Option<&Ident>) -> bool {
-            match tree {
-                syn::UseTree::Name(item) if item.ident == "self" => {
-                    parent.is_some_and(|ident| self.matches(ident))
-                }
-                syn::UseTree::Name(item) => self.matches(&item.ident),
-                syn::UseTree::Rename(item) => self.matches(&item.rename),
-                syn::UseTree::Path(item) => self.imported_name(&item.tree, Some(&item.ident)),
-                syn::UseTree::Group(item) => item
-                    .items
-                    .iter()
-                    .any(|tree| self.imported_name(tree, parent)),
-                syn::UseTree::Glob(_) => true,
-            }
-        }
-
-        fn declares_local_name(&self, item: &Item) -> bool {
-            match item {
-                Item::Fn(item) => self.matches(&item.sig.ident),
-                Item::Const(item) => self.matches(&item.ident),
-                Item::Static(item) => self.matches(&item.ident),
-                Item::Struct(item) if !matches!(item.fields, syn::Fields::Named(_)) => {
-                    self.matches(&item.ident)
-                }
-                Item::Use(item) => self.imported_name(&item.tree, None),
-                Item::ForeignMod(item) => item.items.iter().any(|item| match item {
-                    syn::ForeignItem::Fn(item) => self.matches(&item.sig.ident),
-                    syn::ForeignItem::Static(item) => self.matches(&item.ident),
-                    _ => false,
-                }),
-                _ => false,
-            }
-        }
-    }
-    impl<'ast> Visit<'ast> for Bindings<'_> {
-        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-            self.found |= self.matches(&pattern.ident);
-            syn::visit::visit_pat_ident(self, pattern);
-        }
-
-        fn visit_block(&mut self, block: &'ast syn::Block) {
-            // Preserve existing resolution beneath local values or imports.
-            // An import's namespace cannot be resolved from its syntax alone.
-            if block
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt, syn::Stmt::Item(item) if self.declares_local_name(item)))
-            {
-                return;
-            }
-            syn::visit::visit_block(self, block);
-        }
-
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            // A nested module has its own item namespace.
-        }
-
-        fn visit_item_foreign_mod(&mut self, _: &'ast syn::ItemForeignMod) {
-            // Foreign declaration argument names do not bind values.
-        }
-
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            if item.default.is_some() {
-                syn::visit::visit_trait_item_fn(self, item);
-            }
-        }
-
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if item
-                .sig
-                .generics
-                .const_params()
-                .any(|param| self.matches(&param.ident))
-            {
-                return;
-            }
-            syn::visit::visit_item_fn(self, item);
-        }
-    }
-
-    let name = &sig.ident;
-    let mut bindings = Bindings { name, found: false };
-    bindings.visit_signature(sig);
-    bindings.visit_block(body);
-    if !bindings.found {
-        return implementations;
-    }
-    // Function names can be shadowed by bindings; unit constructors cannot.
-    // Leave the user's body/tokens intact and retain the public handler value,
-    // Self, relative paths and the endpoint's external metadata registration.
-    quote! { const _: () = {
-        #[allow(dead_code, non_snake_case)]
-        fn #name() {}
-        #implementations
-    }; }
 }
 
 fn handle_fn(
@@ -503,7 +362,7 @@ fn handle_fn(
                         _ => fresh_binding("__macro_gen_arg", &mut reserved),
                     };
                     call_args.push(id.clone());
-                    let ty = omit_type_path_lifetimes(&ty);
+                    let ty = omit_type_path_lifetimes(ty);
                     extract_ts.push(quote!{
                         let #id: #ty = match <#ty as #salvo::Extractible>::extract_with_arg(#__macro_gen_req, #__macro_gen_depot, #idv).await {
                             Ok(#__macro_gen_data) => {
@@ -658,41 +517,48 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_on_impl_accepts_qualified_self_type() {
+    fn endpoint_on_impl_accepts_qualified_and_generic_self_types() {
         let attr: super::EndpointAttr = syn::parse2(quote! {}).unwrap();
         let item: syn::Item = parse_str("impl a::b::Foo { fn handle(&self) {} }").unwrap();
-        // This used to panic at `Ident::new("a :: b :: Foo")`; now it succeeds.
         let text = super::generate(attr, item)
             .expect("qualified self type should not panic")
             .to_string();
-        // The full self type is used verbatim in the type-level positions...
-        assert!(text.contains("TypeId :: of :: < a :: b :: Foo >"));
         assert!(text.contains("assign_name :: < a :: b :: Foo >"));
-        // ...while the generated helper fns use the injective encoded suffix.
         let suffix = type_name_suffix(&parse_str("a::b::Foo").unwrap());
-        assert!(text.contains(&format!("__macro_gen_oapi_endpoint_type_id_{suffix}")));
+        assert!(text.contains(&format!("__SalvoEndpointMetadata_{suffix}")));
+
+        let attr: super::EndpointAttr = syn::parse2(quote! {}).unwrap();
+        let generic_impl: syn::Item =
+            parse_str("impl<T: Send + Sync + 'static> Foo<T> { fn handle(&self) {} }").unwrap();
+        let generic_text = super::generate(attr, generic_impl)
+            .expect("generic impl should be accepted")
+            .to_string();
+        assert!(generic_text.contains("assign_name :: < Foo < T > >"));
+        assert!(generic_text.contains("type_data"));
     }
 
     #[test]
-    fn endpoint_on_generic_impl_is_rejected() {
-        // A generic impl has no single concrete type to register in the static
-        // inventory, so it must be rejected with a clear error rather than expand
-        // to helper fns that reference the out-of-scope parameter.
+    fn endpoint_on_generic_fn_generates_zst_constructor_and_type_data() {
         let attr: super::EndpointAttr = syn::parse2(quote! {}).unwrap();
-        let item: syn::Item = parse_str("impl<T> Foo<T> { fn handle(&self) {} }").unwrap();
-        let err = super::generate(attr, item).unwrap_err();
-        assert!(err.to_string().contains("generic"));
+        let item: syn::Item =
+            parse_str("pub async fn echo<T: Send + Sync + 'static>() -> &'static str { \"ok\" }")
+                .unwrap();
+        let text = super::generate(attr, item)
+            .expect("generic fn should be accepted")
+            .to_string();
+        assert!(text.contains("pub const fn new"));
+        assert!(text.contains("assign_name :: < echo < T > >"));
+        assert!(text.contains("type_data"));
     }
 
     #[test]
     fn endpoint_on_concrete_generic_impl_is_accepted() {
-        // `impl Foo<String>` carries no generic params and must still work.
         let attr: super::EndpointAttr = syn::parse2(quote! {}).unwrap();
         let item: syn::Item = parse_str("impl Foo<String> { fn handle(&self) {} }").unwrap();
         let text = super::generate(attr, item)
             .expect("concrete instantiation should be accepted")
             .to_string();
-        assert!(text.contains("TypeId :: of :: < Foo < String > >"));
+        assert!(text.contains("assign_name :: < Foo < String > >"));
     }
 }
 
@@ -767,16 +633,30 @@ pub(crate) fn craft_helper(
             .any(|attr| attr.path().is_ident("deprecated"))
             .then_some(true)
     });
-    let creator = metadata_inner(
-        &salvo,
-        &oapi,
-        &args.attr,
-        &helper.sig.ident,
-        &quote!(Self),
-        modifiers,
-        &[],
-        Some((&args.creator, &args.method, &endpoint_type_id)),
-    )?;
+    let allow_deprecated = args
+        .attr
+        .deprecated
+        .unwrap_or_default()
+        .then(|| quote!(#[allow(deprecated)]));
+    let method = &args.method;
+    let creator_ident = &args.creator;
+    let auto_operation_id = quote! {
+        components.assign_name_for_type_id(
+            #endpoint_type_id,
+            ::std::any::type_name_of_val(&Self::#method),
+            #oapi::oapi::naming::NameRule::Auto,
+        )
+    };
+    let creator_body = build_creator_body(&salvo, &oapi, &args.attr, modifiers, auto_operation_id)?;
+    let creator = quote! {
+        #allow_deprecated
+        fn #creator_ident(
+            #endpoint_type_id: ::std::any::TypeId,
+            components: &mut #oapi::oapi::Components,
+        ) -> #oapi::oapi::Operation {
+            #creator_body
+        }
+    };
     let mut creator: syn::ImplItemFn = syn::parse2(creator)?;
     creator.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
     creator

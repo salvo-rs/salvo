@@ -81,7 +81,7 @@ fn builders_accept_inline_parameters_and_references() {
     assert_eq!(value["parameters"][1]["required"], true);
 
     let mut parameters = Parameters::from(vec![inline]);
-    parameters.insert(reference.clone());
+    parameters.insert(reference);
     assert!(parameters.contains("id", ParameterIn::Path));
     assert!(!parameters.contains("limit", ParameterIn::Query));
     assert_eq!(parameters.iter_inline().count(), 1);

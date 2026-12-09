@@ -51,7 +51,7 @@ async fn json_error_body_matches_the_documented_schema() {
         .push(Router::with_path("detailed").get(detailed));
     let document =
         serde_json::to_value(OpenApi::new("test", "0.0.1").merge_router(&router)).unwrap();
-    let reference = document["paths"]["/plain"]["get"]["responses"]["400"]["content"]
+    let reference = document["paths"]["/plain"]["get"]["responses"]["default"]["content"]
         ["application/json"]["schema"]["$ref"]
         .as_str()
         .unwrap();
