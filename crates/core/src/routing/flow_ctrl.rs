@@ -151,7 +151,7 @@ impl FlowCtrl {
         if called_next {
             return false;
         }
-        handler_modified_status
+        handler_modified_status && res.status_code.is_some_and(|status| status.is_success())
     }
 
     /// Returns the control for the connection serving this handler flow.
@@ -347,6 +347,26 @@ mod tests {
 
         assert!(ctrl.call_next(&mut req, &mut depot, &mut res).await);
         assert!(conn.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn clearing_status_keeps_the_handler_chain_running() {
+        #[handler]
+        async fn clear_status(res: &mut Response) {
+            res.status_code = None;
+        }
+
+        #[handler]
+        async fn goal(res: &mut Response) {
+            res.status_code(StatusCode::CREATED);
+        }
+
+        let mut res = Response::new();
+        res.status_code(StatusCode::OK);
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(clear_status), Arc::new(goal)]);
+        ctrl.call_next(&mut Request::new(), &mut Depot::new(), &mut res)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::CREATED));
     }
 
     #[tokio::test]
