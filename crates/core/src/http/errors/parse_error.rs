@@ -6,7 +6,7 @@ use serde::de::value::Error as DeError;
 use thiserror::Error;
 
 use crate::http::{Request, Response, StatusError};
-use crate::{BoxedError, Depot, Writer, async_trait};
+use crate::{BoxedError, Depot, Writer};
 
 /// Result type with `ParseError` as its error type.
 pub type ParseResult<T> = Result<T, ParseError>;
@@ -139,7 +139,6 @@ impl ParseError {
     }
 }
 
-#[async_trait]
 impl Writer for ParseError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         let status = match &self {

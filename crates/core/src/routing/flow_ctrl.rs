@@ -15,8 +15,10 @@ use crate::{ConnCtrl, Depot, Handler};
 /// logic after later handlers have finished, or [`FlowCtrl::skip_rest`] to stop
 /// the remaining handlers.
 ///
-/// **Note:** when the response becomes stamped, remaining handlers are skipped.
-/// See [`Response::is_stamped`] for the exact status-code behavior.
+/// A stamped response skips the remaining handlers in a regular flow. A handler
+/// that sets a successful status and returns without calling
+/// [`FlowCtrl::call_next`] also ends the flow. Call [`FlowCtrl::call_next`]
+/// explicitly when setting a successful status ahead of downstream handlers.
 ///
 /// # Example
 ///
@@ -45,6 +47,8 @@ pub struct FlowCtrl {
     catching: Option<bool>,
     baseline_status: Option<StatusCode>,
     is_ceased: bool,
+    is_skipped: bool,
+    call_next_count: u64,
     pub(crate) cursor: usize,
     pub(crate) handlers: Vec<Option<Arc<dyn Handler>>>,
     conn: ConnCtrl,
@@ -69,6 +73,8 @@ impl FlowCtrl {
             catching: None,
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn: ConnCtrl::new(),
@@ -83,6 +89,8 @@ impl FlowCtrl {
             catching: None,
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -97,6 +105,8 @@ impl FlowCtrl {
             catching: Some(true),
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -116,6 +126,8 @@ impl FlowCtrl {
             catching: Some(false),
             baseline_status: Some(baseline),
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -133,6 +145,51 @@ impl FlowCtrl {
                 res.status_modified || res.status_code != Some(baseline) || !res.body.is_none()
             }
         }
+    }
+
+    #[inline]
+    fn should_skip_after_handler(
+        &self,
+        res: &Response,
+        called_next: bool,
+        handler_modified_status: bool,
+    ) -> bool {
+        if self.catching.unwrap_or_default() {
+            return false;
+        }
+        if self.should_skip_stamped(res) {
+            return true;
+        }
+        if called_next {
+            return false;
+        }
+        handler_modified_status && res.status_code.is_some_and(|status| status.is_success())
+    }
+
+    // Tuple members and top-level handlers share the same status and delegation rules.
+    pub(crate) async fn call_handler(
+        &mut self,
+        handler: &dyn Handler,
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+    ) -> bool {
+        if self.is_skipped || self.should_skip_stamped(res) {
+            return true;
+        }
+
+        let previous_status = res.status_code;
+        let previous_status_modified = std::mem::take(&mut res.status_modified);
+        let previous_call_next_count = self.call_next_count;
+        handler.handle(req, depot, res, self).await;
+        let status_modified = res.status_modified || res.status_code != previous_status;
+        let called_next = self.call_next_count != previous_call_next_count;
+        res.status_modified |= previous_status_modified;
+
+        if self.should_skip_after_handler(res, called_next, status_modified) {
+            self.skip_rest();
+        }
+        self.is_skipped
     }
 
     /// Returns the control for the connection serving this handler flow.
@@ -175,6 +232,7 @@ impl FlowCtrl {
         depot: &mut Depot,
         res: &mut Response,
     ) -> bool {
+        self.call_next_count = self.call_next_count.wrapping_add(1);
         if self.catching.is_none() {
             self.catching = Some(res.is_stamped());
         }
@@ -186,12 +244,10 @@ impl FlowCtrl {
         while self.cursor < self.handlers.len() {
             let handler = self.handlers[self.cursor].take();
             self.cursor += 1;
-            if let Some(handler) = handler {
-                handler.handle(req, depot, res, self).await;
-                if self.should_skip_stamped(res) {
-                    self.skip_rest();
-                    return true;
-                }
+            if let Some(handler) = handler
+                && self.call_handler(handler.as_ref(), req, depot, res).await
+            {
+                return true;
             }
         }
         self.cursor > start
@@ -206,6 +262,7 @@ impl FlowCtrl {
     /// when that post-processing must be suppressed too.
     #[inline]
     pub fn skip_rest(&mut self) {
+        self.is_skipped = true;
         self.cursor = self.handlers.len()
     }
 
@@ -320,5 +377,135 @@ mod tests {
 
         assert!(ctrl.call_next(&mut req, &mut depot, &mut res).await);
         assert!(conn.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn clearing_status_keeps_the_handler_chain_running() {
+        #[handler]
+        async fn clear_status(res: &mut Response) {
+            res.status_code = None;
+        }
+
+        #[handler]
+        async fn goal(res: &mut Response) {
+            res.status_code(StatusCode::CREATED);
+        }
+
+        let mut res = Response::new();
+        res.status_code(StatusCode::OK);
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(clear_status), Arc::new(goal)]);
+        ctrl.call_next(&mut Request::new(), &mut Depot::new(), &mut res)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::CREATED));
+    }
+
+    #[tokio::test]
+    async fn early_2xx_status_hoop_short_circuits_without_manual_skip_rest() {
+        #[handler]
+        async fn early_no_content(res: &mut Response, depot: &mut Depot) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("early_204");
+            res.status_code(StatusCode::NO_CONTENT);
+        }
+
+        #[handler]
+        async fn early_ok(depot: &mut Depot) -> (StatusCode, &'static str) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("early_200");
+            (StatusCode::OK, "cached-response")
+        }
+
+        #[handler]
+        async fn header_only(res: &mut Response, depot: &mut Depot) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("header_only");
+            res.headers_mut()
+                .insert("x-hoop", crate::http::HeaderValue::from_static("1"));
+        }
+
+        #[handler]
+        async fn goal(depot: &mut Depot) -> &'static str {
+            depot.get_typed_mut::<Vec<&str>>().unwrap().push("goal");
+            "goal-response"
+        }
+
+        // 1. Explicit 204 status without `call_next` or `skip_rest` stops before `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(early_no_content), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(depot.get_typed::<Vec<&str>>().unwrap(), &["early_204"]);
+
+        // 2. Explicit 200 OK status without `call_next` or `skip_rest` stops before `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(early_ok), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(depot.get_typed::<Vec<&str>>().unwrap(), &["early_200"]);
+
+        // 3. Header-only before-middleware still advances to `goal`.
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(header_only), Arc::new(goal)]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(
+            depot.get_typed::<Vec<&str>>().unwrap(),
+            &["header_only", "goal"]
+        );
+
+        // 4. Around-style middleware setting 200 OK before `call_next` still allows
+        // downstream header-only middleware to advance to `goal`.
+        #[handler]
+        async fn around_ok(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            depot
+                .get_typed_mut::<Vec<&str>>()
+                .unwrap()
+                .push("around_ok");
+            res.status_code(StatusCode::OK);
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        let mut depot = Depot::new();
+        depot.insert_typed(Vec::<&str>::new());
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![
+            Arc::new(around_ok),
+            Arc::new(header_only),
+            Arc::new(goal),
+        ]);
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            depot.get_typed::<Vec<&str>>().unwrap(),
+            &["around_ok", "header_only", "goal"]
+        );
     }
 }

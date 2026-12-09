@@ -16,18 +16,22 @@ pub use seek::ReadSeeker;
 pub use text::Text;
 
 use crate::http::header::{CONTENT_TYPE, HeaderValue};
-use crate::{Depot, Request, Response, async_trait};
+use crate::{Depot, Request, Response};
 
 /// `Writer` is used to write data to [`Response`].
 ///
-/// `Writer` requires the use of [`Depot`] and Request, which allows for greater flexibility.
+/// `Writer` requires the use of [`Depot`] and [`Request`], which allows for greater flexibility.
 /// For scenarios that do not require this flexibility, [`Scribe`] can be used, for example
 /// [`Text`], [`Json`] are implemented from [`Scribe`].
-#[async_trait]
 pub trait Writer {
     /// Write data to [`Response`].
     #[must_use = "write future must be used"]
-    async fn write(self, req: &mut Request, depot: &mut Depot, res: &mut Response);
+    fn write(
+        self,
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// `Scribe` is used to write data to [`Response`].
@@ -57,7 +61,6 @@ pub trait Scribe {
     /// Render data to [`Response`].
     fn render(self, res: &mut Response);
 }
-#[async_trait]
 impl<P> Writer for P
 where
     P: Scribe + Sized + Send,
@@ -68,15 +71,14 @@ where
     }
 }
 
-#[async_trait]
-impl<P> Writer for Option<P>
+impl<T> Writer for Option<T>
 where
-    P: Scribe + Sized + Send,
+    T: Writer + Send,
 {
     #[inline]
-    async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
+    async fn write(self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
         match self {
-            Some(v) => v.render(res),
+            Some(v) => v.write(req, depot, res).await,
             None => {
                 res.status_code(StatusCode::NOT_FOUND);
             }
@@ -84,7 +86,6 @@ where
     }
 }
 
-#[async_trait]
 impl<T, E> Writer for Result<T, E>
 where
     T: Writer + Send,
@@ -116,7 +117,7 @@ impl Scribe for StatusCode {
     }
 }
 
-impl Scribe for &'static str {
+impl Scribe for &str {
     #[inline]
     fn render(self, res: &mut Response) {
         try_set_header(
@@ -124,7 +125,7 @@ impl Scribe for &'static str {
             CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        let _ = res.write_body(self);
+        let _ = res.write_body(Bytes::copy_from_slice(self.as_bytes()));
     }
 }
 impl Scribe for &String {
@@ -149,7 +150,7 @@ impl Scribe for String {
         let _ = res.write_body(self);
     }
 }
-impl Scribe for Cow<'static, str> {
+impl Scribe for Cow<'_, str> {
     #[inline]
     fn render(self, res: &mut Response) {
         try_set_header(
@@ -159,7 +160,7 @@ impl Scribe for Cow<'static, str> {
         );
         match self {
             Cow::Borrowed(s) => {
-                let _ = res.write_body(s);
+                let _ = res.write_body(Bytes::copy_from_slice(s.as_bytes()));
             }
             Cow::Owned(s) => {
                 let _ = res.write_body(s);
@@ -189,7 +190,7 @@ impl Scribe for Vec<u8> {
         let _ = res.write_body(self);
     }
 }
-impl Scribe for &'static [u8] {
+impl Scribe for &[u8] {
     #[inline]
     fn render(self, res: &mut Response) {
         try_set_header(
@@ -197,7 +198,7 @@ impl Scribe for &'static [u8] {
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         );
-        let _ = res.write_body(Bytes::from_static(self));
+        let _ = res.write_body(Bytes::copy_from_slice(self));
     }
 }
 impl Scribe for std::convert::Infallible {
@@ -211,7 +212,6 @@ macro_rules! writer_tuple_impls {
             $(($idx:tt) -> $T:ident,)+
         }
     )+) => {$(
-        #[async_trait::async_trait]
         impl<$($T,)+> Writer for ($($T,)+) where $($T: Writer + Send,)+
         {
             async fn write(self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
@@ -317,5 +317,46 @@ mod tests {
             assert_eq!(res.take_string().await.unwrap(), expected);
             assert_eq!(res.headers().get("content-type").unwrap(), expected_ct);
         }
+    }
+
+    #[tokio::test]
+    async fn option_writer_supports_non_scribe_async_writers() {
+        struct CustomAsyncWriter(&'static str);
+        impl Writer for CustomAsyncWriter {
+            async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
+                res.status_code(StatusCode::CREATED);
+                res.render(self.0);
+            }
+        }
+
+        #[handler]
+        async fn some_writer() -> Option<Result<CustomAsyncWriter, StatusError>> {
+            Some(Ok(CustomAsyncWriter("created-via-option-writer")))
+        }
+
+        #[handler]
+        async fn none_writer() -> Option<CustomAsyncWriter> {
+            None
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_path("some").get(some_writer))
+                .push(Router::with_path("none").get(none_writer)),
+        );
+
+        let mut some_res = TestClient::get("http://127.0.0.1:8698/some")
+            .send(&service)
+            .await;
+        assert_eq!(some_res.status_code, Some(StatusCode::CREATED));
+        assert_eq!(
+            some_res.take_string().await.unwrap(),
+            "created-via-option-writer"
+        );
+
+        let none_res = TestClient::get("http://127.0.0.1:8698/none")
+            .send(&service)
+            .await;
+        assert_eq!(none_res.status_code, Some(StatusCode::NOT_FOUND));
     }
 }

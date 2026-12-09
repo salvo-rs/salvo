@@ -10,7 +10,7 @@ use crate::http::{
     HttpRange, Method, Request, Response, StatusCode, StatusError, http_date_encodable,
     http_date_precision,
 };
-use crate::{Depot, Writer, async_trait};
+use crate::{Depot, Writer};
 
 /// `ReadSeeker` is used to write data to [`Response`] from a reader which implements [`AsyncRead`]
 /// and [`AsyncSeek`].
@@ -230,7 +230,6 @@ where
     }
 }
 
-#[async_trait]
 impl<R> Writer for ReadSeeker<R>
 where
     R: AsyncSeek + AsyncRead + Unpin + Send + 'static,

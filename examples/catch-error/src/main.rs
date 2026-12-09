@@ -4,7 +4,6 @@ use salvo::prelude::*;
 struct CustomError;
 
 // Implement Writer trait for CustomError to customize error response
-#[async_trait]
 impl Writer for CustomError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         // Set response status code to 500 and custom error message
