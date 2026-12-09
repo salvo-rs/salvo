@@ -174,3 +174,4 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

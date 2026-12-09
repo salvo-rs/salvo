@@ -6,7 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.0] - 2026-12-09
+
+This first Salvo 2.0 release candidate requires Rust 1.95 or later.
+
+### Migration from 1.x
+
+- Enable the `test` feature explicitly for test helpers. Check optional
+  filesystem, multipart, XML and middleware features when moving to 2.0.
+- Update custom `Writer` implementations to the native async API. A hoop
+  that sets a successful status short-circuits the remaining chain unless
+  it explicitly delegates.
+- Review the CSRF cookie and proxy path/host defaults, and update OpenAPI
+  integrations that relied on inventory registration or a global schema namer.
+
 ### Added
+
+- Compile supported routes into a radix trie and pre-flatten handler chains;
+  routes with custom filters can still use the fallback matcher.
 
 - Add opt-in `TcpListener::nodelay` and `TcpAcceptor::set_nodelay` to set
   `TCP_NODELAY` on accepted TCP connections, including those under TLS listeners.
