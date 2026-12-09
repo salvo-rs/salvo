@@ -47,6 +47,8 @@ pub struct FlowCtrl {
     catching: Option<bool>,
     baseline_status: Option<StatusCode>,
     is_ceased: bool,
+    is_skipped: bool,
+    call_next_count: u64,
     pub(crate) cursor: usize,
     pub(crate) handlers: Vec<Option<Arc<dyn Handler>>>,
     conn: ConnCtrl,
@@ -71,6 +73,8 @@ impl FlowCtrl {
             catching: None,
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn: ConnCtrl::new(),
@@ -85,6 +89,8 @@ impl FlowCtrl {
             catching: None,
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -99,6 +105,8 @@ impl FlowCtrl {
             catching: Some(true),
             baseline_status: None,
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -118,6 +126,8 @@ impl FlowCtrl {
             catching: Some(false),
             baseline_status: Some(baseline),
             is_ceased: false,
+            is_skipped: false,
+            call_next_count: 0,
             cursor: 0,
             handlers: handlers.into_iter().map(Some).collect(),
             conn,
@@ -154,6 +164,32 @@ impl FlowCtrl {
             return false;
         }
         handler_modified_status && res.status_code.is_some_and(|status| status.is_success())
+    }
+
+    // Tuple members and top-level handlers share the same status and delegation rules.
+    pub(crate) async fn call_handler(
+        &mut self,
+        handler: &dyn Handler,
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+    ) -> bool {
+        if self.is_skipped || self.should_skip_stamped(res) {
+            return true;
+        }
+
+        let previous_status = res.status_code;
+        let previous_status_modified = std::mem::take(&mut res.status_modified);
+        let previous_call_next_count = self.call_next_count;
+        handler.handle(req, depot, res, self).await;
+        let status_modified = res.status_modified || res.status_code != previous_status;
+        let called_next = self.call_next_count != previous_call_next_count;
+        res.status_modified |= previous_status_modified;
+
+        if self.should_skip_after_handler(res, called_next, status_modified) {
+            self.skip_rest();
+        }
+        self.is_skipped
     }
 
     /// Returns the control for the connection serving this handler flow.
@@ -196,6 +232,7 @@ impl FlowCtrl {
         depot: &mut Depot,
         res: &mut Response,
     ) -> bool {
+        self.call_next_count = self.call_next_count.wrapping_add(1);
         if self.catching.is_none() {
             self.catching = Some(res.is_stamped());
         }
@@ -205,22 +242,12 @@ impl FlowCtrl {
         }
         let start = self.cursor;
         while self.cursor < self.handlers.len() {
-            let next_cursor = self.cursor + 1;
             let handler = self.handlers[self.cursor].take();
-            self.cursor = next_cursor;
-            if let Some(handler) = handler {
-                let prev_status_code = res.status_code;
-                let prev_status_modified = res.status_modified;
-                res.status_modified = false;
-                handler.handle(req, depot, res, self).await;
-                let handler_modified_status =
-                    res.status_modified || res.status_code != prev_status_code;
-                res.status_modified |= prev_status_modified;
-                let called_next = self.cursor > next_cursor;
-                if self.should_skip_after_handler(res, called_next, handler_modified_status) {
-                    self.skip_rest();
-                    return true;
-                }
+            self.cursor += 1;
+            if let Some(handler) = handler
+                && self.call_handler(handler.as_ref(), req, depot, res).await
+            {
+                return true;
             }
         }
         self.cursor > start
@@ -235,6 +262,7 @@ impl FlowCtrl {
     /// when that post-processing must be suppressed too.
     #[inline]
     pub fn skip_rest(&mut self) {
+        self.is_skipped = true;
         self.cursor = self.handlers.len()
     }
 
