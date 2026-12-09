@@ -1,14 +1,13 @@
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use headers::{Allow, HeaderMapExt, HeaderValue};
 use http::header::{ALT_SVC, CONTENT_TYPE};
 use http::uri::Scheme;
 use hyper::service::Service as HyperService;
 use hyper::{Method, Request as HyperRequest, Response as HyperResponse};
-use pin_project::pin_project;
 
 use crate::catcher::{Catcher, write_error_default};
 use crate::conn::SocketAddr;
@@ -669,11 +668,9 @@ impl HyperHandler {
 }
 
 /// Named response future returned by [`HyperHandler`] when serving Hyper connections.
-#[pin_project]
 #[allow(missing_debug_implementations)]
 pub struct HyperHandlerFuture {
-    #[pin]
-    inner: Pin<Box<dyn Future<Output = Response> + Send>>,
+    inner: Option<Pin<Box<dyn Future<Output = Response> + Send>>>,
     conn_ctrl: ConnCtrl,
 }
 
@@ -682,19 +679,18 @@ impl Future for HyperHandlerFuture {
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        match this.inner.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(response) => {
-                // Do not return a response to Hyper after a handler abort. Yielding
-                // Pending here lets the connection driver observe the abort signal
-                // and drop the entire protocol connection first.
-                if this.conn_ctrl.is_aborted() {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Ok(response.into_hyper()))
-                }
-            }
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Pending;
+        };
+        let response = ready!(inner.as_mut().poll(cx));
+        this.inner = None;
+        // Leave an aborted response pending until the driver closes the connection.
+        // The completed dispatch future has already been removed.
+        if this.conn_ctrl.is_aborted() {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(response.into_hyper()))
         }
     }
 }
@@ -718,7 +714,7 @@ where
         request.defer_http1_uri_fix();
         request.body.set_fuse_config(self.fuse_config);
         HyperHandlerFuture {
-            inner: Box::pin(self.handle(request)),
+            inner: Some(Box::pin(self.handle(request))),
             conn_ctrl: self.conn_ctrl.clone(),
         }
     }
@@ -1303,6 +1299,36 @@ mod tests {
             .await;
 
         assert_eq!(res.status_code, Some(StatusCode::OK));
+    }
+
+    #[test]
+    fn hyper_handler_can_be_polled_again_after_a_connection_abort() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        use hyper::service::Service as _;
+
+        #[handler]
+        async fn abort_connection(conn: &mut crate::ConnCtrl) {
+            conn.abort();
+        }
+
+        let service = Service::new(Router::new().goal(abort_connection));
+        let conn = crate::ConnCtrl::new();
+        let handler = service.hyper_handler(
+            crate::conn::SocketAddr::Unknown,
+            crate::conn::SocketAddr::Unknown,
+            http::uri::Scheme::HTTP,
+            None,
+            conn.clone(),
+            None,
+        );
+        let mut response =
+            std::pin::pin!(handler.call(hyper::Request::new(crate::http::ReqBody::None)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(response.as_mut().poll(&mut cx).is_pending());
+        assert!(conn.is_aborted());
+        assert!(response.as_mut().poll(&mut cx).is_pending());
     }
 
     #[tokio::test]
