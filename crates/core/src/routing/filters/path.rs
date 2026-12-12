@@ -953,13 +953,12 @@ impl PathParser {
                             self.offset
                         ));
                     };
-                    let builders = WISP_BUILDERS.read();
-                    let builder = builders
+                    // Drop the read guard before a custom builder can register another rule.
+                    let builder = WISP_BUILDERS
+                        .read()
                         .get(&sign)
-                        .ok_or_else(|| {
-                            format!("WISP_BUILDERS does not contains fn part with sign {sign}")
-                        })?
-                        .clone();
+                        .cloned()
+                        .ok_or_else(|| format!("unknown path wisp builder {sign}"))?;
 
                     wisps.push(builder.build(name, sign, args)?);
                 } else if ch == '|' {
@@ -1318,15 +1317,16 @@ impl PathFilter {
     where
         B: WispBuilder + 'static,
     {
-        let mut builders = WISP_BUILDERS.write();
-        builders.insert(name.into(), Arc::new(builder));
+        let name = name.into();
+        // A replaced builder may register another rule from its destructor.
+        let previous = WISP_BUILDERS.write().insert(name, Arc::new(builder));
+        drop(previous);
     }
     /// Register new path part regex.
     #[inline]
     #[cfg(feature = "routing-regex")]
     pub fn register_wisp_regex(name: impl Into<String>, regex: Regex) {
-        let mut builders = WISP_BUILDERS.write();
-        builders.insert(name.into(), Arc::new(RegexWispBuilder::new(regex)));
+        Self::register_wisp_builder(name, RegexWispBuilder::new(regex));
     }
     /// Detect is that path is match.
     pub fn detect(&self, state: &mut PathState<'_>) -> bool {
@@ -1354,6 +1354,37 @@ impl PathFilter {
 mod tests {
     use super::PathParser;
     use crate::routing::{PathFilter, PathState};
+
+    #[test]
+    fn builder_can_register_another_rule() {
+        use super::{CharsWispBuilder, WISP_BUILDERS, WispBuilder, WispKind};
+
+        struct Register;
+        impl WispBuilder for Register {
+            fn build(
+                &self,
+                name: String,
+                sign: String,
+                args: Vec<String>,
+            ) -> Result<WispKind, String> {
+                // Fail instead of hanging if a read guard survives into this callback.
+                assert!(
+                    WISP_BUILDERS
+                        .try_write_for(std::time::Duration::from_secs(2))
+                        .is_some()
+                );
+                PathFilter::register_wisp_builder(
+                    "nestedhex",
+                    CharsWispBuilder::builtin(super::is_hex),
+                );
+                CharsWispBuilder::builtin(super::is_num).build(name, sign, args)
+            }
+        }
+
+        PathFilter::register_wisp_builder("registerhex", Register);
+        let filter = PathFilter::try_new("/{id:registerhex}/{value:nestedhex}").unwrap();
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/42/ff")));
+    }
 
     #[cfg(not(feature = "routing-regex"))]
     #[test]
