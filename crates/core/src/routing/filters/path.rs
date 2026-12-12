@@ -769,6 +769,9 @@ impl PathWisp for ConstWisp {
 }
 
 struct PathParser {
+    // Build a template only when a parameter differs from its source spelling.
+    template: String,
+    copied: usize,
     offset: usize,
     path: Vec<char>,
 }
@@ -777,6 +780,8 @@ impl PathParser {
     fn new(raw_value: &str) -> Self {
         Self {
             offset: 0,
+            template: String::new(),
+            copied: 0,
             path: raw_value.trim_start_matches('/').chars().collect(),
         }
     }
@@ -940,6 +945,7 @@ impl PathParser {
                     wisps.push(ConstWisp(part).into());
                     continue;
                 }
+                let start = self.offset;
                 self.next(true)
                     .ok_or_else(|| "char is needed after <".to_owned())?;
                 let name = self.scan_ident()?;
@@ -950,6 +956,20 @@ impl PathParser {
                 ch = self
                     .curr()
                     .ok_or_else(|| "current position is out of index".to_owned())?;
+                let (_, capture) = crate::routing::split_wild_name(&name);
+                let capture = if capture.is_empty() {
+                    name.as_str()
+                } else {
+                    capture
+                };
+                let rewrite =
+                    capture != name || ch != '}' || self.offset != start + 1 + name.chars().count();
+                if rewrite {
+                    self.template.extend(&self.path[self.copied..start]);
+                    self.template.push('{');
+                    self.template.push_str(capture);
+                    self.template.push('}');
+                }
                 if ch == ':' {
                     // start to scan fn part
                     self.next(false);
@@ -1017,6 +1037,9 @@ impl PathParser {
                         ));
                     } else {
                         self.next(false);
+                        if rewrite {
+                            self.copied = self.offset;
+                        }
                     }
                 } else {
                     return Err(format!(
@@ -1178,6 +1201,7 @@ impl PathParser {
 /// `num`/`hex` constraints and whole-segment wildcards remain available. Regex
 /// patterns and mixed segments such as `file-{id}.txt` require `routing-regex`.
 pub struct PathFilter {
+    template: Option<Box<str>>,
     raw_value: String,
     path_wisps: Vec<WispKind>,
     valid: bool,
@@ -1290,6 +1314,11 @@ impl Filter for PathFilter {
         self.detect(state)
     }
     #[inline]
+    fn path_template(&self) -> Option<&str> {
+        self.valid
+            .then(|| self.template.as_deref().unwrap_or(&self.raw_value))
+    }
+
     fn info(&self) -> FilterInfo {
         FilterInfo::Path(self.raw_value.clone())
     }
@@ -1309,7 +1338,15 @@ impl PathFilter {
                 return Err(format!("{e}, raw_value: {raw_value}"));
             }
         };
+        let template = (parser.copied != 0).then(|| {
+            parser.template.extend(&parser.path[parser.copied..]);
+            if raw_value.starts_with('/') {
+                parser.template.insert(0, '/');
+            }
+            parser.template.into_boxed_str()
+        });
         Ok(Self {
+            template,
             raw_value,
             path_wisps,
             valid: true,
@@ -1319,6 +1356,7 @@ impl PathFilter {
     #[inline]
     fn invalid(raw_value: String) -> Self {
         Self {
+            template: None,
             raw_value,
             path_wisps: vec![],
             valid: false,
@@ -1918,6 +1956,18 @@ mod tests {
                 "expected error for unclosed regex pattern `{malformed}`"
             );
         }
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn templates_preserve_runtime_capture_names() {
+        use crate::routing::Filter;
+        let filter = PathFilter::try_new(r"/posts/{id|\d{1,3}}/v{revision|\d+}/{**tail}").unwrap();
+        assert_eq!(
+            filter.path_template(),
+            Some("/posts/{id}/v{revision}/{tail}")
+        );
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/posts/42/v3/a/b")));
     }
 
     #[test]

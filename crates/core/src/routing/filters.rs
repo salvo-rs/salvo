@@ -63,6 +63,12 @@ pub trait Filter: Debug + Send + Sync + 'static {
         std::any::type_name::<Self>()
     }
 
+    /// Returns the path template with constraints removed and named wildcards
+    /// expressed as ordinary parameters. Filters with no template return None.
+    fn path_template(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns a structured description of what this filter matches.
     ///
     /// The default returns [`FilterInfo::Other`] with the implementing type's
