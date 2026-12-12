@@ -215,8 +215,9 @@ mod tests {
     #[test]
     fn normalize_braced_path_constraints() {
         assert_eq!(route_path("/posts/{id}"), "/posts/{id}");
+        assert_eq!(route_path(r"/posts/{id|\(\d{1,3}\)}"), "/posts/{id}");
         assert_eq!(
-            route_path("/posts/{id:num}/v{revision:num}"),
+            route_path(r"/posts/{id:num}/v{revision|\d+}"),
             "/posts/{id}/v{revision}"
         );
         assert_eq!(route_path(r"/posts/{id|\d{1,3}}"), "/posts/{id}");
@@ -224,7 +225,10 @@ mod tests {
         assert_eq!(route_path("/posts/{id:num(3..=10)}"), "/posts/{id}");
         assert_eq!(route_path(r"/posts/{id|\d+}"), "/posts/{id}");
         assert_eq!(route_path("/posts/{id|[a-z]{2}}"), "/posts/{id}");
-        assert_eq!(route_path("/posts/article_{id:num}"), "/posts/article_{id}");
+        assert_eq!(
+            route_path(r"/posts/article_{id|\d+}"),
+            "/posts/article_{id}"
+        );
     }
 
     #[test]

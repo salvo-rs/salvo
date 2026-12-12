@@ -920,11 +920,12 @@ impl PathParser {
                 ch = self
                     .curr()
                     .ok_or_else(|| "current position is out of index".to_owned())?;
-                let capture = ["*+", "*?", "**", "*"]
-                    .into_iter()
-                    .find_map(|prefix| name.strip_prefix(prefix))
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(&name);
+                let (_, capture) = crate::routing::split_wild_name(&name);
+                let capture = if capture.is_empty() {
+                    name.as_str()
+                } else {
+                    capture
+                };
                 let rewrite =
                     capture != name || ch != '}' || self.offset != start + 1 + name.chars().count();
                 if rewrite {
@@ -1391,6 +1392,18 @@ impl PathFilter {
 mod tests {
     use super::PathParser;
     use crate::routing::{PathFilter, PathState};
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn templates_preserve_runtime_capture_names() {
+        use crate::routing::Filter;
+        let filter = PathFilter::try_new(r"/posts/{id|\d{1,3}}/v{revision|\d+}/{**tail}").unwrap();
+        assert_eq!(
+            filter.path_template(),
+            Some("/posts/{id}/v{revision}/{tail}")
+        );
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/posts/42/v3/a/b")));
+    }
 
     #[cfg(not(feature = "routing-regex"))]
     #[test]
