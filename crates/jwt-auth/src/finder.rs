@@ -6,6 +6,10 @@ use salvo_core::http::{Method, Request};
 
 use super::STANDARD_METHODS;
 
+fn allows_method(allowed: Option<&[Method]>, method: &Method) -> bool {
+    allowed.is_none_or(|methods| methods.contains(method))
+}
+
 /// Trait for extracting JWT tokens from HTTP requests.
 ///
 /// Implementors of this trait provide different strategies for locating JWT tokens
@@ -98,29 +102,12 @@ impl HeaderFinder {
         self.allowed_methods = Some(methods);
         self
     }
-    /// Deprecated alias for [`Self::allowed_methods_mut`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods_mut` instead")]
-    #[inline]
-    pub fn cared_methods_mut(&mut self) -> &mut Vec<Method> {
-        self.allowed_methods_mut()
-    }
-    /// Deprecated alias for [`Self::allowed_methods`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods` instead")]
-    #[inline]
-    #[must_use]
-    pub fn cared_methods(self, methods: Vec<Method>) -> Self {
-        self.allowed_methods(methods)
-    }
 }
 #[async_trait]
 impl JwtTokenFinder for HeaderFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        if self
-            .allowed_methods
-            .as_ref()
-            .is_none_or(|methods| methods.contains(req.method()))
-        {
+        if allows_method(self.allowed_methods.as_deref(), req.method()) {
             for header_name in &self.header_names {
                 if let Some(Ok(auth)) = req.headers().get(header_name).map(|auth| auth.to_str())
                     && let Some((scheme, token)) = auth.split_once(' ')
@@ -216,29 +203,12 @@ impl FormFinder {
         self.allowed_methods = Some(methods);
         self
     }
-    /// Deprecated alias for [`Self::allowed_methods_mut`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods_mut` instead")]
-    #[inline]
-    pub fn cared_methods_mut(&mut self) -> &mut Vec<Method> {
-        self.allowed_methods_mut()
-    }
-    /// Deprecated alias for [`Self::allowed_methods`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods` instead")]
-    #[inline]
-    #[must_use]
-    pub fn cared_methods(self, methods: Vec<Method>) -> Self {
-        self.allowed_methods(methods)
-    }
 }
 #[async_trait]
 impl JwtTokenFinder for FormFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        if self
-            .allowed_methods
-            .as_ref()
-            .is_none_or(|methods| methods.contains(req.method()))
-        {
+        if allows_method(self.allowed_methods.as_deref(), req.method()) {
             non_blank(req.form(&self.field_name).await)
         } else {
             None
@@ -305,30 +275,13 @@ impl QueryFinder {
         self.allowed_methods = Some(methods);
         self
     }
-    /// Deprecated alias for [`Self::allowed_methods_mut`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods_mut` instead")]
-    #[inline]
-    pub fn cared_methods_mut(&mut self) -> &mut Vec<Method> {
-        self.allowed_methods_mut()
-    }
-    /// Deprecated alias for [`Self::allowed_methods`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods` instead")]
-    #[inline]
-    #[must_use]
-    pub fn cared_methods(self, methods: Vec<Method>) -> Self {
-        self.allowed_methods(methods)
-    }
 }
 
 #[async_trait]
 impl JwtTokenFinder for QueryFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        if self
-            .allowed_methods
-            .as_ref()
-            .is_none_or(|methods| methods.contains(req.method()))
-        {
+        if allows_method(self.allowed_methods.as_deref(), req.method()) {
             non_blank(req.query(&self.query_name))
         } else {
             None
@@ -388,29 +341,12 @@ impl CookieFinder {
         self.allowed_methods = Some(methods);
         self
     }
-    /// Deprecated alias for [`Self::allowed_methods_mut`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods_mut` instead")]
-    #[inline]
-    pub fn cared_methods_mut(&mut self) -> &mut Vec<Method> {
-        self.allowed_methods_mut()
-    }
-    /// Deprecated alias for [`Self::allowed_methods`].
-    #[deprecated(since = "0.93.0", note = "use `allowed_methods` instead")]
-    #[inline]
-    #[must_use]
-    pub fn cared_methods(self, methods: Vec<Method>) -> Self {
-        self.allowed_methods(methods)
-    }
 }
 #[async_trait]
 impl JwtTokenFinder for CookieFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        if self
-            .allowed_methods
-            .as_ref()
-            .is_none_or(|methods| methods.contains(req.method()))
-        {
+        if allows_method(self.allowed_methods.as_deref(), req.method()) {
             non_blank(req.cookie(&self.cookie_name).map(|c| c.value().to_owned()))
         } else {
             None
