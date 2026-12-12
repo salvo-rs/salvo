@@ -341,9 +341,7 @@ mod tests {
         let expected_hfn = quote! {
             async fn handle(&self, __macro_gen_req: &mut salvo::Request, __macro_gen_depot: &mut salvo::Depot, __macro_gen_res: &mut salvo::Response, __macro_gen_ctrl: &mut salvo::FlowCtrl) {
                 let name: String = match <String as salvo::Extractible>::extract_with_arg(__macro_gen_req, __macro_gen_depot, "name").await {
-                    Ok(__macro_gen_data) => {
-                        __macro_gen_data
-                    },
+                    Ok(__macro_gen_data) => __macro_gen_data,
                     Err(__macro_gen_err) => {
                         salvo::Writer::write(__macro_gen_err, __macro_gen_req, __macro_gen_depot, __macro_gen_res).await;
                         // If status code is not set or is not error, set it to 400.
