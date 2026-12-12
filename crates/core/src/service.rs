@@ -626,8 +626,6 @@ impl HyperHandler {
             }
             #[cfg(feature = "quinn")]
             {
-                use std::sync::Mutex;
-
                 use bytes::Bytes;
                 if let Some(session) =
                     req.extensions.remove::<Arc<
@@ -636,18 +634,11 @@ impl HyperHandler {
                 {
                     res.extensions.insert(session);
                 }
-                if let Some(conn) = req.extensions.remove::<Arc<
-                    Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>,
-                >>() {
-                    res.extensions.insert(conn);
-                }
-                if let Some(stream) = req.extensions.remove::<Arc<
-                    salvo_http3::server::RequestStream<
-                        salvo_http3::quinn::BidiStream<Bytes>,
-                        Bytes,
-                    >,
-                >>() {
-                    res.extensions.insert(stream);
+                if let Some(upgrade) = req
+                    .extensions
+                    .remove::<Arc<crate::http::request::PendingWebTransport>>()
+                {
+                    res.extensions.insert(upgrade);
                 }
             }
             // Middleware and catchers can hide a resource or provide their own

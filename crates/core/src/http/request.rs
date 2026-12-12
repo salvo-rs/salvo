@@ -36,6 +36,15 @@ use crate::serde::{
 };
 use crate::{Depot, Error, FlowCtrl, Handler, async_trait};
 
+// The CONNECT stream and its connection must move together through middleware.
+#[cfg(feature = "quinn")]
+pub(crate) struct PendingWebTransport {
+    pub(crate) conn:
+        std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>,
+    pub(crate) stream:
+        salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
+}
+
 #[cfg(feature = "matched-path")]
 #[derive(Clone, Default)]
 pub(crate) enum MatchedPath {
@@ -1101,54 +1110,24 @@ impl Request {
         pub async fn web_transport_mut(&mut self) -> Result<&mut crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>, crate::Error> {
             type Session = crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>;
 
-            if self.is_wt_connect() {
-                if self.extensions.get::<Arc<Session>>().is_none() {
-                    let conn = self.extensions.remove::<Arc<std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>>>();
-                    let stream = self.extensions.remove::<Arc<salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>>>();
-                    match (conn, stream) {
-                        (Some(conn), Some(stream)) => {
-                            if let Some(conn) = Arc::into_inner(conn) {
-                                if let Ok(conn) = conn.into_inner() {
-                                    if let Some(stream) = Arc::into_inner(stream) {
-                                        let session =  crate::proto::WebTransportSession::accept(stream, conn).await?;
-                                        self.extensions.insert(Arc::new(session));
-                                        if let Some(session) = self.extensions.get_mut::<Arc<Session>>() {
-                                            if let Some(session) = Arc::get_mut(session) {
-                                                Ok(session)
-                                            } else {
-                                                Err(crate::Error::Other("web transport session should not used twice".into()))
-                                            }
-                                        } else {
-                                            Err(crate::Error::Other("web transport session not found in request extension".into()))
-                                        }
-                                    } else {
-                                        Err(crate::Error::Other("web transport stream should not used twice".into()))
-                                    }
-                                } else {
-                                    Err(crate::Error::Other("invalid web transport".into()))
-                                }
-                            } else {
-                                Err(crate::Error::Other("quinn connection should not used twice".into()))
-                            }
-                        }
-                        (Some(conn), None) => {
-                            self.extensions_mut().insert(Arc::new(conn));
-                            Err(crate::Error::Other("invalid web transport without stream".into()))
-                        }
-                        (None, Some(stream)) => {
-                            self.extensions_mut().insert(Arc::new(stream));
-                            Err(crate::Error::Other("invalid web transport without connection".into()))
-                        }
-                        (None, None) => Err(crate::Error::Other("invalid web transport without connection and stream".into())),
-                    }
-                } else if let Some(session) = self.extensions.get_mut::<Arc<Session>>() {
-                    Arc::get_mut(session).ok_or_else(|| crate::Error::Other("web transport session should not used twice".into()))
-                } else {
-                    Err(crate::Error::Other("invalid web transport".into()))
-                }
-            } else {
-                Err(crate::Error::Other("no web transport".into()))
+            if !self.is_wt_connect() {
+                return Err(crate::Error::Other("no web transport".into()));
             }
+            if self.extensions.get::<Arc<Session>>().is_none() {
+                let pending = self.extensions.remove::<Arc<PendingWebTransport>>()
+                    .ok_or_else(|| crate::Error::Other("missing WebTransport upgrade".into()))?;
+                let pending = Arc::try_unwrap(pending).map_err(|pending| {
+                    self.extensions.insert(pending);
+                    crate::Error::Other("WebTransport upgrade is still shared".into())
+                })?;
+                let conn = pending.conn.into_inner()
+                    .map_err(|_| crate::Error::Other("invalid WebTransport connection".into()))?;
+                let session = Session::accept(pending.stream, conn).await?;
+                self.extensions.insert(Arc::new(session));
+            }
+            self.extensions.get_mut::<Arc<Session>>()
+                .and_then(Arc::get_mut)
+                .ok_or_else(|| crate::Error::Other("WebTransport session is still shared".into()))
         }
     }
 
