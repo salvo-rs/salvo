@@ -4,9 +4,8 @@ use std::ops::Deref;
 use proc_macro2::{Delimiter, Group, Punct, TokenStream};
 use quote::{ToTokens, TokenStreamExt, quote};
 pub(crate) use salvo_serde_util::proc_macro_util::{
-    InputType, binding_scope, cfg_attributes, extract_arg_name, fresh_binding, oapi_crate,
-    omit_type_path_lifetimes, parse_input_type, reserved_identifiers, salvo_crate,
-    split_fn_generics_for_struct, unwrapped_type,
+    binding_scope, cfg_attributes, fresh_binding, generate_handle_fn, oapi_crate,
+    reserved_identifiers, salvo_crate, split_fn_generics_for_struct,
 };
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;

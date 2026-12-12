@@ -1,6 +1,6 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
-use syn::{Ident, ImplItem, Item, Pat, ReturnType, Signature, Type};
+use syn::{Ident, ImplItem, Item, Signature, Type};
 
 use crate::shared::*;
 
@@ -108,128 +108,7 @@ fn handle_fn(
     sig: &Signature,
     reserved: &::std::collections::HashSet<String>,
 ) -> syn::Result<TokenStream> {
-    let mut reserved = reserved.clone();
-    let name = &sig.ident;
-    let __macro_gen_conn = fresh_binding("__macro_gen_conn", &mut reserved);
-    let __macro_gen_ctrl = fresh_binding("__macro_gen_ctrl", &mut reserved);
-    let __macro_gen_data = fresh_binding("__macro_gen_data", &mut reserved);
-    let __macro_gen_depot = fresh_binding("__macro_gen_depot", &mut reserved);
-    let __macro_gen_err = fresh_binding("__macro_gen_err", &mut reserved);
-    let __macro_gen_req = fresh_binding("__macro_gen_req", &mut reserved);
-    let __macro_gen_res = fresh_binding("__macro_gen_res", &mut reserved);
-    let __macro_gen_status_code = fresh_binding("__macro_gen_status_code", &mut reserved);
-
-    let mut extract_ts = Vec::with_capacity(sig.inputs.len());
-    let mut call_args: Vec<Ident> = Vec::with_capacity(sig.inputs.len());
-    let mut needs_conn = false;
-    for input in &sig.inputs {
-        match parse_input_type(input) {
-            InputType::Request(_pat) => {
-                call_args.push(__macro_gen_req.clone());
-            }
-            InputType::Depot(_pat) => {
-                call_args.push(__macro_gen_depot.clone());
-            }
-            InputType::Response(_pat) => {
-                call_args.push(__macro_gen_res.clone());
-            }
-            InputType::FlowCtrl(_pat) => {
-                call_args.push(__macro_gen_ctrl.clone());
-            }
-            InputType::ConnCtrl(_pat) => {
-                needs_conn = true;
-                call_args.push(__macro_gen_conn.clone());
-            }
-            InputType::Unknown => {
-                return Err(syn::Error::new_spanned(
-                    &sig.inputs,
-                    "the inputs parameters must be Request, Depot, Response, FlowCtrl or ConnCtrl",
-                ));
-            }
-            InputType::NoReference(pat) => {
-                if let (Some(idv), Type::Path(ty)) =
-                    (extract_arg_name(&pat.pat), unwrapped_type(&pat.ty))
-                {
-                    let id = match &*pat.pat {
-                        Pat::Ident(pat_ident)
-                            if pat_ident.by_ref.is_none() && pat_ident.subpat.is_none() =>
-                        {
-                            pat_ident.ident.clone()
-                        }
-                        _ => fresh_binding("__macro_gen_arg", &mut reserved),
-                    };
-                    call_args.push(id.clone());
-                    let ty = omit_type_path_lifetimes(ty);
-
-                    extract_ts.push(quote!{
-                        let #id: #ty = match <#ty as #salvo::Extractible>::extract_with_arg(#__macro_gen_req, #__macro_gen_depot, #idv).await {
-                            Ok(#__macro_gen_data) => #__macro_gen_data,
-                            Err(#__macro_gen_err) => {
-                                #salvo::Writer::write(#__macro_gen_err, #__macro_gen_req, #__macro_gen_depot, #__macro_gen_res).await;
-                                // If status code is not set or is not error, set it to 400.
-                                let #__macro_gen_status_code = #__macro_gen_res.status_code.unwrap_or_default();
-                                if !#__macro_gen_status_code.is_client_error() && !#__macro_gen_status_code.is_server_error() {
-                                    #__macro_gen_res.status_code(#salvo::http::StatusCode::BAD_REQUEST);
-                                }
-                                return;
-                            }
-                        };
-                    });
-                } else {
-                    return Err(syn::Error::new_spanned(pat, "invalid param definition"));
-                }
-            }
-            InputType::Receiver(_) => {
-                call_args.push(Ident::new("self", Span::call_site()));
-            }
-        }
-    }
-    let conn_init = needs_conn.then(|| {
-        quote! {
-            let #__macro_gen_conn = &mut #__macro_gen_ctrl.conn().clone();
-        }
-    });
-
-    match sig.output {
-        ReturnType::Default => {
-            if sig.asyncness.is_none() {
-                Ok(quote! {
-                    async fn handle(&self, #__macro_gen_req: &mut #salvo::Request, #__macro_gen_depot: &mut #salvo::Depot, #__macro_gen_res: &mut #salvo::Response, #__macro_gen_ctrl: &mut #salvo::FlowCtrl) {
-                        #conn_init
-                        #(#extract_ts)*
-                        Self::#name(#(#call_args),*)
-                    }
-                })
-            } else {
-                Ok(quote! {
-                    async fn handle(&self, #__macro_gen_req: &mut #salvo::Request, #__macro_gen_depot: &mut #salvo::Depot, #__macro_gen_res: &mut #salvo::Response, #__macro_gen_ctrl: &mut #salvo::FlowCtrl) {
-                        #conn_init
-                        #(#extract_ts)*
-                        Self::#name(#(#call_args),*).await
-                    }
-                })
-            }
-        }
-        ReturnType::Type(..) => {
-            if sig.asyncness.is_none() {
-                Ok(quote! {
-                    async fn handle(&self, #__macro_gen_req: &mut #salvo::Request, #__macro_gen_depot: &mut #salvo::Depot, #__macro_gen_res: &mut #salvo::Response, #__macro_gen_ctrl: &mut #salvo::FlowCtrl) {
-                        #conn_init
-                        #(#extract_ts)*
-                        #salvo::Writer::write(Self::#name(#(#call_args),*), #__macro_gen_req, #__macro_gen_depot, #__macro_gen_res).await;
-                    }
-                })
-            } else {
-                Ok(quote! {
-                    async fn handle(&self, #__macro_gen_req: &mut #salvo::Request, #__macro_gen_depot: &mut #salvo::Depot, #__macro_gen_res: &mut #salvo::Response, #__macro_gen_ctrl: &mut #salvo::FlowCtrl) {
-                        #conn_init
-                        #(#extract_ts)*
-                        #salvo::Writer::write(Self::#name(#(#call_args),*).await, #__macro_gen_req, #__macro_gen_depot, #__macro_gen_res).await;
-                    }
-                })
-            }
-        }
-    }
+    generate_handle_fn(salvo, sig, reserved, |_, _| {})
 }
 
 #[cfg(test)]
