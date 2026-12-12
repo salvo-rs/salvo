@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::convert::Infallible;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
@@ -150,7 +149,8 @@ where
             .inner
             .entry(key)
             .and_compute_with(|entry| async move {
-                let mut guard = entry.map_or_else(|| refer.clone(), |entry| entry.into_value().guard);
+                let mut guard =
+                    entry.map_or_else(|| refer.clone(), |entry| entry.into_value().guard);
                 let verified = guard.verify(quota).await;
                 let retain_for = if expires {
                     // reset() is expressed in whole Unix seconds. Retain through
@@ -180,34 +180,6 @@ where
             allowed,
             guard: entry.into_value().guard,
         })
-    }
-
-    async fn load_guard<Q>(&self, key: &Q, refer: &Self::Guard) -> Result<Self::Guard, Self::Error>
-    where
-        Self::Key: Borrow<Q>,
-        Q: Hash + Eq + Sync,
-    {
-        let guard = self.inner.get(key).await;
-        if let Some(guard) = guard {
-            Ok(guard.guard)
-        } else {
-            Ok(refer.clone())
-        }
-    }
-
-    async fn save_guard(&self, key: Self::Key, guard: Self::Guard) -> Result<(), Self::Error> {
-        // This low-level method has no quota from which to calculate reset;
-        // quota enforcement should use verify_guard instead.
-        self.inner
-            .insert(
-                key,
-                StoredGuard {
-                    guard,
-                    retain_for: self.time_to_idle.unwrap_or_default(),
-                },
-            )
-            .await;
-        Ok(())
     }
 }
 
