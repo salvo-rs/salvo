@@ -18,6 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 #[cfg(feature = "multipart")]
 use futures_util::stream::{Stream, TryStream, TryStreamExt};
+#[cfg(feature = "multipart")]
+use mime::Mime;
 use multimap::MultiMap;
 #[cfg(feature = "multipart")]
 use multra::{Constraints, Field, Multipart, SizeLimit};
