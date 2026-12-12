@@ -67,6 +67,12 @@ pub struct WispRegistry {
     builders: HashMap<String, Arc<dyn WispBuilder>>,
 }
 
+impl Debug for WispRegistry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.builders.keys()).finish()
+    }
+}
+
 impl Default for WispRegistry {
     fn default() -> Self {
         let mut builders: HashMap<String, Arc<dyn WispBuilder>> = HashMap::with_capacity(8);
