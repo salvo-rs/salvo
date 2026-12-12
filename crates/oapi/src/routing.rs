@@ -7,85 +7,6 @@ use salvo_core::routing::FilterInfo;
 use crate::SecurityRequirement;
 use crate::path::PathItemType;
 
-fn normalize_oapi_path(path: &str) -> String {
-    let mut normalized = String::with_capacity(path.len());
-    let mut chars = path.char_indices().peekable();
-
-    while let Some((start, ch)) = chars.next() {
-        if ch != '{' {
-            normalized.push(ch);
-            continue;
-        }
-        // Keep escaped literal braces (`{{`) as-is.
-        if chars.peek().map(|(_, next)| *next) == Some('{') {
-            normalized.push('{');
-            normalized.push('{');
-            chars.next();
-            continue;
-        }
-
-        let content_start = start + ch.len_utf8();
-        let mut braces_depth = 0usize;
-        let mut escaping = false;
-        let mut param_end = None;
-
-        for (idx, current) in chars.by_ref() {
-            if escaping {
-                escaping = false;
-                continue;
-            }
-            match current {
-                '\\' => escaping = true,
-                '{' => braces_depth += 1,
-                '}' => {
-                    if braces_depth == 0 {
-                        param_end = Some(idx);
-                        break;
-                    }
-                    braces_depth -= 1;
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(param_end) = param_end {
-            let Some(content) = path.get(content_start..param_end) else {
-                break;
-            };
-            if let Some(name_end) = content.find([':', '|']) {
-                normalized.push('{');
-                let Some(name) = content.get(..name_end) else {
-                    break;
-                };
-                normalized.push_str(parameter_name(name));
-                normalized.push('}');
-            } else {
-                normalized.push('{');
-                normalized.push_str(parameter_name(content));
-                normalized.push('}');
-            }
-        } else {
-            if let Some(rest) = path.get(start..) {
-                normalized.push_str(rest);
-            }
-            break;
-        }
-    }
-    normalized
-}
-
-/// Returns the name a path parameter has at runtime and in the operation's parameters.
-///
-/// A wildcard prefix (`**`, `*+`, `*?`, `*`) selects how much of the path is captured and is not
-/// part of that name. An unnamed wildcard has no name to expose and is left as written.
-fn parameter_name(name: &str) -> &str {
-    let stripped = ["*+", "*?", "**", "*"]
-        .into_iter()
-        .find_map(|prefix| name.strip_prefix(prefix))
-        .unwrap_or(name);
-    if stripped.is_empty() { name } else { stripped }
-}
-
 /// Where an operation discovered on a route belongs inside a Path Item Object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OperationSlot {
@@ -131,7 +52,7 @@ impl NormNode {
         for filter in router.filters() {
             match filter.info() {
                 FilterInfo::Path(path) => {
-                    let path = normalize_oapi_path(&path);
+                    let path = filter.path_template().map(str::to_owned).unwrap_or(path);
                     if let Some(current) = &mut node.path {
                         if !path.trim_matches('/').is_empty() {
                             if current.trim_matches('/').is_empty() {
@@ -274,7 +195,12 @@ pub(crate) struct Metadata {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_oapi_path;
+    fn route_path(path: &str) -> String {
+        let router = salvo_core::Router::with_path(path);
+        super::NormNode::new(&router, Default::default())
+            .path
+            .unwrap()
+    }
 
     #[test]
     fn repeated_path_filters_keep_constraints_and_slash_boundaries() {
@@ -288,38 +214,35 @@ mod tests {
 
     #[test]
     fn normalize_braced_path_constraints() {
-        assert_eq!(normalize_oapi_path("/posts/{id}"), "/posts/{id}");
-        assert_eq!(normalize_oapi_path("/posts/{id:num}"), "/posts/{id}");
+        assert_eq!(route_path("/posts/{id}"), "/posts/{id}");
         assert_eq!(
-            normalize_oapi_path("/posts/{id:num(3..=10)}"),
-            "/posts/{id}"
+            route_path("/posts/{id:num}/v{revision:num}"),
+            "/posts/{id}/v{revision}"
         );
-        assert_eq!(normalize_oapi_path(r"/posts/{id|\d+}"), "/posts/{id}");
-        assert_eq!(normalize_oapi_path("/posts/{id|[a-z]{2}}"), "/posts/{id}");
-        assert_eq!(
-            normalize_oapi_path("/posts/article_{id:num}"),
-            "/posts/article_{id}"
-        );
+        assert_eq!(route_path(r"/posts/{id|\d{1,3}}"), "/posts/{id}");
+        assert_eq!(route_path("/posts/{id:num}"), "/posts/{id}");
+        assert_eq!(route_path("/posts/{id:num(3..=10)}"), "/posts/{id}");
+        assert_eq!(route_path(r"/posts/{id|\d+}"), "/posts/{id}");
+        assert_eq!(route_path("/posts/{id|[a-z]{2}}"), "/posts/{id}");
+        assert_eq!(route_path("/posts/article_{id:num}"), "/posts/article_{id}");
     }
 
     #[test]
     fn normalize_wildcard_path_parameters() {
         for wildcard in ["{**rest}", "{*+rest}", "{*?rest}", "{*rest}"] {
             assert_eq!(
-                normalize_oapi_path(&format!("/files/{wildcard}")),
+                route_path(&format!("/files/{wildcard}")),
                 "/files/{rest}",
                 "{wildcard}"
             );
         }
-        assert_eq!(
-            normalize_oapi_path(r"/files/{**rest|public/.*}"),
-            "/files/{rest}"
-        );
-        assert_eq!(normalize_oapi_path("/a/{*+rest}/b"), "/a/{rest}/b");
+        assert_eq!(route_path(r"/files/{**rest|public/.*}"), "/files/{rest}");
+        // A wildcard in a non-final segment is rejected by the router.
+        assert_eq!(route_path("/a/{*+rest}/b"), "/a/{*+rest}/b");
         // There is no name to expose for an unnamed wildcard.
         for wildcard in ["{**}", "{*+}", "{*?}", "{*}"] {
             let path = format!("/files/{wildcard}");
-            assert_eq!(normalize_oapi_path(&path), path);
+            assert_eq!(route_path(&path), path);
         }
     }
 
