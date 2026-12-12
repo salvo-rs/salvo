@@ -130,7 +130,7 @@ fn render_embedded_data(
 
     // Determine Content-Type once
     let content_type =
-        if let Some(mut mime) = mime.or_else(|| mime_infer::from_path(req.uri().path()).first()) {
+        if let Some(mut mime) = mime.or_else(|| mime_infer::from_last_extension(req.uri().path()).first()) {
             // Encoded bytes cannot tell us the charset of the decoded text.
             if inferred_encoding.is_none() && !res.headers().contains_key(CONTENT_ENCODING) {
                 fill_mime_charset_if_need(&mut mime, &data);
@@ -397,7 +397,7 @@ where
 
         match embedded_file {
             Some(file) => {
-                let mime = mime_infer::from_path(&*key_path).first();
+                let mime = mime_infer::from_last_extension(&*key_path).first();
                 render_embedded_data(file.data, &file.metadata, req, res, mime, &key_path);
             }
             None => {

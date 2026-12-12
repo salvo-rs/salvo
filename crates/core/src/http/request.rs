@@ -1170,6 +1170,10 @@ impl Request {
                 return Err(crate::Error::Other("no web transport".into()));
             }
             if self.extensions.get::<Arc<Session>>().is_none() {
+                let upgrade = salvo_http3::webtransport::server::ConnectRequest::new(
+                    self.method(),
+                    self.extensions().get(),
+                )?;
                 let pending = self.extensions.remove::<Arc<PendingWebTransport>>()
                     .ok_or_else(|| crate::Error::Other("missing WebTransport upgrade".into()))?;
                 let pending = Arc::try_unwrap(pending).map_err(|pending| {
@@ -1178,7 +1182,7 @@ impl Request {
                 })?;
                 let conn = pending.conn.into_inner()
                     .map_err(|_| crate::Error::Other("invalid WebTransport connection".into()))?;
-                let session = Session::accept(pending.stream, conn).await?;
+                let session = Session::accept(upgrade, pending.stream, conn).await?;
                 self.extensions.insert(Arc::new(session));
             }
             self.extensions.get_mut::<Arc<Session>>()

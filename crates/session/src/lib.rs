@@ -131,7 +131,7 @@ enum SessionAction {
 impl SessionState {
     fn replace(&mut self, session: Session) {
         if let Some(previous) = self.current.replace(session)
-            && self.loaded_id.as_deref() == Some(previous.id())
+            && self.loaded_id.as_deref() == Some(previous.id().as_str())
             && self
                 .current
                 .as_ref()
@@ -145,7 +145,7 @@ impl SessionState {
         let Some(session) = self.current else {
             return (SessionAction::Keep, self.replaced);
         };
-        let original = self.loaded_id.as_deref() == Some(session.id());
+        let original = self.loaded_id.as_deref() == Some(session.id().as_str());
         let action = if session.is_destroyed() {
             SessionAction::Destroy(session)
         } else if session.data_changed() {
@@ -536,7 +536,7 @@ where
                 None
             }
         };
-        let loaded_id = loaded.as_ref().map(|session| session.id().to_owned());
+        let loaded_id = loaded.as_ref().map(Session::id);
         let is_new = loaded.is_none();
         let mut session = loaded.unwrap_or_default();
         let mut ttl_renewed_existing = false;
@@ -855,6 +855,10 @@ mod tests {
     }
 
     impl SessionStore for FailingStore {
+        fn capabilities(&self) -> saysion::StoreCapabilities {
+            self.inner.capabilities()
+        }
+
         async fn load_session(&self, value: String) -> saysion::Result<Option<Session>> {
             if self.operation == "load" {
                 return Err(saysion::SessionError::backend(std::io::Error::other(
@@ -1346,6 +1350,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cookie_store_logout_removes_the_cookie_without_server_side_deletion() {
+        #[handler]
+        async fn logout(depot: &mut Depot, res: &mut Response) {
+            let session = depot.session_mut().unwrap();
+            assert_eq!(session.get::<String>("user").as_deref(), Some("alice"));
+            session.destroy();
+            res.render("logged out");
+        }
+
+        let store = CookieStore::new();
+        let mut session = Session::new();
+        session.insert("user", "alice").unwrap();
+        let value = store.store_session(session).await.unwrap().unwrap();
+        let handler = SessionHandler::builder(store, &[42; 64])
+            .cookie_path("/app")
+            .build()
+            .unwrap();
+        let cookie = handler.build_cookie(false, value);
+        let service = Service::new(Router::with_path("app").hoop(handler).get(logout));
+        let mut response = TestClient::get("http://localhost/app")
+            .add_header(
+                COOKIE,
+                format!("{}={}", cookie.name(), cookie.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.take_string().await.unwrap(), "logged out");
+        let removal = response
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(removal.contains("Max-Age=0"));
+        assert!(removal.contains("Path=/app"));
+    }
+
     // Tests for session with destroyed state
     #[tokio::test]
     async fn test_session_destroy() {
@@ -1497,7 +1541,7 @@ mod tests {
             .unwrap();
         let mut existing = Session::new();
         existing.expire_in(Duration::from_secs(60));
-        let old_expiry = existing.expiry().copied();
+        let old_expiry = existing.expiry();
         let id = store.store_session(existing).await.unwrap().unwrap();
         let signed = handler.build_cookie(false, id.clone());
         let service = Service::new(Router::with_path("{*path}").hoop(handler).get(visit));
@@ -1530,7 +1574,7 @@ mod tests {
         assert!(!res.headers().contains_key(SET_COOKIE));
         assert_eq!(store.count().await, 3);
         let renewed = store.load_session(id).await.unwrap().unwrap();
-        assert!(renewed.expiry().copied() > old_expiry);
+        assert!(renewed.expiry() > old_expiry);
     }
 
     // Tests for session data persistence
@@ -1584,7 +1628,7 @@ mod tests {
     #[test]
     fn taking_a_replacement_preserves_only_the_loaded_cleanup_target() {
         let loaded = Session::new();
-        let id = loaded.id().to_owned();
+        let id = loaded.id();
         let mut depot = Depot::new();
         depot.insert_typed(SessionState {
             loaded_id: Some(id.clone()),

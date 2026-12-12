@@ -34,7 +34,7 @@ salvo-cache = { version = "2.0.0-rc.0", path = "crates/cache", default-features 
 salvo-cors = { version = "2.0.0-rc.0", path = "crates/cors", default-features = false }
 salvo-csrf = { version = "2.0.0-rc.0", path = "crates/csrf", default-features = false }
 salvo-flash = { version = "2.0.0-rc.0", path = "crates/flash", default-features = false }
-salvo-http3 = { version = "0.7.0", default-features = false }
+salvo-http3 = { version = "0.8.0", default-features = false }
 salvo-jwt-auth = { version = "2.0.0-rc.0", path = "crates/jwt-auth", default-features = false }
 salvo-oapi = { version = "2.0.0-rc.0", path = "./crates/oapi", default-features = false }
 salvo-oapi-macros = { version = "2.0.0-rc.0", path = "crates/oapi-macros", default-features = false }
@@ -48,7 +48,7 @@ salvo-craft = { version = "2.0.0-rc.0", path = "crates/craft", default-features 
 salvo-craft-macros = { version = "2.0.0-rc.0", path = "crates/craft-macros", default-features = false }
 salvo-tus = { version = "2.0.0-rc.0", path = "crates/tus", default-features = false }
 
-certon = { version = "0.5", default-features = false }
+certon = { version = "0.6", default-features = false }
 
 aead = "0.6"
 aes-gcm = "0.11"
@@ -74,7 +74,7 @@ fastrand = "2"
 form_urlencoded = "1"
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
-h3-datagram = "0.0.2"
+h3-datagram = "0.0.3"
 headers = "0.4"
 http = "1.5"
 http-body-util = "0.1"
@@ -86,9 +86,9 @@ hyper-util = { version = "0.1", default-features = true }
 indexmap = "2"
 jsonwebtoken = "12"
 mime = "0.3"
-mime-infer = "5"
+mime-infer = "6"
 moka = "0.12"
-multra = "2"
+multra = "3"
 multimap = "0.10"
 native-tls = "0.2"
 nix = { version = "0.32", default-features = false }
@@ -112,7 +112,7 @@ reqwest = { version = "0.13", default-features = false }
 rust_decimal = "1"
 rustls = { version = "0.23.46", default-features = false }
 rust-embed = { version = ">= 6, <= 9" }
-saysion = "0.5"
+saysion = "0.6"
 serde = "1"
 serde_json = "1"
 serde-xml-rs = "0.8"

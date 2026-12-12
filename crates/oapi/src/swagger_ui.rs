@@ -406,7 +406,7 @@ pub fn serve<'a>(
     };
     let file = bytes.map(|bytes| SwaggerFile {
         bytes,
-        content_type: mime_infer::from_path(path)
+        content_type: mime_infer::from_last_extension(path)
             .first_or_octet_stream()
             .to_string(),
     });
