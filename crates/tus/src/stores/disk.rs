@@ -132,18 +132,8 @@ impl From<MetaUpload> for UploadInfo {
 pub struct DiskStore {
     root: PathBuf,
     expiration: Option<std::time::Duration>,
-    locker: Option<StoreLocker>,
     #[cfg(test)]
     checkpoint: Option<std::sync::Arc<CancellationCheckpoint>>,
-}
-
-#[derive(Clone)]
-struct StoreLocker(std::sync::Arc<dyn crate::Locker>);
-
-impl std::fmt::Debug for StoreLocker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<locker>")
-    }
 }
 
 #[cfg(test)]
@@ -178,7 +168,6 @@ impl DiskStore {
         Self {
             root: "./tus-upload-files".into(),
             expiration: None,
-            locker: None,
             #[cfg(test)]
             checkpoint: None,
         }
@@ -200,15 +189,6 @@ impl DiskStore {
     #[must_use]
     pub fn expiration(mut self, expiration: std::time::Duration) -> Self {
         self.expiration = (!expiration.is_zero()).then_some(expiration);
-        self
-    }
-
-    /// Sets the [`Locker`](crate::Locker) used by [`DataStore::delete_expired`]
-    /// when sweeping standalone [`DiskStore`] instances outside
-    /// [`Tus::delete_expired`](crate::Tus::delete_expired).
-    #[must_use]
-    pub fn locker(mut self, locker: impl crate::Locker) -> Self {
-        self.locker = Some(StoreLocker(std::sync::Arc::new(locker)));
         self
     }
 
@@ -617,7 +597,7 @@ impl DiskStore {
         self.remove_meta_owned_files(id, meta).await
     }
 
-    async fn sweep_expired(&self, locker: Option<&dyn crate::Locker>) -> TusResult<u32> {
+    async fn sweep_expired(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
         if self.expiration.is_none() {
             return Ok(0);
         }
@@ -671,15 +651,12 @@ impl DiskStore {
                 continue;
             }
 
-            let _guard = match locker {
-                Some(locker) => match locker.write_lock(id).await {
-                    Ok(guard) => Some(guard),
-                    Err(err) => {
-                        warn!(id, error = %err, "failed to lock expired tus upload for cleanup");
-                        continue;
-                    }
-                },
-                None => None,
+            let _guard = match locker.write_lock(id).await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    warn!(id, error = %err, "failed to lock expired tus upload for cleanup");
+                    continue;
+                }
             };
 
             match self.remove_if_still_expired(id).await {
@@ -890,13 +867,8 @@ impl DataStore for DiskStore {
         self.expiration
     }
 
-    async fn delete_expired(&self) -> TusResult<u32> {
-        let locker = self.locker.as_ref().map(|l| l.0.as_ref());
+    async fn delete_expired(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
         self.sweep_expired(locker).await
-    }
-
-    async fn delete_expired_with_locker(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
-        self.sweep_expired(Some(locker)).await
     }
 }
 
@@ -2533,8 +2505,9 @@ mod tests {
             DiskStore::new().expiration(Duration::ZERO).get_expiration(),
             None
         );
+        let locker = crate::MemoryLocker::new();
         // Empty root before creation returns 0 cleanly.
-        assert_eq!(store.delete_expired().await.unwrap(), 0);
+        assert_eq!(store.delete_expired(&locker).await.unwrap(), 0);
 
         let now = chrono::Utc::now();
         let expired_unfinished = UploadInfo {
@@ -2566,7 +2539,7 @@ mod tests {
         store.create(active_unfinished).await.unwrap();
         store.create(old_completed).await.unwrap();
 
-        let deleted = store.delete_expired().await.unwrap();
+        let deleted = store.delete_expired(&locker).await.unwrap();
         assert_eq!(deleted, 1);
 
         assert!(matches!(
