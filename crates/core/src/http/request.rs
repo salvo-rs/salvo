@@ -151,8 +151,7 @@ pub fn set_global_secure_max_size(size: usize) {
 /// request based on its `Content-Length` by itself.
 ///
 /// Install it before any middleware or handler that reads the body. Cached raw
-/// payloads are still checked against `max_size`, while already-parsed form data
-/// remains cached unless invalidated via [`Request::limit_body`]. Code that reads
+/// payloads and parsed forms are checked against `max_size`. Code that reads
 /// [`Request::body_mut`] directly bypasses this helper-level limit; middleware
 /// that must also bound direct streaming reads can call [`Request::limit_body`].
 ///
@@ -1038,6 +1037,10 @@ impl Request {
             .payload
             .get()
             .is_some_and(|cached| cached.len() > max_size)
+            || self
+                .form_data
+                .get()
+                .is_some_and(|form| form.input_bytes > max_size)
         {
             self.clear_body_cache();
             self.body_failure = Some(BodyReadFailure::TooLarge);
@@ -1063,11 +1066,10 @@ impl Request {
         self.secure_max_size.unwrap_or_else(global_secure_max_size)
     }
 
-    /// Sets multipart part and file count limits for the first form parse.
+    /// Sets multipart part and file count limits for every form access.
     ///
-    /// Defaults to 128 total parts and 32 file parts. Set this before any call
-    /// that parses form data; an already parsed form remains cached. Count
-    /// limits also apply when parsing a previously cached raw payload.
+    /// Defaults to 128 total parts and 32 file parts. Set limits before parsing
+    /// to also bound resource consumption during the initial read.
     /// Use [`FormLimits`] as middleware to configure a route subtree.
     pub fn set_form_limits(&mut self, limits: FormLimits) {
         self.form_limits = limits;
@@ -1576,8 +1578,7 @@ impl Request {
     /// # Caching Behavior
     ///
     /// The payload is cached after the first successful read. Once cached, the
-    /// `max_size` parameter is ignored on subsequent calls since the data is
-    /// already in memory.
+    /// `max_size` parameter is checked on every call.
     ///
     /// # Examples
     ///
@@ -1691,9 +1692,8 @@ impl Request {
     ///
     /// # Caching Behavior
     ///
-    /// The form data is cached after the first successful parse. Once cached, the
-    /// `max_size` parameter is ignored on subsequent calls since the data is
-    /// already in memory.
+    /// Cached forms are checked against the current byte and multipart count limits.
+    /// A stricter lookup leaves the cached data intact for callers with larger limits.
     ///
     /// # Examples
     ///
@@ -1705,16 +1705,28 @@ impl Request {
     #[inline]
     pub async fn form_data_max_size(&mut self, max_size: usize) -> ParseResult<&FormData> {
         let limits = self.form_limits;
-        if self.form_data.get().is_some() {
-            return Ok(self
-                .form_data
-                .get()
-                .expect("form data cache should be initialized"));
-        }
-        if let Some(ctype) = self.content_type() {
-            if is_form_content_type(&ctype) {
-                if ctype.subtype() == mime::WWW_FORM_URLENCODED || self.body.is_none() {
-                    let bytes = self.payload_with_max_size(max_size).await?.to_owned();
+        if let Some(form) = self.form_data.get() {
+            if form.input_bytes > max_size
+                || form.parts > limits.max_parts
+                || form.file_parts > limits.max_files
+            {
+                return Err(ParseError::PayloadTooLarge);
+            }
+        } else {
+            let ctype = self
+                .content_type()
+                .filter(is_form_content_type)
+                .ok_or(ParseError::NotFormData)?;
+            if ctype.subtype() == mime::WWW_FORM_URLENCODED {
+                let form = FormData::from_urlencoded(self.payload_with_max_size(max_size).await?);
+                return self.cache_form_result(Ok(form), true);
+            }
+            #[cfg(not(feature = "multipart"))]
+            return Err(ParseError::InvalidContentType);
+            #[cfg(feature = "multipart")]
+            {
+                if self.body.is_none() {
+                    let bytes = self.payload_with_max_size(max_size).await?.clone();
                     self.body_failure = Some(BodyReadFailure::Consumed);
                     let result = FormData::read(
                         self.headers(),
@@ -1722,22 +1734,21 @@ impl Request {
                         limits,
                     )
                     .await;
-                    self.cache_form_result(result, true)
-                } else {
-                    self.ensure_body_available()?;
-                    self.body_failure = Some(BodyReadFailure::Consumed);
-                    let body = std::mem::replace(&mut self.body, ReqBody::None);
-                    let limited = Limited::new(body, max_size);
-                    let result =
-                        FormData::read(self.headers(), limited.into_data_stream(), limits).await;
-                    self.cache_form_result(result, false)
+                    return self.cache_form_result(result, true);
                 }
-            } else {
-                Err(ParseError::NotFormData)
+                self.ensure_body_available()?;
+                self.body_failure = Some(BodyReadFailure::Consumed);
+                let body = std::mem::replace(&mut self.body, ReqBody::None);
+                let limited = Limited::new(body, max_size);
+                let result =
+                    FormData::read(self.headers(), limited.into_data_stream(), limits).await;
+                return self.cache_form_result(result, false);
             }
-        } else {
-            Err(ParseError::NotFormData)
         }
+        Ok(self
+            .form_data
+            .get()
+            .expect("form data cache should be initialized"))
     }
 
     fn cache_form_result(
@@ -2428,6 +2439,65 @@ Hello World\r\n\
             let file = form_data.files.get("file").unwrap();
             assert_eq!(file.name().unwrap(), "test.txt");
             assert_eq!(file.content_type().unwrap(), "text/plain");
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_urlencoded_forms_observe_current_limits() {
+        let data = "x=1&x=2&empty=";
+        let mut req = TestClient::post("http://localhost/form")
+            .raw_form(data)
+            .build();
+        let form = req.form_data_max_size(data.len()).await.unwrap();
+        assert_eq!(form.fields.get_vec("x").unwrap(), &["1", "2"]);
+        assert_eq!(form.fields.get("empty").unwrap(), "");
+        assert!(matches!(
+            req.form_data_max_size(data.len() - 1).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        req.set_secure_max_size(1);
+        assert!(matches!(
+            req.form_data().await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        assert!(req.form_data_max_size(data.len()).await.is_ok());
+    }
+
+    #[cfg(feature = "multipart")]
+    #[tokio::test]
+    async fn cached_multipart_forms_count_bytes_and_unnamed_parts() {
+        let data = "--b\r\nContent-Disposition: form-data\r\n\r\na\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nb\r\n--b--\r\n";
+        for keep_payload in [false, true] {
+            let mut req = TestClient::post("http://localhost/form")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(data)
+                .build();
+            if keep_payload {
+                req.payload().await.unwrap();
+            }
+            req.form_data_max_size(data.len()).await.unwrap();
+            assert_eq!(req.payload.get().is_some(), keep_payload);
+            assert!(matches!(
+                req.form_data_max_size(data.len() - 1).await,
+                Err(ParseError::PayloadTooLarge)
+            ));
+            for limits in [
+                FormLimits::new().max_parts(1),
+                FormLimits::new().max_files(0),
+            ] {
+                req.set_form_limits(limits);
+                assert!(matches!(
+                    req.form_data().await,
+                    Err(ParseError::PayloadTooLarge)
+                ));
+            }
+            req.set_form_limits(FormLimits::new().max_parts(2).max_files(1));
+            assert!(req.form_data().await.is_ok());
+            req.limit_body(1);
+            assert!(matches!(
+                req.form_data().await,
+                Err(ParseError::PayloadTooLarge)
+            ));
         }
     }
 

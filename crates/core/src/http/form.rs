@@ -14,11 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use base64::engine::Engine;
 #[cfg(feature = "multipart")]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bytes::{Bytes, BytesMut};
 #[cfg(feature = "multipart")]
-use futures_util::stream::TryStream;
-use futures_util::stream::{Stream, TryStreamExt};
-use mime::Mime;
+use bytes::Bytes;
+#[cfg(feature = "multipart")]
+use futures_util::stream::{Stream, TryStream, TryStreamExt};
 use multimap::MultiMap;
 #[cfg(feature = "multipart")]
 use multra::{Constraints, Field, Multipart, SizeLimit};
@@ -29,7 +28,9 @@ use rand::rngs::SysRng;
 #[cfg(feature = "multipart")]
 use tempfile::Builder;
 
+#[cfg(feature = "multipart")]
 use crate::http::ParseError;
+#[cfg(feature = "multipart")]
 use crate::http::header::{CONTENT_TYPE, HeaderMap};
 use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 
@@ -41,7 +42,7 @@ use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 ///
 /// This type also implements [`Handler`]. Install it before the first form read
 /// to customize a route, or use [`Request::set_form_limits`] inside a handler.
-/// Already parsed, cached forms are not checked again. Direct calls to
+/// Cached forms are checked against the current limits. Direct calls to
 /// [`FilePart::create`] are outside these request-level limits.
 ///
 /// ```
@@ -108,6 +109,10 @@ impl Handler for FormLimits {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct FormData {
+    // The public maps omit unnamed parts and cannot reconstruct wire sizes.
+    pub(crate) input_bytes: usize,
+    pub(crate) parts: usize,
+    pub(crate) file_parts: usize,
     /// Name-value pairs for plain text fields. Technically, these are form data parts with no
     /// filename specified in the part's `Content-Disposition`.
     pub fields: MultiMap<String, String>,
@@ -124,65 +129,35 @@ impl FormData {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            input_bytes: 0,
+            parts: 0,
+            file_parts: 0,
             fields: MultiMap::new(),
             #[cfg(feature = "multipart")]
             files: MultiMap::new(),
         }
     }
 
-    /// Parse MIME `multipart/*` or `application/x-www-form-urlencoded` information from a stream as
-    /// a `FormData`.
+    pub(crate) fn from_urlencoded(bytes: &[u8]) -> Self {
+        Self {
+            fields: form_urlencoded::parse(bytes).into_owned().collect(),
+            input_bytes: bytes.len(),
+            ..Self::new()
+        }
+    }
+
+    #[cfg(feature = "multipart")]
     pub(crate) async fn read<S, O, E>(
         headers: &HeaderMap,
         body: S,
-        #[cfg_attr(not(feature = "multipart"), allow(unused_variables))] limits: FormLimits,
+        limits: FormLimits,
     ) -> Result<Self, ParseError>
     where
         S: Stream<Item = Result<O, E>> + Send,
         O: Into<Bytes> + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        #[cfg(feature = "multipart")]
-        {
-            Self::read_with_directory(headers, body, limits, temporary_directory).await
-        }
-        #[cfg(not(feature = "multipart"))]
-        {
-            Self::read_urlencoded_only(headers, body).await
-        }
-    }
-
-    #[cfg(not(feature = "multipart"))]
-    async fn read_urlencoded_only<S, O, E>(headers: &HeaderMap, body: S) -> Result<Self, ParseError>
-    where
-        S: Stream<Item = Result<O, E>> + Send,
-        O: Into<Bytes> + 'static,
-        E: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let content_type: Option<Mime> = headers
-            .get(CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.parse().ok());
-        match content_type {
-            Some(content_type) if content_type.subtype() == mime::WWW_FORM_URLENCODED => {
-                futures_util::pin_mut!(body);
-                let mut data = BytesMut::new();
-                while let Some(chunk) = body.try_next().await.map_err(|e| {
-                    let err = e.into();
-                    if err.is::<http_body_util::LengthLimitError>() {
-                        ParseError::PayloadTooLarge
-                    } else {
-                        ParseError::other(err)
-                    }
-                })? {
-                    data.extend_from_slice(&chunk.into());
-                }
-                let mut form_data = Self::new();
-                form_data.fields = form_urlencoded::parse(&data).into_owned().collect();
-                Ok(form_data)
-            }
-            _ => Err(ParseError::InvalidContentType),
-        }
+        Self::read_with_directory(headers, body, limits, temporary_directory).await
     }
 
     #[cfg(feature = "multipart")]
@@ -197,73 +172,50 @@ impl FormData {
         O: Into<Bytes> + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let content_type: Option<Mime> = headers
+        let mut form_data = Self::new();
+        let Some(boundary) = headers
             .get(CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.parse().ok());
-        match content_type {
-            Some(content_type) if content_type.subtype() == mime::WWW_FORM_URLENCODED => {
-                futures_util::pin_mut!(body);
-                let mut data = BytesMut::new();
-                while let Some(chunk) = body.try_next().await.map_err(|e| {
-                    let err = e.into();
-                    if err.is::<http_body_util::LengthLimitError>() {
-                        ParseError::PayloadTooLarge
-                    } else {
-                        ParseError::other(err)
-                    }
-                })? {
-                    data.extend_from_slice(&chunk.into());
+            .and_then(|ct| ct.to_str().ok())
+            .and_then(|ct| multra::parse_boundary(ct).ok())
+        else {
+            return Err(ParseError::InvalidContentType);
+        };
+        let size_limit = SizeLimit::new().whole_stream(u64::MAX).per_field(u64::MAX);
+        let constraints = Constraints::new().size_limit(size_limit);
+        let constraints = if limits.max_parts == usize::MAX {
+            constraints.unlimited_fields()
+        } else {
+            constraints.max_fields(limits.max_parts)
+        };
+        let body = body.map_ok(|chunk| {
+            let bytes: Bytes = chunk.into();
+            form_data.input_bytes = form_data.input_bytes.saturating_add(bytes.len());
+            bytes
+        });
+        let mut multipart = Multipart::with_constraints(body, boundary, constraints)
+            .map_err(|_| ParseError::InvalidContentType)?;
+        while let Some(mut field) = multipart.next_field().await? {
+            form_data.parts += 1;
+            if field.file_name().is_some() {
+                if form_data.file_parts >= limits.max_files {
+                    return Err(ParseError::PayloadTooLarge);
                 }
-                let mut form_data = Self::new();
-                form_data.fields = form_urlencoded::parse(&data).into_owned().collect();
-                Ok(form_data)
+                form_data.file_parts += 1;
             }
-            Some(content_type) if content_type.type_() == mime::MULTIPART => {
-                let mut form_data = Self::new();
-                let Some(boundary) = headers
-                    .get(CONTENT_TYPE)
-                    .and_then(|ct| ct.to_str().ok())
-                    .and_then(|ct| multra::parse_boundary(ct).ok())
-                else {
-                    return Err(ParseError::InvalidContentType);
-                };
-                let size_limit = SizeLimit::new().whole_stream(u64::MAX).per_field(u64::MAX);
-                let constraints = Constraints::new().size_limit(size_limit);
-                let constraints = if limits.max_parts == usize::MAX {
-                    constraints.unlimited_fields()
+            if let Some(name) = field.name().map(|s| s.to_owned()) {
+                if field.file_name().is_some() {
+                    form_data.files.insert(
+                        name,
+                        FilePart::create_with_directory(&mut field, create_directory.clone())
+                            .await?,
+                    );
                 } else {
-                    constraints.max_fields(limits.max_parts)
-                };
-                let mut multipart = Multipart::with_constraints(body, boundary, constraints)
-                    .map_err(|_| ParseError::InvalidContentType)?;
-                let mut files = 0;
-                while let Some(mut field) = multipart.next_field().await? {
-                    if field.file_name().is_some() {
-                        if files >= limits.max_files {
-                            return Err(ParseError::PayloadTooLarge);
-                        }
-                        files += 1;
-                    }
-                    if let Some(name) = field.name().map(|s| s.to_owned()) {
-                        if field.file_name().is_some() {
-                            form_data.files.insert(
-                                name,
-                                FilePart::create_with_directory(
-                                    &mut field,
-                                    create_directory.clone(),
-                                )
-                                .await?,
-                            );
-                        } else {
-                            form_data.fields.insert(name, field.text().await?);
-                        }
-                    }
+                    form_data.fields.insert(name, field.text().await?);
                 }
-                Ok(form_data)
             }
-            _ => Err(ParseError::InvalidContentType),
         }
+        drop(multipart);
+        Ok(form_data)
     }
 }
 impl Default for FormData {
@@ -382,13 +334,9 @@ impl FilePart {
     /// the [`set_global_secure_max_size`](crate::http::request::set_global_secure_max_size)
     /// default, or the `SecureMaxSize` middleware).
     ///
-    /// That guarantee only covers the **first** read of the body: if the body
-    /// was already consumed and cached by an earlier `payload`/`payload_with_max_size`
-    /// call (possibly under a larger limit or none), `form_data` reuses the
-    /// cached payload without re-applying the limit. In that case, or when
-    /// calling `create` directly on an otherwise unbounded `Field`, a client can
-    /// fill the temporary directory's disk (denial of service), so make sure the
-    /// request body is bounded before the first read.
+    /// Cached payloads are checked against the current size limit before parsing.
+    /// When calling this function directly, bound the field stream before creating
+    /// temporary files.
     pub async fn create<S>(field: &mut Field<'_, S>) -> Result<Self, ParseError>
     where
         S: TryStream,
