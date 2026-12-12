@@ -40,6 +40,10 @@ impl DataStore for ExpiringStore {
         Ok(self.info.clone())
     }
 
+    async fn delete_expired(&self, _: &dyn salvo_tus::Locker) -> TusResult<u32> {
+        Ok(0)
+    }
+
     async fn declare_upload_length(&self, _: &str, _: u64) -> TusResult<()> {
         Ok(())
     }
