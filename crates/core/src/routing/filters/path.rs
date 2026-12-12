@@ -1393,18 +1393,6 @@ mod tests {
     use super::PathParser;
     use crate::routing::{PathFilter, PathState};
 
-    #[cfg(feature = "routing-regex")]
-    #[test]
-    fn templates_preserve_runtime_capture_names() {
-        use crate::routing::Filter;
-        let filter = PathFilter::try_new(r"/posts/{id|\d{1,3}}/v{revision|\d+}/{**tail}").unwrap();
-        assert_eq!(
-            filter.path_template(),
-            Some("/posts/{id}/v{revision}/{tail}")
-        );
-        assert!(filter.detect(&mut PathState::from_borrowed_path("/posts/42/v3/a/b")));
-    }
-
     #[cfg(not(feature = "routing-regex"))]
     #[test]
     fn minimal_routes_reject_regex_and_mixed_segments() {
@@ -1880,6 +1868,18 @@ mod tests {
                 "expected error for unclosed regex pattern `{malformed}`"
             );
         }
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn templates_preserve_runtime_capture_names() {
+        use crate::routing::Filter;
+        let filter = PathFilter::try_new(r"/posts/{id|\d{1,3}}/v{revision|\d+}/{**tail}").unwrap();
+        assert_eq!(
+            filter.path_template(),
+            Some("/posts/{id}/v{revision}/{tail}")
+        );
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/posts/42/v3/a/b")));
     }
 
     #[test]
