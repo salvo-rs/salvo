@@ -77,7 +77,7 @@ pub enum RouterIssue {
     DuplicateOperation(String),
     /// The handler can run for any method, which has no OpenAPI equivalent.
     MissingMethod,
-    /// A route parameter has no matching inline operation parameter.
+    /// Neither the operation nor its path item declares the route parameter inline.
     MissingParameter(String),
     /// An inline path parameter has no matching template variable.
     UnknownParameter(String),
@@ -871,17 +871,15 @@ impl OpenApi {
                     }) {
                         report(RouterIssue::UnknownParameter(p.name.clone()));
                     }
+                    let path_item = self.paths.entry(path.clone()).or_default();
                     for name in path_parameter_names {
                         if !name.starts_with('*')
-                            && !operation
-                                .parameters
-                                .iter_inline()
-                                .any(|p| p.name == name && p.parameter_in == ParameterIn::Path)
+                            && !operation.parameters.contains(&name, ParameterIn::Path)
+                            && !path_item.parameters.contains(&name, ParameterIn::Path)
                         {
                             report(RouterIssue::MissingParameter(name));
                         }
                     }
-                    let path_item = self.paths.entry(path.clone()).or_default();
                     match slot {
                         OperationSlot::Standard(method) => {
                             path_item.operations.insert(method, operation);
@@ -1882,6 +1880,34 @@ mod tests {
                 assert!(item.additional_operations.contains_key("PURGE"));
             }
         }
+    }
+
+    #[test]
+    fn strict_merge_checks_inherited_path_parameters_by_location() {
+        #[salvo_oapi::endpoint]
+        async fn get_pet() -> &'static str {
+            "ok"
+        }
+
+        let router = Router::with_path("pets/{id}").get(get_pet);
+        let document = |location| {
+            OpenApi::new("api", "1").add_path(
+                "/pets/{id}",
+                PathItem::default().parameters([Parameter::new("id").location(location)]),
+            )
+        };
+        let errors = document(ParameterIn::Query)
+            .try_merge_router(&router)
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].issue, RouterIssue::MissingParameter("id".into()));
+
+        let doc = document(ParameterIn::Path)
+            .try_merge_router(&router)
+            .unwrap();
+        let item = &doc.paths["/pets/{id}"];
+        assert!(item.parameters.contains("id", ParameterIn::Path));
+        assert!(item.operations[&PathItemType::Get].parameters.is_empty());
     }
 
     #[test]
