@@ -1103,6 +1103,10 @@ impl Request {
 
             if self.is_wt_connect() {
                 if self.extensions.get::<Arc<Session>>().is_none() {
+                    let upgrade = salvo_http3::webtransport::server::ConnectRequest::new(
+                        self.method(),
+                        self.extensions().get(),
+                    )?;
                     let conn = self.extensions.remove::<Arc<std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>>>();
                     let stream = self.extensions.remove::<Arc<salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>>>();
                     match (conn, stream) {
@@ -1110,7 +1114,7 @@ impl Request {
                             if let Some(conn) = Arc::into_inner(conn) {
                                 if let Ok(conn) = conn.into_inner() {
                                     if let Some(stream) = Arc::into_inner(stream) {
-                                        let session =  crate::proto::WebTransportSession::accept(stream, conn).await?;
+                                        let session = crate::proto::WebTransportSession::accept(upgrade, stream, conn).await?;
                                         self.extensions.insert(Arc::new(session));
                                         if let Some(session) = self.extensions.get_mut::<Arc<Session>>() {
                                             if let Some(session) = Arc::get_mut(session) {

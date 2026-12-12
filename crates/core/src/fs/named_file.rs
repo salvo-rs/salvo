@@ -389,7 +389,7 @@ impl NamedFileBuilder {
         // Determine what charset detection is needed before the blocking call.
         let inferred_mime = content_type
             .clone()
-            .or_else(|| mime_infer::from_path(&path).first());
+            .or_else(|| mime_infer::from_last_extension(&path).first());
         // When a content encoding is set, the on-disk bytes are the *encoded*
         // (e.g. gzip) payload of a precompressed sidecar file. Sniffing a charset
         // or text mime from those compressed bytes yields a bogus result (the

@@ -222,7 +222,7 @@ async fn renew_in_absolute_window(
     // Refresh after taking the lock so a previous listener's replacement does
     // not result in another forced renewal from a stale local cache snapshot.
     let lock = certon::storage::acquire(
-        manager.storage.clone(),
+        manager.storage().clone(),
         &format!("salvo_absolute_renewal:{domain}"),
     )
     .await?;

@@ -53,9 +53,11 @@ async fn webtransport_accepts_a_bidi_stream_before_connect_finishes() {
     #[handler]
     async fn endpoint(req: &mut Request) -> Result<(), salvo_core::Error> {
         let session = req.web_transport_mut().await?;
-        let Some(AcceptedBi::BidiStream(_, mut stream)) = session.accept_bi().await? else {
+        let Some(AcceptedBi::BidiStream(id, mut stream)) = session.incoming().accept_bi().await?
+        else {
             panic!("expected early WebTransport stream");
         };
+        assert_eq!(id, session.session_id());
         let mut payload = Vec::new();
         stream.read_to_end(&mut payload).await?;
         assert_eq!(payload, b"ping");

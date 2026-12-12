@@ -897,7 +897,7 @@ impl Handler for StaticDir {
             // The selected representation or a 406 can depend on Accept-Encoding,
             // including files whose extension implies a stored content coding.
             let mut varies_on_accept_encoding = true;
-            let content_type = mime_infer::from_path(&logical_path).first();
+            let content_type = mime_infer::from_last_extension(&logical_path).first();
             // Captured before the compressed-variant lookup may replace the path:
             // a download must be named after the resource that was requested, not
             // after the sidecar the bytes happen to be read from.

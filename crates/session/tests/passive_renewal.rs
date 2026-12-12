@@ -19,6 +19,10 @@ struct RenewalStore {
 }
 
 impl SessionStore for RenewalStore {
+    fn capabilities(&self) -> saysion::StoreCapabilities {
+        self.inner.capabilities()
+    }
+
     async fn load_session(&self, cookie: String) -> saysion::Result<Option<Session>> {
         self.inner.load_session(cookie).await
     }
@@ -38,7 +42,7 @@ impl SessionStore for RenewalStore {
             .await?
             .ok_or(saysion::SessionConflict)?;
         assert_eq!(session.id(), current.id());
-        current.set_expiry(*session.expiry().expect("middleware configured a TTL"));
+        current.set_expiry(session.expiry().expect("middleware configured a TTL"));
         self.inner.store_session(current).await
     }
 
@@ -84,8 +88,7 @@ async fn passive_renewal_preserves_concurrent_data_and_principal_changes() {
             .await
             .unwrap()
             .unwrap()
-            .expiry()
-            .copied();
+            .expiry();
         let handler = SessionHandler::without_signing(store.clone())
             .save_unchanged(save_unchanged)
             .build()
@@ -109,7 +112,7 @@ async fn passive_renewal_preserves_concurrent_data_and_principal_changes() {
             .unwrap();
         assert_eq!(saved.get::<u64>("value"), Some(2));
         assert_eq!(saved.principal().as_deref(), Some("bob"));
-        assert!(saved.expiry().copied() > old_expiry);
+        assert!(saved.expiry() > old_expiry);
         assert_eq!(store.touches.load(Ordering::SeqCst), 1);
         assert_eq!(store.stores.load(Ordering::SeqCst), 0);
     }

@@ -497,7 +497,7 @@ where
                 None
             }
         };
-        let loaded_id = loaded.as_ref().map(|session| session.id().to_owned());
+        let loaded_id = loaded.as_ref().map(Session::id);
         let is_new = loaded.is_none();
         let mut session = loaded.unwrap_or_default();
         let mut ttl_renewed_existing = false;
@@ -528,8 +528,10 @@ where
             return;
         };
         if session.is_destroyed() {
-            let destroyed_id = session.id().to_owned();
-            if let Err(e) = self.store.destroy_session(session).await {
+            let destroyed_id = session.id();
+            if self.store.capabilities().server_side_revocation
+                && let Err(e) = self.store.destroy_session(session).await
+            {
                 tracing::error!(error = ?e, "unable to destroy session");
                 if self.store_error_policy == StoreErrorPolicy::FailClosed {
                     Self::store_unavailable(res, ctrl);
@@ -552,7 +554,7 @@ where
                 self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
             res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
         } else if self.save_unchanged || ttl_renewed_existing || session.data_changed() {
-            let active_id = session.id().to_owned();
+            let active_id = session.id();
             let passive_renewal_only = !is_new
                 && !session.data_changed()
                 && replaced_sessions.is_empty()
@@ -601,7 +603,7 @@ where
                 .destroy_replaced_loaded(
                     replaced_sessions,
                     loaded_id.as_deref(),
-                    Some(session.id()),
+                    Some(&session.id()),
                     res,
                     ctrl,
                 )
@@ -717,6 +719,9 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) -> bool {
+        if !self.store.capabilities().server_side_revocation {
+            return true;
+        }
         let Some(loaded_id) = loaded_id else {
             return true;
         };
@@ -879,6 +884,10 @@ mod tests {
     }
 
     impl SessionStore for FailingStore {
+        fn capabilities(&self) -> saysion::StoreCapabilities {
+            self.inner.capabilities()
+        }
+
         async fn load_session(&self, value: String) -> saysion::Result<Option<Session>> {
             if self.operation == "load" {
                 return Err(saysion::SessionError::backend(std::io::Error::other(
@@ -1372,6 +1381,46 @@ mod tests {
 
     // Tests for session with destroyed state
     #[tokio::test]
+    async fn cookie_store_logout_removes_the_cookie_without_server_side_deletion() {
+        #[handler]
+        async fn logout(depot: &mut Depot, res: &mut Response) {
+            let session = depot.session_mut().unwrap();
+            assert_eq!(session.get::<String>("user").as_deref(), Some("alice"));
+            session.destroy();
+            res.render("logged out");
+        }
+
+        let store = CookieStore::new();
+        let mut session = Session::new();
+        session.insert("user", "alice").unwrap();
+        let value = store.store_session(session).await.unwrap().unwrap();
+        let handler = SessionHandler::builder(store, &[42; 64])
+            .cookie_path("/app")
+            .build()
+            .unwrap();
+        let cookie = handler.build_cookie(false, value);
+        let service = Service::new(Router::with_path("app").hoop(handler).get(logout));
+        let mut response = TestClient::get("http://localhost/app")
+            .add_header(
+                COOKIE,
+                format!("{}={}", cookie.name(), cookie.value()),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.take_string().await.unwrap(), "logged out");
+        let removal = response
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(removal.contains("Max-Age=0"));
+        assert!(removal.contains("Path=/app"));
+    }
+
+    #[tokio::test]
     async fn test_session_destroy() {
         #[handler]
         pub async fn destroy_session(depot: &mut Depot, res: &mut Response) {
@@ -1521,7 +1570,7 @@ mod tests {
             .unwrap();
         let mut existing = Session::new();
         existing.expire_in(Duration::from_secs(60));
-        let old_expiry = existing.expiry().copied();
+        let old_expiry = existing.expiry();
         let id = store.store_session(existing).await.unwrap().unwrap();
         let signed = handler.build_cookie(false, id.clone());
         let service = Service::new(Router::with_path("{*path}").hoop(handler).get(visit));
@@ -1554,7 +1603,7 @@ mod tests {
         assert!(!res.headers().contains_key(SET_COOKIE));
         assert_eq!(store.count().await, 3);
         let renewed = store.load_session(id).await.unwrap().unwrap();
-        assert!(renewed.expiry().copied() > old_expiry);
+        assert!(renewed.expiry() > old_expiry);
     }
 
     // Tests for session data persistence
