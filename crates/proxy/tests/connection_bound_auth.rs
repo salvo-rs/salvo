@@ -67,11 +67,12 @@ async fn check_transport(client: impl Client + Clone) {
         );
     }
     let mut upgrade = request();
-    let headers = upgrade.headers_mut();
+    let mut headers = upgrade.headers_mut();
     headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer example"));
     headers.append(AUTHORIZATION, HeaderValue::from_static("Negotiate token"));
     headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    drop(headers);
     assert_eq!(
         service.handle(upgrade).await.status_code,
         Some(StatusCode::BAD_REQUEST)

@@ -315,6 +315,33 @@ impl Default for Request {
     }
 }
 
+// Compare only headers with a live derived cache. Unrelated changes must
+// preserve middleware edits to cookies and non-replayable multipart forms.
+struct HeaderEdit<'a> {
+    request: &'a mut Request,
+    before: HeaderMap,
+}
+
+impl std::ops::Deref for HeaderEdit<'_> {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &HeaderMap {
+        &self.request.headers
+    }
+}
+
+impl std::ops::DerefMut for HeaderEdit<'_> {
+    fn deref_mut(&mut self) -> &mut HeaderMap {
+        &mut self.request.headers
+    }
+}
+
+impl Drop for HeaderEdit<'_> {
+    fn drop(&mut self) {
+        self.request.refresh_header_caches(&self.before);
+    }
+}
+
 impl Request {
     /// Creates a new blank `Request`
     #[inline]
@@ -502,16 +529,9 @@ impl Request {
         if !body.is_none() {
             self.clear_body_cache();
             self.body_failure = None;
-        } else if self.form_data.get().is_some()
-            && self.headers.get_all(CONTENT_TYPE) != headers.get_all(CONTENT_TYPE)
-            && !same_form_content_type(&self.headers, &headers)
-        {
-            self.form_data = tokio::sync::OnceCell::new();
         }
-        #[cfg(feature = "cookie")]
-        if self.headers.get_all(http::header::COOKIE) != headers.get_all(http::header::COOKIE) {
-            self.cookies = OnceLock::new();
-        }
+        let before = std::mem::replace(&mut self.headers, headers);
+        self.refresh_header_caches(&before);
         self.method = method;
         self.uri = uri;
         #[cfg(feature = "fix-http1-request-uri")]
@@ -520,7 +540,6 @@ impl Request {
             self.pending_http1_host = None;
         }
         self.version = version;
-        self.headers = headers;
         self.extensions = extensions;
         self.body = body;
     }
@@ -571,8 +590,7 @@ impl Request {
 
     /// Returns a mutable reference to the associated URI.
     ///
-    /// **Note**: If you use this mutable reference to change the URI, you should change the
-    /// `params` and `queries` manually.
+    /// This resets cached queries. Route parameters are unchanged.
     ///
     /// # Examples
     ///
@@ -584,6 +602,11 @@ impl Request {
     /// ```
     #[inline]
     pub fn uri_mut(&mut self) -> &mut Uri {
+        self.queries.take();
+        self.resolve_pending_uri()
+    }
+
+    fn resolve_pending_uri(&mut self) -> &mut Uri {
         #[cfg(feature = "fix-http1-request-uri")]
         if self.pending_http1_host.is_some() {
             let resolved = self.uri().clone();
@@ -701,7 +724,7 @@ impl Request {
         #[cfg(feature = "fix-http1-request-uri")]
         if self.pending_http1_host.is_some() {
             // Resolve the URI with the connection scheme before allowing it to change.
-            let _ = self.uri_mut();
+            let _ = self.resolve_pending_uri();
         }
         self.has_explicit_scheme = true;
         &mut self.scheme
@@ -773,7 +796,8 @@ impl Request {
         &self.headers
     }
 
-    /// Returns a mutable reference to the associated header field map.
+    /// Returns a guard for editing request headers. Dropping the guard invalidates
+    /// parsed cookies and form data if their input headers changed.
     ///
     /// # Examples
     ///
@@ -786,8 +810,38 @@ impl Request {
     /// assert!(!req.headers().is_empty());
     /// ```
     #[inline]
-    pub fn headers_mut(&mut self) -> &mut HeaderMap<HeaderValue> {
-        &mut self.headers
+    pub fn headers_mut(&mut self) -> impl std::ops::DerefMut<Target = HeaderMap> + '_ {
+        let mut before = HeaderMap::new();
+        if self.form_data.get().is_some() {
+            for value in self.headers.get_all(CONTENT_TYPE) {
+                before.append(CONTENT_TYPE, value.clone());
+            }
+        }
+        #[cfg(feature = "cookie")]
+        if self.cookies.get().is_some() {
+            for value in self.headers.get_all(http::header::COOKIE) {
+                before.append(http::header::COOKIE, value.clone());
+            }
+        }
+        HeaderEdit {
+            request: self,
+            before,
+        }
+    }
+
+    fn refresh_header_caches(&mut self, before: &HeaderMap) {
+        if self.form_data.get().is_some()
+            && self.headers.get_all(CONTENT_TYPE) != before.get_all(CONTENT_TYPE)
+            && !same_form_content_type(&self.headers, before)
+        {
+            self.form_data.take();
+        }
+        #[cfg(feature = "cookie")]
+        if self.cookies.get().is_some()
+            && self.headers.get_all(http::header::COOKIE) != before.get_all(http::header::COOKIE)
+        {
+            self.cookies.take();
+        }
     }
 
     /// Get header with supplied name and try to parse to a 'T'.
@@ -835,9 +889,9 @@ impl Request {
             .try_into()
             .map_err(|_| Error::Other("invalid header value".into()))?;
         if overwrite {
-            self.headers.insert(name, value);
+            self.headers_mut().insert(name, value);
         } else {
-            self.headers.append(name, value);
+            self.headers_mut().append(name, value);
         }
         Ok(self)
     }
@@ -2135,6 +2189,58 @@ mod tests {
         assert_eq!(request.cookie("__Host-session").unwrap().value(), "victim");
         assert_eq!(request.cookie("__%48ost-session").unwrap().value(), "other");
         assert_eq!(request.cookie("value").unwrap().value(), "a+b");
+    }
+
+    #[test]
+    fn direct_uri_edits_refresh_queries() {
+        let mut req = TestClient::get("http://localhost/?key=old").build();
+        assert_eq!(req.query::<String>("key").as_deref(), Some("old"));
+        *req.uri_mut() = "/?key=new".parse().unwrap();
+        assert_eq!(req.query::<String>("key").as_deref(), Some("new"));
+        *req.uri_mut() = "/".parse().unwrap();
+        assert!(req.query::<String>("key").is_none());
+    }
+
+    #[cfg(feature = "cookie")]
+    #[test]
+    fn direct_header_edits_refresh_only_affected_cookies() {
+        let mut req = TestClient::get("http://localhost/")
+            .add_header("cookie", "a=old", true)
+            .build();
+        assert_eq!(req.cookie("a").unwrap().value(), "old");
+        req.cookies_mut().add(Cookie::new("local", "edit"));
+        req.add_header("x-other", "value", true).unwrap();
+        assert_eq!(req.cookie("local").unwrap().value(), "edit");
+        req.add_header("cookie", "a=new", true).unwrap();
+        assert_eq!(req.cookie("a").unwrap().value(), "new");
+        req.add_header("cookie", "b=second", false).unwrap();
+        assert_eq!(req.cookie("b").unwrap().value(), "second");
+        req.headers_mut().remove("cookie");
+        assert!(req.cookies().iter().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_header_edits_invalidate_forms_when_parsing_changes() {
+        let mut req = TestClient::post("http://localhost/")
+            .raw_form("k=v")
+            .build();
+        assert!(req.form_data().await.is_ok());
+        req.add_header(
+            "content-type",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            true,
+        )
+        .unwrap();
+        assert!(req.form_data.get().is_some());
+        req.headers_mut()
+            .insert("content-type", "text/plain".parse().unwrap());
+        assert!(matches!(
+            req.form_data().await,
+            Err(ParseError::NotFormData)
+        ));
+        req.add_header("content-type", "application/x-www-form-urlencoded", true)
+            .unwrap();
+        assert_eq!(req.form_data().await.unwrap().fields.get("k").unwrap(), "v");
     }
 
     #[cfg(feature = "cookie")]

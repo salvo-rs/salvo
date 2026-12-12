@@ -203,8 +203,8 @@ mod tests {
     #[test]
     fn test_guess_accept_mime() {
         let mut req = Request::default();
-        let headers = req.headers_mut();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/javascript"));
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("application/javascript"));
         let mime = guess_accept_mime(&req, None);
         assert_eq!(mime, "application/javascript".parse::<Mime>().unwrap());
     }
