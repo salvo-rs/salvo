@@ -80,9 +80,6 @@ use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait
 pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionStore};
 use sha2::Sha256;
 
-/// Key for store data in depot.
-pub const SESSION_KEY: &str = "::salvo::session";
-const REPLACED_SESSIONS_KEY: &str = "::salvo::session::replaced";
 const BASE64_DIGEST_LEN: usize = 44;
 const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
 const MAX_SIGNATURE_CHECKS: usize = 32;
@@ -115,35 +112,78 @@ pub trait SessionDepotExt {
     fn session_mut(&mut self) -> Option<&mut Session>;
 }
 
-impl SessionDepotExt for Depot {
-    #[inline]
-    fn set_session(&mut self, session: Session) -> &mut Self {
-        if let Some(previous) = self.take_session()
-            && previous.id() != session.id()
+#[derive(Default)]
+struct SessionState {
+    current: Option<Session>,
+    loaded_id: Option<String>,
+    // Only the identity loaded from the backend can need cleanup. Intermediate
+    // replacements have never been persisted by this middleware.
+    replaced: Option<Session>,
+}
+
+enum SessionAction {
+    Keep,
+    Destroy(Session),
+    Save(Session),
+    Touch(Session),
+}
+
+impl SessionState {
+    fn replace(&mut self, session: Session) {
+        if let Some(previous) = self.current.replace(session)
+            && self.loaded_id.as_deref() == Some(previous.id().as_str())
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| s.id() != previous.id())
         {
-            match self.get_mut::<Vec<Session>>(REPLACED_SESSIONS_KEY) {
-                Ok(replaced) => replaced.push(previous),
-                Err(_) => {
-                    self.insert(REPLACED_SESSIONS_KEY, vec![previous]);
-                }
-            }
+            self.replaced = Some(previous);
         }
-        self.insert(SESSION_KEY, session);
+    }
+
+    fn finish(self, save_unchanged: bool) -> (SessionAction, Option<Session>) {
+        let Some(session) = self.current else {
+            return (SessionAction::Keep, self.replaced);
+        };
+        let original = self.loaded_id.as_deref() == Some(session.id().as_str());
+        let action = if session.is_destroyed() {
+            SessionAction::Destroy(session)
+        } else if session.data_changed() {
+            SessionAction::Save(session)
+        } else if !save_unchanged {
+            SessionAction::Keep
+        } else if original && self.replaced.is_none() {
+            SessionAction::Touch(session)
+        } else {
+            SessionAction::Save(session)
+        };
+        (action, self.replaced.filter(|_| !original))
+    }
+}
+
+impl SessionDepotExt for Depot {
+    fn set_session(&mut self, session: Session) -> &mut Self {
+        if let Ok(state) = self.get_typed_mut::<SessionState>() {
+            state.replace(session);
+        } else {
+            self.insert_typed(SessionState {
+                current: Some(session),
+                ..Default::default()
+            });
+        }
         self
     }
-    #[inline]
+
     fn take_session(&mut self) -> Option<Session> {
-        self.remove(SESSION_KEY)
-            .and_then(|v| v.downcast::<Session>().ok())
-            .map(|v| *v)
+        self.get_typed_mut::<SessionState>().ok()?.current.take()
     }
-    #[inline]
+
     fn session(&self) -> Option<&Session> {
-        self.get(SESSION_KEY).ok()
+        self.get_typed::<SessionState>().ok()?.current.as_ref()
     }
-    #[inline]
+
     fn session_mut(&mut self) -> Option<&mut Session> {
-        self.get_mut(SESSION_KEY).ok()
+        self.get_typed_mut::<SessionState>().ok()?.current.as_mut()
     }
 }
 
@@ -485,7 +525,6 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        depot.remove(REPLACED_SESSIONS_KEY);
         let loaded = match self.load_from_request(req).await {
             Ok(session) => session,
             Err(error) => {
@@ -509,105 +548,69 @@ where
             session.reset_data_changed();
         }
 
-        depot.insert(SESSION_KEY, session);
+        depot.insert_typed(SessionState {
+            current: Some(session),
+            loaded_id,
+            replaced: None,
+        });
 
         ctrl.call_next(req, depot, res).await;
         if ctrl.is_ceased() {
             return;
         }
 
-        let replaced_sessions = depot
-            .remove(REPLACED_SESSIONS_KEY)
-            .and_then(|v| v.downcast::<Vec<Session>>().ok())
-            .map(|v| *v)
-            .unwrap_or_default();
-        let Some(session) = depot.take_session() else {
-            let _ = self
-                .destroy_replaced_loaded(replaced_sessions, loaded_id.as_deref(), None, res, ctrl)
-                .await;
+        let Ok(state) = depot.remove_typed::<SessionState>() else {
             return;
         };
-        if session.is_destroyed() {
-            let destroyed_id = session.id();
-            if self.store.capabilities().server_side_revocation
-                && let Err(e) = self.store.destroy_session(session).await
-            {
-                tracing::error!(error = ?e, "unable to destroy session");
+        let (action, replaced) = state.finish(self.save_unchanged || ttl_renewed_existing);
+        let secure =
+            || self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
+        let destroy = matches!(action, SessionAction::Destroy(_));
+        let passive = matches!(action, SessionAction::Touch(_));
+        let result = match action {
+            SessionAction::Keep => Ok(None),
+            SessionAction::Destroy(_) if !self.store.capabilities().server_side_revocation => {
+                Ok(None)
+            }
+            SessionAction::Destroy(session) => {
+                self.store.destroy_session(session).await.map(|_| None)
+            }
+            SessionAction::Save(session) => self.store.store_session(session).await,
+            SessionAction::Touch(session) => self.store.touch_session(session).await,
+        };
+        let cookie_value = match result {
+            Ok(value) => value,
+            Err(e) if passive && e.is_conflict() => {
+                tracing::debug!(error = ?e, "skipping passive renewal of concurrently removed or rotated session");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = ?e, "session persistence failed");
                 if self.store_error_policy == StoreErrorPolicy::FailClosed {
                     Self::store_unavailable(res, ctrl);
                     return;
                 }
+                if !destroy {
+                    return;
+                }
+                None
             }
-            if !self
-                .destroy_replaced_loaded(
-                    replaced_sessions,
-                    loaded_id.as_deref(),
-                    Some(destroyed_id.as_str()),
-                    res,
-                    ctrl,
-                )
-                .await
-            {
+        };
+        // Never invalidate the previous identity before a replacement is saved.
+        if let Some(previous) = replaced
+            && self.store.capabilities().server_side_revocation
+            && let Err(e) = self.store.destroy_session(previous).await
+        {
+            tracing::error!(error = ?e, "unable to destroy replaced session");
+            if self.store_error_policy == StoreErrorPolicy::FailClosed {
+                Self::store_unavailable(res, ctrl);
                 return;
             }
-            let secure_cookie =
-                self.same_site_policy == SameSite::None || self.secure_cookie_policy.is_secure(req);
-            res.remove_cookie_with(self.build_removal_cookie(secure_cookie));
-        } else if self.save_unchanged || ttl_renewed_existing || session.data_changed() {
-            let active_id = session.id();
-            let passive_renewal_only = !is_new
-                && !session.data_changed()
-                && replaced_sessions.is_empty()
-                && loaded_id.as_deref() == Some(active_id.as_str());
-            let saved = if passive_renewal_only {
-                self.store.touch_session(session).await
-            } else {
-                self.store.store_session(session).await
-            };
-            match saved {
-                Ok(cookie_value) => {
-                    if !self
-                        .destroy_replaced_loaded(
-                            replaced_sessions,
-                            loaded_id.as_deref(),
-                            Some(active_id.as_str()),
-                            res,
-                            ctrl,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    if let Some(cookie_value) = cookie_value {
-                        let secure_cookie = self.same_site_policy == SameSite::None
-                            || self.secure_cookie_policy.is_secure(req);
-                        let cookie = self.build_cookie(secure_cookie, cookie_value);
-                        res.add_cookie(cookie);
-                    }
-                }
-                Err(e) if passive_renewal_only && e.is_conflict() => {
-                    tracing::debug!(
-                        error = ?e,
-                        "skipping passive renewal of concurrently removed or rotated session"
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(error = ?e, "store session error");
-                    if self.store_error_policy == StoreErrorPolicy::FailClosed {
-                        Self::store_unavailable(res, ctrl);
-                    }
-                }
-            }
-        } else {
-            let _ = self
-                .destroy_replaced_loaded(
-                    replaced_sessions,
-                    loaded_id.as_deref(),
-                    Some(&session.id()),
-                    res,
-                    ctrl,
-                )
-                .await;
+        }
+        if destroy {
+            res.remove_cookie_with(self.build_removal_cookie(secure()));
+        } else if let Some(value) = cookie_value {
+            res.add_cookie(self.build_cookie(secure(), value));
         }
     }
 }
@@ -709,38 +712,6 @@ where
             }
         }
         Ok(None)
-    }
-
-    async fn destroy_replaced_loaded(
-        &self,
-        replaced_sessions: Vec<Session>,
-        loaded_id: Option<&str>,
-        exclude_id: Option<&str>,
-        res: &mut Response,
-        ctrl: &mut FlowCtrl,
-    ) -> bool {
-        if !self.store.capabilities().server_side_revocation {
-            return true;
-        }
-        let Some(loaded_id) = loaded_id else {
-            return true;
-        };
-        if exclude_id == Some(loaded_id) {
-            return true;
-        }
-        for replaced in replaced_sessions {
-            if replaced.id() == loaded_id {
-                if let Err(e) = self.store.destroy_session(replaced).await {
-                    tracing::error!(error = ?e, "unable to destroy replaced session");
-                    if self.store_error_policy == StoreErrorPolicy::FailClosed {
-                        Self::store_unavailable(res, ctrl);
-                        return false;
-                    }
-                }
-                break;
-            }
-        }
-        true
     }
 
     fn store_unavailable(res: &mut Response, ctrl: &mut FlowCtrl) {
@@ -1379,7 +1350,6 @@ mod tests {
         }
     }
 
-    // Tests for session with destroyed state
     #[tokio::test]
     async fn cookie_store_logout_removes_the_cookie_without_server_side_deletion() {
         #[handler]
@@ -1420,6 +1390,7 @@ mod tests {
         assert!(removal.contains("Path=/app"));
     }
 
+    // Tests for session with destroyed state
     #[tokio::test]
     async fn test_session_destroy() {
         #[handler]
@@ -1654,10 +1625,24 @@ mod tests {
         assert_eq!(response.take_string().await.unwrap(), "1");
     }
 
-    // Test for SESSION_KEY constant
     #[test]
-    fn test_session_key_constant() {
-        assert_eq!(SESSION_KEY, "::salvo::session");
+    fn taking_a_replacement_preserves_only_the_loaded_cleanup_target() {
+        let loaded = Session::new();
+        let id = loaded.id();
+        let mut depot = Depot::new();
+        depot.insert_typed(SessionState {
+            loaded_id: Some(id.clone()),
+            current: Some(loaded),
+            replaced: None,
+        });
+        depot
+            .set_session(Session::new())
+            .set_session(Session::new());
+        assert!(depot.take_session().is_some());
+        let state = depot.remove_typed::<SessionState>().ok().unwrap();
+        let (action, cleanup) = state.finish(true);
+        assert!(matches!(action, SessionAction::Keep));
+        assert_eq!(cleanup.unwrap().id(), id);
     }
 
     // Test for BASE64_DIGEST_LEN constant
@@ -1743,6 +1728,7 @@ mod tests {
         async fn rotate_on_login(depot: &mut Depot) -> &'static str {
             let mut fresh = Session::new();
             fresh.insert("user", "bob").unwrap();
+            depot.set_session(Session::new());
             depot.set_session(fresh);
             "logged-in"
         }

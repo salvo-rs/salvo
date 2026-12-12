@@ -12,9 +12,7 @@ use bytes::Bytes;
 #[cfg(feature = "cookie")]
 use cookie::{Cookie, CookieJar};
 use http::Extensions;
-use http::header::{
-    ACCEPT, AsHeaderName, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, IntoHeaderName,
-};
+use http::header::{ACCEPT, AsHeaderName, CONTENT_TYPE, HeaderMap, HeaderValue, IntoHeaderName};
 use http::method::Method;
 pub use http::request::Parts;
 use http::uri::{Scheme, Uri};
@@ -35,6 +33,15 @@ use crate::serde::{
     from_request, from_str_map, from_str_multi_map, from_str_multi_val, from_str_val,
 };
 use crate::{Depot, Error, FlowCtrl, Handler, async_trait};
+
+// The CONNECT stream and its connection must move together through middleware.
+#[cfg(feature = "quinn")]
+pub(crate) struct PendingWebTransport {
+    pub(crate) conn:
+        std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>,
+    pub(crate) stream:
+        salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
+}
 
 #[cfg(feature = "matched-path")]
 #[derive(Clone, Default)]
@@ -151,8 +158,7 @@ pub fn set_global_secure_max_size(size: usize) {
 /// request based on its `Content-Length` by itself.
 ///
 /// Install it before any middleware or handler that reads the body. Cached raw
-/// payloads are still checked against `max_size`, while already-parsed form data
-/// remains cached unless invalidated via [`Request::limit_body`]. Code that reads
+/// payloads and parsed forms are checked against `max_size`. Code that reads
 /// [`Request::body_mut`] directly bypasses this helper-level limit; middleware
 /// that must also bound direct streaming reads can call [`Request::limit_body`].
 ///
@@ -457,6 +463,11 @@ impl Request {
             *extensions = std::mem::take(&mut self.extensions);
         }
 
+        // An adapter that takes a live stream and returns None has consumed it.
+        // A pass-through of an already parsed body preserves its existing state.
+        if !self.body.is_none() {
+            self.body_failure = Some(BodyReadFailure::Consumed);
+        }
         std::mem::take(&mut self.body)
             .try_into()
             .map_err(crate::Error::other)
@@ -851,7 +862,7 @@ impl Request {
     /// An earlier body read failure remains until a new body is installed.
     #[inline]
     pub fn body_mut(&mut self) -> &mut ReqBody {
-        self.clear_body_cache();
+        self.discard_body();
         &mut self.body
     }
 
@@ -866,12 +877,22 @@ impl Request {
     /// clear an earlier failure when no replacement stream was installed.
     #[inline]
     pub fn replace_body(&mut self, body: ReqBody) -> ReqBody {
-        let old_body = std::mem::replace(&mut self.body, body);
-        self.clear_body_cache();
-        if !self.body.is_none() || !old_body.is_none() {
+        self.discard_body();
+        if !body.is_none() {
             self.body_failure = None;
         }
-        old_body
+        std::mem::replace(&mut self.body, body)
+    }
+
+    fn discard_body(&mut self) {
+        if !self.body.is_none() {
+            self.body_failure = Some(BodyReadFailure::Consumed);
+        } else if self.payload.get().is_some() || self.form_data.get().is_some() {
+            // Retain earlier errors, particularly TooLarge, if an accessor
+            // invalidates a replayable payload after a failed form parse.
+            self.body_failure.get_or_insert(BodyReadFailure::Consumed);
+        }
+        self.clear_body_cache();
     }
 
     #[inline]
@@ -898,12 +919,7 @@ impl Request {
     /// manage their own internal body consumption while building fresh cache entries.
     #[inline]
     pub fn take_body(&mut self) -> ReqBody {
-        let old_body = std::mem::replace(&mut self.body, ReqBody::None);
-        self.clear_body_cache();
-        if !old_body.is_none() {
-            self.body_failure = None;
-        }
-        old_body
+        self.replace_body(ReqBody::None)
     }
 
     /// Takes the body for forwarding, reusing bytes cached by [`payload()`](Self::payload).
@@ -911,8 +927,8 @@ impl Request {
     /// Unread bodies remain streams. This clears the body caches, just like
     /// [`take_body()`](Self::take_body). If the stream was consumed without
     /// retaining raw bytes (for example by parsing multipart form data),
-    /// forwarding fails when the parsing helper consumed the stream or framing
-    /// headers indicate a missing body. URL-encoded forms retain their raw bytes;
+    /// forwarding fails regardless of the framing headers. URL-encoded forms
+    /// retain their raw bytes;
     /// call `payload()` before parsing a multipart form to retain its bytes
     /// for forwarding. A deliberately empty replacement should use
     /// `ReqBody::from("")` rather than `ReqBody::None`.
@@ -921,18 +937,10 @@ impl Request {
     pub fn take_body_for_forwarding(&mut self) -> crate::Result<ReqBody> {
         if self.body.is_none() {
             if let Some(bytes) = self.payload.get().cloned() {
-                self.clear_body_cache();
+                self.discard_body();
                 return Ok(ReqBody::Once(bytes));
             }
-            if self.body_failure.is_some()
-                || self.form_data.get().is_some()
-                || self.headers.contains_key(http::header::TRANSFER_ENCODING)
-                || self
-                    .headers
-                    .get_all(CONTENT_LENGTH)
-                    .iter()
-                    .any(|value| value != "0")
-            {
+            if self.body_failure.is_some() {
                 return Err(crate::Error::other(
                     "request body was consumed without a cached payload",
                 ));
@@ -1038,6 +1046,10 @@ impl Request {
             .payload
             .get()
             .is_some_and(|cached| cached.len() > max_size)
+            || self
+                .form_data
+                .get()
+                .is_some_and(|form| form.input_bytes > max_size)
         {
             self.clear_body_cache();
             self.body_failure = Some(BodyReadFailure::TooLarge);
@@ -1063,11 +1075,10 @@ impl Request {
         self.secure_max_size.unwrap_or_else(global_secure_max_size)
     }
 
-    /// Sets multipart part and file count limits for the first form parse.
+    /// Sets multipart part and file count limits for every form access.
     ///
-    /// Defaults to 128 total parts and 32 file parts. Set this before any call
-    /// that parses form data; an already parsed form remains cached. Count
-    /// limits also apply when parsing a previously cached raw payload.
+    /// Defaults to 128 total parts and 32 file parts. Set limits before parsing
+    /// to also bound resource consumption during the initial read.
     /// Use [`FormLimits`] as middleware to configure a route subtree.
     pub fn set_form_limits(&mut self, limits: FormLimits) {
         self.form_limits = limits;
@@ -1101,58 +1112,28 @@ impl Request {
         pub async fn web_transport_mut(&mut self) -> Result<&mut crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>, crate::Error> {
             type Session = crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>;
 
-            if self.is_wt_connect() {
-                if self.extensions.get::<Arc<Session>>().is_none() {
-                    let upgrade = salvo_http3::webtransport::server::ConnectRequest::new(
-                        self.method(),
-                        self.extensions().get(),
-                    )?;
-                    let conn = self.extensions.remove::<Arc<std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>>>();
-                    let stream = self.extensions.remove::<Arc<salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>>>();
-                    match (conn, stream) {
-                        (Some(conn), Some(stream)) => {
-                            if let Some(conn) = Arc::into_inner(conn) {
-                                if let Ok(conn) = conn.into_inner() {
-                                    if let Some(stream) = Arc::into_inner(stream) {
-                                        let session = crate::proto::WebTransportSession::accept(upgrade, stream, conn).await?;
-                                        self.extensions.insert(Arc::new(session));
-                                        if let Some(session) = self.extensions.get_mut::<Arc<Session>>() {
-                                            if let Some(session) = Arc::get_mut(session) {
-                                                Ok(session)
-                                            } else {
-                                                Err(crate::Error::Other("web transport session should not used twice".into()))
-                                            }
-                                        } else {
-                                            Err(crate::Error::Other("web transport session not found in request extension".into()))
-                                        }
-                                    } else {
-                                        Err(crate::Error::Other("web transport stream should not used twice".into()))
-                                    }
-                                } else {
-                                    Err(crate::Error::Other("invalid web transport".into()))
-                                }
-                            } else {
-                                Err(crate::Error::Other("quinn connection should not used twice".into()))
-                            }
-                        }
-                        (Some(conn), None) => {
-                            self.extensions_mut().insert(Arc::new(conn));
-                            Err(crate::Error::Other("invalid web transport without stream".into()))
-                        }
-                        (None, Some(stream)) => {
-                            self.extensions_mut().insert(Arc::new(stream));
-                            Err(crate::Error::Other("invalid web transport without connection".into()))
-                        }
-                        (None, None) => Err(crate::Error::Other("invalid web transport without connection and stream".into())),
-                    }
-                } else if let Some(session) = self.extensions.get_mut::<Arc<Session>>() {
-                    Arc::get_mut(session).ok_or_else(|| crate::Error::Other("web transport session should not used twice".into()))
-                } else {
-                    Err(crate::Error::Other("invalid web transport".into()))
-                }
-            } else {
-                Err(crate::Error::Other("no web transport".into()))
+            if !self.is_wt_connect() {
+                return Err(crate::Error::Other("no web transport".into()));
             }
+            if self.extensions.get::<Arc<Session>>().is_none() {
+                let upgrade = salvo_http3::webtransport::server::ConnectRequest::new(
+                    self.method(),
+                    self.extensions().get(),
+                )?;
+                let pending = self.extensions.remove::<Arc<PendingWebTransport>>()
+                    .ok_or_else(|| crate::Error::Other("missing WebTransport upgrade".into()))?;
+                let pending = Arc::try_unwrap(pending).map_err(|pending| {
+                    self.extensions.insert(pending);
+                    crate::Error::Other("WebTransport upgrade is still shared".into())
+                })?;
+                let conn = pending.conn.into_inner()
+                    .map_err(|_| crate::Error::Other("invalid WebTransport connection".into()))?;
+                let session = Session::accept(upgrade, pending.stream, conn).await?;
+                self.extensions.insert(Arc::new(session));
+            }
+            self.extensions.get_mut::<Arc<Session>>()
+                .and_then(Arc::get_mut)
+                .ok_or_else(|| crate::Error::Other("WebTransport session is still shared".into()))
         }
     }
 
@@ -1580,8 +1561,7 @@ impl Request {
     /// # Caching Behavior
     ///
     /// The payload is cached after the first successful read. Once cached, the
-    /// `max_size` parameter is ignored on subsequent calls since the data is
-    /// already in memory.
+    /// `max_size` parameter is checked on every call.
     ///
     /// # Examples
     ///
@@ -1695,9 +1675,8 @@ impl Request {
     ///
     /// # Caching Behavior
     ///
-    /// The form data is cached after the first successful parse. Once cached, the
-    /// `max_size` parameter is ignored on subsequent calls since the data is
-    /// already in memory.
+    /// Cached forms are checked against the current byte and multipart count limits.
+    /// A stricter lookup leaves the cached data intact for callers with larger limits.
     ///
     /// # Examples
     ///
@@ -1709,16 +1688,28 @@ impl Request {
     #[inline]
     pub async fn form_data_max_size(&mut self, max_size: usize) -> ParseResult<&FormData> {
         let limits = self.form_limits;
-        if self.form_data.get().is_some() {
-            return Ok(self
-                .form_data
-                .get()
-                .expect("form data cache should be initialized"));
-        }
-        if let Some(ctype) = self.content_type() {
-            if is_form_content_type(&ctype) {
-                if ctype.subtype() == mime::WWW_FORM_URLENCODED || self.body.is_none() {
-                    let bytes = self.payload_with_max_size(max_size).await?.to_owned();
+        if let Some(form) = self.form_data.get() {
+            if form.input_bytes > max_size
+                || form.parts > limits.max_parts
+                || form.file_parts > limits.max_files
+            {
+                return Err(ParseError::PayloadTooLarge);
+            }
+        } else {
+            let ctype = self
+                .content_type()
+                .filter(is_form_content_type)
+                .ok_or(ParseError::NotFormData)?;
+            if ctype.subtype() == mime::WWW_FORM_URLENCODED {
+                let form = FormData::from_urlencoded(self.payload_with_max_size(max_size).await?);
+                return self.cache_form_result(Ok(form), true);
+            }
+            #[cfg(not(feature = "multipart"))]
+            return Err(ParseError::InvalidContentType);
+            #[cfg(feature = "multipart")]
+            {
+                if self.body.is_none() {
+                    let bytes = self.payload_with_max_size(max_size).await?.clone();
                     self.body_failure = Some(BodyReadFailure::Consumed);
                     let result = FormData::read(
                         self.headers(),
@@ -1726,22 +1717,21 @@ impl Request {
                         limits,
                     )
                     .await;
-                    self.cache_form_result(result, true)
-                } else {
-                    self.ensure_body_available()?;
-                    self.body_failure = Some(BodyReadFailure::Consumed);
-                    let body = std::mem::replace(&mut self.body, ReqBody::None);
-                    let limited = Limited::new(body, max_size);
-                    let result =
-                        FormData::read(self.headers(), limited.into_data_stream(), limits).await;
-                    self.cache_form_result(result, false)
+                    return self.cache_form_result(result, true);
                 }
-            } else {
-                Err(ParseError::NotFormData)
+                self.ensure_body_available()?;
+                self.body_failure = Some(BodyReadFailure::Consumed);
+                let body = std::mem::replace(&mut self.body, ReqBody::None);
+                let limited = Limited::new(body, max_size);
+                let result =
+                    FormData::read(self.headers(), limited.into_data_stream(), limits).await;
+                return self.cache_form_result(result, false);
             }
-        } else {
-            Err(ParseError::NotFormData)
         }
+        Ok(self
+            .form_data
+            .get()
+            .expect("form data cache should be initialized"))
     }
 
     fn cache_form_result(
@@ -2436,6 +2426,65 @@ Hello World\r\n\
     }
 
     #[tokio::test]
+    async fn cached_urlencoded_forms_observe_current_limits() {
+        let data = "x=1&x=2&empty=";
+        let mut req = TestClient::post("http://localhost/form")
+            .raw_form(data)
+            .build();
+        let form = req.form_data_max_size(data.len()).await.unwrap();
+        assert_eq!(form.fields.get_vec("x").unwrap(), &["1", "2"]);
+        assert_eq!(form.fields.get("empty").unwrap(), "");
+        assert!(matches!(
+            req.form_data_max_size(data.len() - 1).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        req.set_secure_max_size(1);
+        assert!(matches!(
+            req.form_data().await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+        assert!(req.form_data_max_size(data.len()).await.is_ok());
+    }
+
+    #[cfg(feature = "multipart")]
+    #[tokio::test]
+    async fn cached_multipart_forms_count_bytes_and_unnamed_parts() {
+        let data = "--b\r\nContent-Disposition: form-data\r\n\r\na\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nb\r\n--b--\r\n";
+        for keep_payload in [false, true] {
+            let mut req = TestClient::post("http://localhost/form")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(data)
+                .build();
+            if keep_payload {
+                req.payload().await.unwrap();
+            }
+            req.form_data_max_size(data.len()).await.unwrap();
+            assert_eq!(req.payload.get().is_some(), keep_payload);
+            assert!(matches!(
+                req.form_data_max_size(data.len() - 1).await,
+                Err(ParseError::PayloadTooLarge)
+            ));
+            for limits in [
+                FormLimits::new().max_parts(1),
+                FormLimits::new().max_files(0),
+            ] {
+                req.set_form_limits(limits);
+                assert!(matches!(
+                    req.form_data().await,
+                    Err(ParseError::PayloadTooLarge)
+                ));
+            }
+            req.set_form_limits(FormLimits::new().max_parts(2).max_files(1));
+            assert!(req.form_data().await.is_ok());
+            req.limit_body(1);
+            assert!(matches!(
+                req.form_data().await,
+                Err(ParseError::PayloadTooLarge)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn url_encoded_form_keeps_the_original_payload() {
         let mut req = TestClient::post("http://localhost/form")
             .raw_form("field=hello%2Bworld&empty=&field=again")
@@ -2675,9 +2724,36 @@ Hello World\r\n\
 
         let old_body = req.take_body();
         assert!(old_body.is_none());
+        assert!(req.payload().await.is_err());
+        assert!(req.take_body_for_forwarding().is_err());
+    }
 
-        let payload = req.payload().await.unwrap();
-        assert!(payload.is_empty());
+    #[tokio::test]
+    async fn forwarding_tracks_consumption_without_framing_headers() {
+        for cache in [false, true] {
+            let mut req = TestClient::post("http://localhost/").body("data").build();
+            req.headers_mut().clear();
+            if cache {
+                req.payload().await.unwrap();
+            }
+            assert!(!req.take_body_for_forwarding().unwrap().is_none());
+            assert!(req.take_body_for_forwarding().is_err());
+            assert!(req.payload().await.is_err());
+            req.replace_body(ReqBody::from(""));
+            assert!(req.payload().await.unwrap().is_empty());
+            assert!(req.take_body_for_forwarding().is_ok());
+        }
+    }
+
+    #[test]
+    fn discarding_an_adapter_stream_is_not_an_empty_pass_through() {
+        let mut req = TestClient::post("http://localhost/").body("data").build();
+        let adapter = req.strip_to_hyper::<ReqBody>().unwrap();
+        req.merge_hyper(adapter.map(|_| ReqBody::None));
+        assert!(req.take_body_for_forwarding().is_err());
+
+        let mut req = Request::new();
+        assert!(req.take_body_for_forwarding().unwrap().is_none());
     }
 
     #[tokio::test]
