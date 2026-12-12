@@ -96,7 +96,6 @@
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
@@ -438,28 +437,6 @@ pub trait RateStore: Send + Sync + 'static {
         refer: &Self::Guard,
         quota: &<Self::Guard as RateGuard>::Quota,
     ) -> impl Future<Output = Result<RateLimitState<Self::Guard>, Self::Error>> + Send;
-
-    /// Get the guard from the store.
-    ///
-    /// This is a low-level operation. Quota enforcement should use
-    /// [`RateStore::verify_guard`] so verification and update can be atomic.
-    fn load_guard<Q>(
-        &self,
-        key: &Q,
-        refer: &Self::Guard,
-    ) -> impl Future<Output = Result<Self::Guard, Self::Error>> + Send
-    where
-        Self::Key: Borrow<Q>,
-        Q: Hash + Eq + Sync;
-    /// Save the guard from the store.
-    ///
-    /// This is a low-level operation. Quota enforcement should use
-    /// [`RateStore::verify_guard`] so verification and update can be atomic.
-    fn save_guard(
-        &self,
-        key: Self::Key,
-        guard: Self::Guard,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// `RateLimiter` is the main struct to used limit user request.
@@ -636,7 +613,7 @@ mod tests {
 
             async fn get<Q>(&self, key: &Q) -> Result<Self::Quota, Self::Error>
             where
-                String: Borrow<Q>,
+                String: std::borrow::Borrow<Q>,
                 Q: Hash + Eq + Sync,
             {
                 USER_QUOTAS
@@ -716,7 +693,7 @@ mod tests {
 
             async fn get<Q>(&self, key: &Q) -> Result<Self::Quota, Self::Error>
             where
-                String: Borrow<Q>,
+                String: std::borrow::Borrow<Q>,
                 Q: Hash + Eq + Sync,
             {
                 USER_QUOTAS

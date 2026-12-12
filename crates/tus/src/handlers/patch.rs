@@ -377,6 +377,10 @@ mod tests {
             Ok(self.info.clone())
         }
 
+        async fn delete_expired(&self, _: &dyn crate::Locker) -> crate::TusResult<u32> {
+            Ok(0)
+        }
+
         async fn declare_upload_length(
             &self,
             _id: &str,

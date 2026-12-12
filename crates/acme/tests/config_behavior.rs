@@ -39,8 +39,8 @@ impl CertIssuer for LocalIssuer {
         let mut request = CertificateSigningRequestParams::from_der(&csr.to_vec().into()).unwrap();
         let now = time::OffsetDateTime::now_utc();
         if self.expiring_first && call == 0 {
-            request.params.not_before = now - time::Duration::days(2);
-            request.params.not_after = now + time::Duration::hours(12);
+            request.params.not_before = now - time::Duration::days(50);
+            request.params.not_after = now + time::Duration::days(40);
         } else {
             request.params.not_before = now - time::Duration::minutes(1);
             request.params.not_after = now + time::Duration::days(90);
@@ -92,13 +92,28 @@ async fn public_configuration_without_storage_is_local_to_each_listener() {
 }
 
 #[tokio::test]
-async fn configured_absolute_window_renews_and_caches_a_replacement() {
+async fn default_ratio_does_not_renew_with_forty_of_ninety_days_left() {
+    let issuer = LocalIssuer::new(true);
+    let acceptor = TcpListener::new("127.0.0.1:0")
+        .acme()
+        .config(config(issuer.clone()))
+        .check_duration(Duration::from_millis(20))
+        .try_bind()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
+    drop(acceptor);
+}
+
+#[tokio::test]
+async fn configured_ratio_renews_and_caches_a_replacement() {
     let issuer = LocalIssuer::new(true);
     let acceptor = tokio::time::timeout(
         Duration::from_secs(5),
         TcpListener::new("127.0.0.1:0")
             .acme()
-            .config(config(issuer.clone()).before_expired(Duration::from_secs(24 * 60 * 60)))
+            .config(config(issuer.clone()).renewal_window_ratio(0.5))
             .check_duration(Duration::from_millis(20))
             .try_bind(),
     )
@@ -124,12 +139,12 @@ async fn listeners_sharing_storage_recheck_before_forced_renewal() {
     let directory = tempfile::tempdir().unwrap();
     let first = TcpListener::new("127.0.0.1:0")
         .acme()
-        .config(config(issuer.clone()).before_expired(Duration::from_secs(24 * 60 * 60)))
+        .config(config(issuer.clone()).renewal_window_ratio(0.5))
         .cache_path(directory.path())
         .check_duration(Duration::from_millis(20));
     let second = TcpListener::new("127.0.0.1:0")
         .acme()
-        .config(config(issuer.clone()).before_expired(Duration::from_secs(24 * 60 * 60)))
+        .config(config(issuer.clone()).renewal_window_ratio(0.5))
         .cache_path(directory.path())
         .check_duration(Duration::from_millis(20));
     let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {

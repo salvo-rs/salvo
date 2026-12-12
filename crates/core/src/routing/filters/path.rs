@@ -57,13 +57,49 @@ pub trait WispBuilder: Send + Sync {
     fn build(&self, name: String, sign: String, args: Vec<String>) -> Result<WispKind, String>;
 }
 
-type WispBuilderMap = RwLock<HashMap<String, Arc<dyn WispBuilder>>>;
-static WISP_BUILDERS: LazyLock<WispBuilderMap> = LazyLock::new(|| {
-    let mut map: HashMap<String, Arc<dyn WispBuilder>> = HashMap::with_capacity(8);
-    map.insert("num".into(), Arc::new(CharsWispBuilder::builtin(is_num)));
-    map.insert("hex".into(), Arc::new(CharsWispBuilder::builtin(is_hex)));
-    RwLock::new(map)
-});
+/// An isolated set of named rules for parsing path filters.
+///
+/// Each registry starts with the built-in num and hex rules and is independent
+/// of registrations on [PathFilter]. Use [Self::parse] when building routes
+/// and pass the resulting filter to [crate::Router::filter].
+#[derive(Clone)]
+pub struct WispRegistry {
+    builders: HashMap<String, Arc<dyn WispBuilder>>,
+}
+
+impl Debug for WispRegistry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.builders.keys()).finish()
+    }
+}
+
+impl Default for WispRegistry {
+    fn default() -> Self {
+        let mut builders: HashMap<String, Arc<dyn WispBuilder>> = HashMap::with_capacity(8);
+        builders.insert("num".into(), Arc::new(CharsWispBuilder::builtin(is_num)));
+        builders.insert("hex".into(), Arc::new(CharsWispBuilder::builtin(is_hex)));
+        Self { builders }
+    }
+}
+
+impl WispRegistry {
+    /// Register or replace a named rule in this registry only.
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        builder: impl WispBuilder + 'static,
+    ) -> &mut Self {
+        self.builders.insert(name.into(), Arc::new(builder));
+        self
+    }
+
+    /// Parse a filter using only this registry. The returned filter owns its matchers.
+    pub fn parse(&self, pattern: impl Into<String>) -> Result<PathFilter, String> {
+        PathFilter::parse(pattern.into(), Some(self))
+    }
+}
+
+static WISP_BUILDERS: LazyLock<RwLock<WispRegistry>> = LazyLock::new(RwLock::default);
 
 #[inline]
 fn is_num(ch: char) -> bool {
@@ -733,6 +769,9 @@ impl PathWisp for ConstWisp {
 }
 
 struct PathParser {
+    // Build a template only when a parameter differs from its source spelling.
+    template: String,
+    copied: usize,
     offset: usize,
     path: Vec<char>,
 }
@@ -741,6 +780,8 @@ impl PathParser {
     fn new(raw_value: &str) -> Self {
         Self {
             offset: 0,
+            template: String::new(),
+            copied: 0,
             path: raw_value.trim_start_matches('/').chars().collect(),
         }
     }
@@ -889,7 +930,7 @@ impl PathParser {
             }
         }
     }
-    fn scan_wisps(&mut self) -> Result<Vec<WispKind>, String> {
+    fn scan_wisps(&mut self, registry: Option<&WispRegistry>) -> Result<Vec<WispKind>, String> {
         let mut ch = self
             .curr()
             .ok_or_else(|| "current position is out of index when scan part".to_owned())?;
@@ -904,6 +945,7 @@ impl PathParser {
                     wisps.push(ConstWisp(part).into());
                     continue;
                 }
+                let start = self.offset;
                 self.next(true)
                     .ok_or_else(|| "char is needed after <".to_owned())?;
                 let name = self.scan_ident()?;
@@ -914,6 +956,20 @@ impl PathParser {
                 ch = self
                     .curr()
                     .ok_or_else(|| "current position is out of index".to_owned())?;
+                let (_, capture) = crate::routing::split_wild_name(&name);
+                let capture = if capture.is_empty() {
+                    name.as_str()
+                } else {
+                    capture
+                };
+                let rewrite =
+                    capture != name || ch != '}' || self.offset != start + 1 + name.chars().count();
+                if rewrite {
+                    self.template.extend(&self.path[self.copied..start]);
+                    self.template.push('{');
+                    self.template.push_str(capture);
+                    self.template.push('}');
+                }
                 if ch == ':' {
                     // start to scan fn part
                     self.next(false);
@@ -953,13 +1009,12 @@ impl PathParser {
                             self.offset
                         ));
                     };
-                    let builders = WISP_BUILDERS.read();
-                    let builder = builders
-                        .get(&sign)
-                        .ok_or_else(|| {
-                            format!("WISP_BUILDERS does not contains fn part with sign {sign}")
-                        })?
-                        .clone();
+                    // Drop the read guard before a custom builder can register another rule.
+                    let builder = match registry {
+                        Some(registry) => registry.builders.get(&sign).cloned(),
+                        None => WISP_BUILDERS.read().builders.get(&sign).cloned(),
+                    }
+                    .ok_or_else(|| format!("unknown path wisp builder {sign}"))?;
 
                     wisps.push(builder.build(name, sign, args)?);
                 } else if ch == '|' {
@@ -982,6 +1037,9 @@ impl PathParser {
                         ));
                     } else {
                         self.next(false);
+                        if rewrite {
+                            self.copied = self.offset;
+                        }
                     }
                 } else {
                     return Err(format!(
@@ -1008,7 +1066,11 @@ impl PathParser {
         Ok(wisps)
     }
 
+    #[cfg(test)]
     fn parse(&mut self) -> Result<Vec<WispKind>, String> {
+        self.parse_with(None)
+    }
+    fn parse_with(&mut self, registry: Option<&WispRegistry>) -> Result<Vec<WispKind>, String> {
         let mut wisps: Vec<WispKind> = vec![];
         if self.path.is_empty() {
             return Ok(wisps);
@@ -1021,7 +1083,7 @@ impl PathParser {
                     self.offset
                 ));
             }
-            let mut scanned = self.scan_wisps()?;
+            let mut scanned = self.scan_wisps(registry)?;
             if scanned.len() > 1 {
                 #[cfg(feature = "routing-regex")]
                 wisps.push(CombWisp::new(scanned)?.into());
@@ -1139,6 +1201,7 @@ impl PathParser {
 /// `num`/`hex` constraints and whole-segment wildcards remain available. Regex
 /// patterns and mixed segments such as `file-{id}.txt` require `routing-regex`.
 pub struct PathFilter {
+    template: Option<Box<str>>,
     raw_value: String,
     path_wisps: Vec<WispKind>,
     valid: bool,
@@ -1251,26 +1314,39 @@ impl Filter for PathFilter {
         self.detect(state)
     }
     #[inline]
+    fn path_template(&self) -> Option<&str> {
+        self.valid
+            .then(|| self.template.as_deref().unwrap_or(&self.raw_value))
+    }
+
     fn info(&self) -> FilterInfo {
         FilterInfo::Path(self.raw_value.clone())
     }
 }
 impl PathFilter {
     #[inline]
-    fn parse(raw_value: String) -> Result<Self, String> {
+    fn parse(raw_value: String, registry: Option<&WispRegistry>) -> Result<Self, String> {
         if raw_value.is_empty() {
             tracing::warn!("you should not add empty string as path filter");
         } else if raw_value == "/" {
             tracing::warn!("you should not add '/' as path filter");
         }
         let mut parser = PathParser::new(&raw_value);
-        let path_wisps = match parser.parse() {
+        let path_wisps = match parser.parse_with(registry) {
             Ok(path_wisps) => path_wisps,
             Err(e) => {
                 return Err(format!("{e}, raw_value: {raw_value}"));
             }
         };
+        let template = (parser.copied != 0).then(|| {
+            parser.template.extend(&parser.path[parser.copied..]);
+            if raw_value.starts_with('/') {
+                parser.template.insert(0, '/');
+            }
+            parser.template.into_boxed_str()
+        });
         Ok(Self {
+            template,
             raw_value,
             path_wisps,
             valid: true,
@@ -1280,6 +1356,7 @@ impl PathFilter {
     #[inline]
     fn invalid(raw_value: String) -> Self {
         Self {
+            template: None,
             raw_value,
             path_wisps: vec![],
             valid: false,
@@ -1293,7 +1370,7 @@ impl PathFilter {
     #[inline]
     pub fn new(value: impl Into<String>) -> Self {
         let raw_value = value.into();
-        match Self::parse(raw_value.clone()) {
+        match Self::parse(raw_value.clone(), None) {
             Ok(filter) => filter,
             Err(error) => {
                 tracing::error!(error = %error, "invalid path filter pattern");
@@ -1309,7 +1386,7 @@ impl PathFilter {
     /// Returns an error when the path pattern is malformed.
     #[inline]
     pub fn try_new(value: impl Into<String>) -> Result<Self, String> {
-        Self::parse(value.into())
+        Self::parse(value.into(), None)
     }
 
     /// Register new path wisp builder.
@@ -1318,15 +1395,19 @@ impl PathFilter {
     where
         B: WispBuilder + 'static,
     {
-        let mut builders = WISP_BUILDERS.write();
-        builders.insert(name.into(), Arc::new(builder));
+        let name = name.into();
+        // A replaced builder may register another rule from its destructor.
+        let previous = WISP_BUILDERS
+            .write()
+            .builders
+            .insert(name, Arc::new(builder));
+        drop(previous);
     }
     /// Register new path part regex.
     #[inline]
     #[cfg(feature = "routing-regex")]
     pub fn register_wisp_regex(name: impl Into<String>, regex: Regex) {
-        let mut builders = WISP_BUILDERS.write();
-        builders.insert(name.into(), Arc::new(RegexWispBuilder::new(regex)));
+        Self::register_wisp_builder(name, RegexWispBuilder::new(regex));
     }
     /// Detect is that path is match.
     pub fn detect(&self, state: &mut PathState<'_>) -> bool {
@@ -1354,6 +1435,51 @@ impl PathFilter {
 mod tests {
     use super::PathParser;
     use crate::routing::{PathFilter, PathState};
+
+    #[test]
+    fn independent_registries_can_share_a_rule_name() {
+        use super::{CharsWispBuilder, WispRegistry};
+        let mut decimal = WispRegistry::default();
+        let mut hex = WispRegistry::default();
+        decimal.register("custom", CharsWispBuilder::builtin(super::is_num));
+        hex.register("custom", CharsWispBuilder::builtin(super::is_hex));
+        let first = decimal.parse("/{id:custom}").unwrap();
+        let second = hex.parse("/{id:custom}").unwrap();
+        assert!(!first.detect(&mut PathState::from_borrowed_path("/ff")));
+        assert!(second.detect(&mut PathState::from_borrowed_path("/ff")));
+        assert!(WispRegistry::default().parse("/{id:custom}").is_err());
+    }
+
+    #[test]
+    fn builder_can_register_another_rule() {
+        use super::{CharsWispBuilder, WISP_BUILDERS, WispBuilder, WispKind};
+
+        struct Register;
+        impl WispBuilder for Register {
+            fn build(
+                &self,
+                name: String,
+                sign: String,
+                args: Vec<String>,
+            ) -> Result<WispKind, String> {
+                // Fail instead of hanging if a read guard survives into this callback.
+                assert!(
+                    WISP_BUILDERS
+                        .try_write_for(std::time::Duration::from_secs(2))
+                        .is_some()
+                );
+                PathFilter::register_wisp_builder(
+                    "nestedhex",
+                    CharsWispBuilder::builtin(super::is_hex),
+                );
+                CharsWispBuilder::builtin(super::is_num).build(name, sign, args)
+            }
+        }
+
+        PathFilter::register_wisp_builder("registerhex", Register);
+        let filter = PathFilter::try_new("/{id:registerhex}/{value:nestedhex}").unwrap();
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/42/ff")));
+    }
 
     #[cfg(not(feature = "routing-regex"))]
     #[test]
@@ -1830,6 +1956,18 @@ mod tests {
                 "expected error for unclosed regex pattern `{malformed}`"
             );
         }
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn templates_preserve_runtime_capture_names() {
+        use crate::routing::Filter;
+        let filter = PathFilter::try_new(r"/posts/{id|\d{1,3}}/v{revision|\d+}/{**tail}").unwrap();
+        assert_eq!(
+            filter.path_template(),
+            Some("/posts/{id}/v{revision}/{tail}")
+        );
+        assert!(filter.detect(&mut PathState::from_borrowed_path("/posts/42/v3/a/b")));
     }
 
     #[test]

@@ -66,7 +66,7 @@ routing-regex = ["dep:regex"]
 catcher-html = []
 catcher-json = []
 catcher-xml = ["dep:serde-xml-rs"]
-fs = ["dep:chardetng", "dep:content_inspector", "dep:mime-infer"]
+fs = ["dep:chardetng", "dep:content_inspector", "dep:enumflags2", "dep:mime-infer"]
 multipart = ["dep:base64", "dep:multra", "dep:rand", "dep:tempfile"]
 fix-http1-request-uri = ["http1"]
 aws-lc-rs = ["rustls?/aws_lc_rs", "tokio-rustls?/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
@@ -111,7 +111,7 @@ cookie = { workspace = true, features = [
     "signed",
 ], optional = true }
 encoding_rs = { workspace = true, optional = true }
-enumflags2 = { workspace = true }
+enumflags2 = { workspace = true, optional = true }
 eyre = { workspace = true, optional = true }
 form_urlencoded = { workspace = true }
 futures-channel = { workspace = true }

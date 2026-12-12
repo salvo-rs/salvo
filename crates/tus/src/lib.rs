@@ -448,7 +448,7 @@ impl Tus {
     /// returns the number of removed uploads.
     pub async fn delete_expired(&self) -> TusResult<u32> {
         self.store
-            .delete_expired_with_locker(self.options.locker.as_ref())
+            .delete_expired(self.options.locker.as_ref())
             .await
     }
 

@@ -56,6 +56,33 @@ pub use self::tag::Tag;
 pub use self::xml::{Xml, XmlNodeType};
 use crate::routing::{NormNode, OperationSlot};
 
+/// A problem detected while converting an endpoint to OpenAPI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouterDiagnostic {
+    /// Fully joined route path.
+    pub path: String,
+    /// Source handler type, if available.
+    pub handler: Option<&'static str>,
+    /// The reason that the operation or parameter could not be represented.
+    pub issue: RouterIssue,
+}
+
+/// The kind of problem encountered during an OpenAPI router merge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RouterIssue {
+    /// The document version cannot represent this HTTP method.
+    UnsupportedMethod(String),
+    /// Another operation already occupies this HTTP method and path.
+    DuplicateOperation(String),
+    /// The handler can run for any method, which has no OpenAPI equivalent.
+    MissingMethod,
+    /// Neither the operation nor its path item declares the route parameter inline.
+    MissingParameter(String),
+    /// An inline path parameter has no matching template variable.
+    UnknownParameter(String),
+}
+
 static PATH_PARAMETER_NAME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{([^}:]+)").expect("invalid regex"));
 
@@ -668,11 +695,39 @@ impl OpenApi {
 
     /// Consumes the [`OpenApi`] and information from a [`Router`] with base path.
     #[must_use]
-    pub fn merge_router_with_base(mut self, router: &Router, base: impl AsRef<str>) -> Self {
+    pub fn merge_router_with_base(self, router: &Router, base: impl AsRef<str>) -> Self {
+        let (document, diagnostics) = self.merge_router_with_diagnostics(router, base);
+        for diagnostic in diagnostics {
+            tracing::warn!(?diagnostic, "OpenAPI router merge issue");
+        }
+        document
+    }
+
+    /// Merge a router strictly, returning all diagnostics instead of a partial document.
+    ///
+    /// Use [Self::merge_router_with_diagnostics] to allow specific issues.
+    pub fn try_merge_router(self, router: &Router) -> Result<Self, Vec<RouterDiagnostic>> {
+        let (document, diagnostics) = self.merge_router_with_diagnostics(router, "/");
+        if diagnostics.is_empty() {
+            Ok(document)
+        } else {
+            Err(diagnostics)
+        }
+    }
+
+    /// Merge with a base path, returning both the best-effort document and all
+    /// diagnostics, in traversal order. No warnings are logged by this method.
+    #[must_use]
+    pub fn merge_router_with_diagnostics(
+        mut self,
+        router: &Router,
+        base: impl AsRef<str>,
+    ) -> (Self, Vec<RouterDiagnostic>) {
         let mut node = NormNode::new(router, Default::default());
-        self.merge_norm_node(&mut node, base.as_ref());
+        let mut diagnostics = Vec::new();
+        self.merge_norm_node(&mut node, base.as_ref(), &mut diagnostics);
         self.deduplicate_auto_operation_ids();
-        self
+        (self, diagnostics)
     }
 
     fn deduplicate_auto_operation_ids(&mut self) {
@@ -727,7 +782,12 @@ impl OpenApi {
         }
     }
 
-    fn merge_norm_node(&mut self, node: &mut NormNode, base_path: &str) {
+    fn merge_norm_node(
+        &mut self,
+        node: &mut NormNode,
+        base_path: &str,
+        diagnostics: &mut Vec<RouterDiagnostic>,
+    ) {
         fn join_path(a: &str, b: &str) -> String {
             if a.is_empty() {
                 b.to_owned()
@@ -756,6 +816,13 @@ impl OpenApi {
             .collect::<Vec<_>>();
 
         if let Some(creator) = node.handler_creator {
+            let mut report = |issue| {
+                diagnostics.push(RouterDiagnostic {
+                    path: path.clone(),
+                    handler: node.handler_type_name,
+                    issue,
+                })
+            };
             // `query` operations and `additionalOperations` were both added in OpenAPI 3.2.
             // Emitting either into a document that still declares 3.1 would make it invalid,
             // so drop the slot and tell the user how to opt in.
@@ -767,14 +834,7 @@ impl OpenApi {
                 };
                 match requires_3_2 {
                     Some(method) if self.openapi == OpenApiVersion::Version3_1 => {
-                        tracing::warn!(
-                            path,
-                            method,
-                            handler_name = node.handler_type_name,
-                            "HTTP method has no OpenAPI 3.1 representation; skipping in the \
-                             generated document. Call `OpenApi::openapi_version` with \
-                             `OpenApiVersion::Version3_2` to emit it"
-                        );
+                        report(RouterIssue::UnsupportedMethod(method.to_owned()));
                         false
                     }
                     _ => true,
@@ -789,11 +849,13 @@ impl OpenApi {
                     }
                 });
                 if occupied {
-                    tracing::warn!(
-                        "path `{}` already contains operation for method `{:?}`",
-                        path,
-                        slot
-                    );
+                    let method = match &slot {
+                        OperationSlot::Standard(method) => {
+                            format!("{method:?}").to_ascii_uppercase()
+                        }
+                        OperationSlot::Additional(method) => method.clone(),
+                    };
+                    report(RouterIssue::DuplicateOperation(method));
                 } else {
                     let mut operation = creator(&mut self.components);
                     operation.tags.extend(node.metadata.tags.iter().cloned());
@@ -803,36 +865,21 @@ impl OpenApi {
                             .get_or_insert_default()
                             .extend(node.metadata.securities.iter().cloned());
                     }
-                    let not_exist_parameters = operation
-                        .parameters
-                        .iter_inline()
-                        .filter(|p| {
-                            p.parameter_in == ParameterIn::Path
-                                && !path_parameter_names.contains(&p.name)
-                        })
-                        .map(|p| &p.name)
-                        .collect::<Vec<_>>();
-                    if !not_exist_parameters.is_empty() {
-                        tracing::warn!(parameters = ?not_exist_parameters, path, handler_name = node.handler_type_name, "information for not exist parameters");
-                    }
-                    #[cfg(debug_assertions)]
-                    {
-                        let meta_not_exist_parameters = path_parameter_names
-                            .iter()
-                            .filter(|name| {
-                                !name.starts_with('*')
-                                    && !operation.parameters.iter_inline().any(|parameter| {
-                                        parameter.name == **name
-                                            && parameter.parameter_in == ParameterIn::Path
-                                    })
-                            })
-                            .collect::<Vec<_>>();
-
-                        if !meta_not_exist_parameters.is_empty() {
-                            tracing::warn!(parameters = ?meta_not_exist_parameters, path, handler_name = node.handler_type_name, "parameters information not provided");
-                        }
+                    for p in operation.parameters.iter_inline().filter(|p| {
+                        p.parameter_in == ParameterIn::Path
+                            && !path_parameter_names.contains(&p.name)
+                    }) {
+                        report(RouterIssue::UnknownParameter(p.name.clone()));
                     }
                     let path_item = self.paths.entry(path.clone()).or_default();
+                    for name in path_parameter_names {
+                        if !name.starts_with('*')
+                            && !operation.parameters.contains(&name, ParameterIn::Path)
+                            && !path_item.parameters.contains(&name, ParameterIn::Path)
+                        {
+                            report(RouterIssue::MissingParameter(name));
+                        }
+                    }
                     match slot {
                         OperationSlot::Standard(method) => {
                             path_item.operations.insert(method, operation);
@@ -843,21 +890,12 @@ impl OpenApi {
                     }
                 }
             } else if node.method.is_none() {
-                // No method filter on this route: OpenAPI has no "any-method"
-                // operation slot, so attaching the same handler to GET/POST/PUT/PATCH
-                // would lie about the API. Skip and warn so the user can attach a
-                // method filter (`.get(handler)`, `.post(handler)`, ...) explicitly.
-                tracing::warn!(
-                    path,
-                    handler_name = node.handler_type_name,
-                    "endpoint has no HTTP method filter; skipping in OpenAPI document. \
-                     Add `.get()`, `.post()`, etc. to the router to include it"
-                );
+                report(RouterIssue::MissingMethod);
             }
         }
 
         for child in &mut node.children {
-            self.merge_norm_node(child, &path);
+            self.merge_norm_node(child, &path, diagnostics);
         }
     }
 }
@@ -1842,6 +1880,68 @@ mod tests {
                 assert!(item.additional_operations.contains_key("PURGE"));
             }
         }
+    }
+
+    #[test]
+    fn strict_merge_checks_inherited_path_parameters_by_location() {
+        #[salvo_oapi::endpoint]
+        async fn get_pet() -> &'static str {
+            "ok"
+        }
+
+        let router = Router::with_path("pets/{id}").get(get_pet);
+        let document = |location| {
+            OpenApi::new("api", "1").add_path(
+                "/pets/{id}",
+                PathItem::default().parameters([Parameter::new("id").location(location)]),
+            )
+        };
+        let errors = document(ParameterIn::Query)
+            .try_merge_router(&router)
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].issue, RouterIssue::MissingParameter("id".into()));
+
+        let doc = document(ParameterIn::Path)
+            .try_merge_router(&router)
+            .unwrap();
+        let item = &doc.paths["/pets/{id}"];
+        assert!(item.parameters.contains("id", ParameterIn::Path));
+        assert!(item.operations[&PathItemType::Get].parameters.is_empty());
+    }
+
+    #[test]
+    fn strict_merge_collects_operation_and_parameter_diagnostics() {
+        #[salvo_oapi::endpoint]
+        async fn search() -> &'static str {
+            "ok"
+        }
+
+        let router = Router::new()
+            .push(Router::with_path("search").query(search))
+            .push(Router::with_path("posts/{id}").get(search))
+            .push(Router::with_path("posts/{id}").get(search));
+        let errors = OpenApi::new("api", "1")
+            .try_merge_router(&router)
+            .unwrap_err();
+        assert_eq!(errors.len(), 3);
+        assert_eq!(errors[0].path, "/search");
+        assert_eq!(
+            errors[0].issue,
+            super::RouterIssue::UnsupportedMethod("QUERY".into())
+        );
+        assert_eq!(
+            errors[1].issue,
+            super::RouterIssue::MissingParameter("id".into())
+        );
+        assert_eq!(
+            errors[2].issue,
+            super::RouterIssue::DuplicateOperation("GET".into())
+        );
+        assert!(errors.iter().all(|error| error.handler.is_some()));
+        let (doc, errors) = OpenApi::new("api", "1").merge_router_with_diagnostics(&router, "/api");
+        assert!(doc.paths.contains_key("/api/posts/{id}"));
+        assert_eq!(errors[0].path, "/api/search");
     }
 
     #[test]

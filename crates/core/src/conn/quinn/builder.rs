@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::conn::ctrl::ConnState;
 use crate::http::Method;
 use crate::http::body::{H3ReqBody, ReqBody, ResBody};
+use crate::http::request::PendingWebTransport;
 use crate::proto::WebTransportSession;
 
 fn take_unique_arc_extension<T>(
@@ -319,8 +320,12 @@ async fn process_web_transport(
 ) -> IoResult<Option<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>> {
     let (parts, _body) = request.into_parts();
     let mut request = hyper::Request::from_parts(parts, ReqBody::None);
-    request.extensions_mut().insert(Arc::new(Mutex::new(conn)));
-    request.extensions_mut().insert(Arc::new(stream));
+    request
+        .extensions_mut()
+        .insert(Arc::new(PendingWebTransport {
+            conn: Mutex::new(conn),
+            stream,
+        }));
     request.extensions_mut().insert(raw_conn);
 
     let mut response = hyper::service::Service::call(&hyper_handler, request)
@@ -341,24 +346,17 @@ async fn process_web_transport(
         return Ok(Some(conn));
     }
 
-    let conn = take_unique_arc_extension::<
-        Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>,
-    >(response.extensions_mut(), "HTTP/3 connection")?
-    .map(|c| {
-        c.into_inner()
-            .map_err(|e| IoError::other(format!("failed to get conn : {e}")))
-    })
-    .transpose()?;
-    let stream = take_unique_arc_extension::<
-        salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
-    >(response.extensions_mut(), "WebTransport request stream")?;
-
-    let Some(conn) = conn else {
+    let Some(PendingWebTransport { conn, mut stream }) =
+        take_unique_arc_extension::<PendingWebTransport>(
+            response.extensions_mut(),
+            "WebTransport upgrade",
+        )?
+    else {
         return Ok(None);
     };
-    let Some(mut stream) = stream else {
-        return Ok(Some(conn));
-    };
+    let conn = conn
+        .into_inner()
+        .map_err(|e| IoError::other(format!("failed to get conn : {e}")))?;
 
     if let Err(error) = send_response(&mut stream, response).await {
         // A rejected CONNECT response still owns the connection. A failure on

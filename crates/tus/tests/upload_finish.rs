@@ -463,6 +463,10 @@ async fn creation_removes_upload_when_final_metadata_cannot_be_read() {
         async fn get_upload_file_info(&self, _id: &str) -> Result<UploadInfo, TusError> {
             Err(TusError::Internal("metadata unavailable".into()))
         }
+        async fn delete_expired(&self, _: &dyn salvo_tus::Locker) -> salvo_tus::TusResult<u32> {
+            Ok(0)
+        }
+
         async fn declare_upload_length(&self, _id: &str, _length: u64) -> Result<(), TusError> {
             Err(TusError::Internal("unexpected length declaration".into()))
         }

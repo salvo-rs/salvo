@@ -148,13 +148,6 @@ impl Depot {
         self
     }
 
-    /// Deprecated alias for [`Depot::insert_typed`].
-    #[inline]
-    #[deprecated(since = "0.94.0", note = "use `Depot::insert_typed` instead")]
-    pub fn inject<V: Any + Send + Sync>(&mut self, value: V) -> &mut Self {
-        self.insert_typed(value)
-    }
-
     /// Get a reference to the value of the given type, previously stored by type.
     ///
     /// Returns `Err(None)` if the value is not present in the depot.
@@ -169,13 +162,6 @@ impl Depot {
         } else {
             Err(None)
         }
-    }
-
-    /// Deprecated alias for [`Depot::get_typed`].
-    #[inline]
-    #[deprecated(since = "0.94.0", note = "use `Depot::get_typed` instead")]
-    pub fn obtain<T: Any + Send + Sync>(&self) -> Result<&T, Option<&Box<dyn Any + Send + Sync>>> {
-        self.get_typed::<T>()
     }
 
     /// Get a mutable reference to the value of the given type, previously stored by type.
@@ -199,15 +185,6 @@ impl Depot {
         } else {
             Err(None)
         }
-    }
-
-    /// Deprecated alias for [`Depot::get_typed_mut`].
-    #[inline]
-    #[deprecated(since = "0.94.0", note = "use `Depot::get_typed_mut` instead")]
-    pub fn obtain_mut<T: Any + Send + Sync>(
-        &mut self,
-    ) -> Result<&mut T, Option<&mut Box<dyn Any + Send + Sync>>> {
-        self.get_typed_mut::<T>()
     }
 
     /// Inserts a key-value pair into the depot.
@@ -234,14 +211,6 @@ impl Depot {
     #[must_use]
     pub fn contains_typed<T: Any + Send + Sync>(&self) -> bool {
         self.typed.contains_key(&TypeId::of::<T>())
-    }
-
-    /// Deprecated alias for [`Depot::contains_typed`].
-    #[inline]
-    #[must_use]
-    #[deprecated(since = "0.94.0", note = "use `Depot::contains_typed` instead")]
-    pub fn contains<T: Any + Send + Sync>(&self) -> bool {
-        self.contains_typed::<T>()
     }
 
     /// Immutably borrows value from depot.
@@ -304,16 +273,6 @@ impl Depot {
         self.named.remove(key)
     }
 
-    /// Deprecated: use [`Depot::remove`] and check the [`Option`] (e.g. `remove(key).is_some()`).
-    #[inline]
-    #[deprecated(
-        since = "0.94.0",
-        note = "use `Depot::remove` and check the returned `Option`"
-    )]
-    pub fn delete(&mut self, key: &str) -> bool {
-        self.remove(key).is_some()
-    }
-
     /// Remove the value of the given type from the depot and return it, if present.
     ///
     /// Returns `Err(None)` if value is not present in depot.
@@ -328,15 +287,6 @@ impl Depot {
         } else {
             Err(None)
         }
-    }
-
-    /// Deprecated alias for [`Depot::remove_typed`].
-    #[inline]
-    #[deprecated(since = "0.94.0", note = "use `Depot::remove_typed` instead")]
-    pub fn scrape<T: Any + Send + Sync>(
-        &mut self,
-    ) -> Result<T, Option<Box<dyn Any + Send + Sync>>> {
-        self.remove_typed::<T>()
     }
 }
 
