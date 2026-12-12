@@ -3,7 +3,6 @@ use std::fmt::{self, Debug, Formatter};
 use std::io::{Error as IoError, Result as IoResult};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use certon::acme_issuer::CertIssuer;
 use certon::crypto::KeyType;
@@ -24,7 +23,7 @@ pub struct AcmeConfig {
     pub(crate) challenge_type: ChallengeType,
     pub(crate) cache_path: Option<PathBuf>,
     pub(crate) keys_for_http01: Option<Arc<RwLock<HashMap<String, String>>>>,
-    pub(crate) before_expired: Duration,
+    pub(crate) renewal_window_ratio: f64,
     // --- New certon-powered fields ---
     pub(crate) key_type: KeyType,
     pub(crate) issuers: Option<Vec<Arc<dyn CertIssuer>>>,
@@ -87,7 +86,7 @@ impl AcmeConfigBuilder {
             challenge_type: ChallengeType::TlsAlpn01,
             cache_path: None,
             keys_for_http01: None,
-            before_expired: Duration::from_secs(12 * 60 * 60),
+            renewal_window_ratio: certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
             key_type: KeyType::EcdsaP256,
             issuers: None,
             storage: None,
@@ -198,16 +197,13 @@ impl AcmeConfigBuilder {
         }
     }
 
-    /// Sets the duration before expiry to start certificate renewal.
-    /// The window is capped at half the certificate lifetime. Upstream ARI,
-    /// revocation and emergency renewal can run earlier.
-    #[inline]
+    /// Set the remaining lifetime fraction for ordinary renewal (default one third).
+    /// Must be greater than zero and less than one. Certon also handles ARI,
+    /// emergency renewal and revocation.
     #[must_use]
-    pub fn before_expired(self, before_expired: Duration) -> Self {
-        Self {
-            before_expired,
-            ..self
-        }
+    pub fn renewal_window_ratio(mut self, ratio: f64) -> Self {
+        self.renewal_window_ratio = ratio;
+        self
     }
 
     // ----- New certon-powered options -----
@@ -304,6 +300,11 @@ impl AcmeConfigBuilder {
 
     /// Consumes this builder and returns a [`AcmeConfig`] object.
     pub fn build(self) -> IoResult<Self> {
+        if !(self.renewal_window_ratio > 0.0 && self.renewal_window_ratio < 1.0) {
+            return Err(IoError::other(
+                "renewal window ratio must be between zero and one, exclusive",
+            ));
+        }
         if self.domains.is_empty() {
             return Err(IoError::other("at least one domain name is expected"));
         }
@@ -326,7 +327,10 @@ mod tests {
         assert_eq!(builder.challenge_type, ChallengeType::TlsAlpn01);
         assert!(builder.cache_path.is_none());
         assert!(builder.keys_for_http01.is_none());
-        assert_eq!(builder.before_expired, Duration::from_secs(12 * 60 * 60));
+        assert_eq!(
+            builder.renewal_window_ratio,
+            certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO
+        );
         assert_eq!(builder.key_type, KeyType::EcdsaP256);
     }
 
@@ -341,7 +345,7 @@ mod tests {
             .contacts(contacts.clone())
             .http01_challenge()
             .cache_path("test_cache_path")
-            .before_expired(Duration::from_secs(24 * 60 * 60))
+            .renewal_window_ratio(0.5)
             .build()
             .unwrap();
 
@@ -354,10 +358,7 @@ mod tests {
             acme_config.cache_path,
             Some(PathBuf::from("test_cache_path"))
         );
-        assert_eq!(
-            acme_config.before_expired,
-            Duration::from_secs(24 * 60 * 60)
-        );
+        assert_eq!(acme_config.renewal_window_ratio, 0.5);
     }
 
     #[test]
@@ -421,5 +422,17 @@ mod tests {
         let debug_str = format!("{config:?}");
         assert!(debug_str.contains("AcmeConfig"));
         assert!(debug_str.contains("directory_name"));
+    }
+    #[test]
+    fn invalid_renewal_window_is_rejected_before_binding() {
+        for ratio in [0.0, -0.5, 1.0, 1.1, f64::NAN, f64::INFINITY] {
+            assert!(
+                AcmeConfig::builder()
+                    .add_domain("example.com")
+                    .renewal_window_ratio(ratio)
+                    .build()
+                    .is_err()
+            );
+        }
     }
 }
