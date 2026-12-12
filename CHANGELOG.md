@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.1] - 2026-12-12
+
+### Migration from rc.0
+
+- Replace deprecated Depot aliases such as `inject` and `obtain` with
+  `insert_typed` and `get_typed`. Use `allowed_methods` and
+  `allowed_methods_mut` on JWT finders.
+- Implement atomic `verify_guard` in custom `RateStore` implementations.
+  Custom tus stores must accept a locker in `delete_expired`.
+
+### Changed
+
+- OpenAPI derives path templates during route parsing and reports structured
+  diagnostics when merging routers. Path builders can run reentrantly.
+- ACME delegates renewals to certon and retries missing certificates.
+  WebTransport keeps the connection and stream together during upgrades.
+- Updated HTTP/3, multipart, MIME detection and session dependencies.
+
+### Fixed
+
+- Refresh cached request data after URI or header changes. Track body
+  consumption directly and recheck size limits when reusing cached forms.
+- Coordinate session persistence and cleanup when a session is replaced.
+
 ## [2.0.0-rc.0] - 2026-12-09
 
 This first Salvo 2.0 release candidate requires Rust 1.95 or later.
