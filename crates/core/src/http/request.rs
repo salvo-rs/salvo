@@ -12,9 +12,7 @@ use bytes::Bytes;
 #[cfg(feature = "cookie")]
 use cookie::{Cookie, CookieJar};
 use http::Extensions;
-use http::header::{
-    ACCEPT, AsHeaderName, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, IntoHeaderName,
-};
+use http::header::{ACCEPT, AsHeaderName, CONTENT_TYPE, HeaderMap, HeaderValue, IntoHeaderName};
 use http::method::Method;
 pub use http::request::Parts;
 use http::uri::{Scheme, Uri};
@@ -457,6 +455,11 @@ impl Request {
             *extensions = std::mem::take(&mut self.extensions);
         }
 
+        // An adapter that takes a live stream and returns None has consumed it.
+        // A pass-through of an already parsed body preserves its existing state.
+        if !self.body.is_none() {
+            self.body_failure = Some(BodyReadFailure::Consumed);
+        }
         std::mem::take(&mut self.body)
             .try_into()
             .map_err(crate::Error::other)
@@ -851,7 +854,7 @@ impl Request {
     /// An earlier body read failure remains until a new body is installed.
     #[inline]
     pub fn body_mut(&mut self) -> &mut ReqBody {
-        self.clear_body_cache();
+        self.discard_body();
         &mut self.body
     }
 
@@ -866,12 +869,22 @@ impl Request {
     /// clear an earlier failure when no replacement stream was installed.
     #[inline]
     pub fn replace_body(&mut self, body: ReqBody) -> ReqBody {
-        let old_body = std::mem::replace(&mut self.body, body);
-        self.clear_body_cache();
-        if !self.body.is_none() || !old_body.is_none() {
+        self.discard_body();
+        if !body.is_none() {
             self.body_failure = None;
         }
-        old_body
+        std::mem::replace(&mut self.body, body)
+    }
+
+    fn discard_body(&mut self) {
+        if !self.body.is_none() {
+            self.body_failure = Some(BodyReadFailure::Consumed);
+        } else if self.payload.get().is_some() || self.form_data.get().is_some() {
+            // Retain earlier errors, particularly TooLarge, if an accessor
+            // invalidates a replayable payload after a failed form parse.
+            self.body_failure.get_or_insert(BodyReadFailure::Consumed);
+        }
+        self.clear_body_cache();
     }
 
     #[inline]
@@ -898,12 +911,7 @@ impl Request {
     /// manage their own internal body consumption while building fresh cache entries.
     #[inline]
     pub fn take_body(&mut self) -> ReqBody {
-        let old_body = std::mem::replace(&mut self.body, ReqBody::None);
-        self.clear_body_cache();
-        if !old_body.is_none() {
-            self.body_failure = None;
-        }
-        old_body
+        self.replace_body(ReqBody::None)
     }
 
     /// Takes the body for forwarding, reusing bytes cached by [`payload()`](Self::payload).
@@ -911,8 +919,8 @@ impl Request {
     /// Unread bodies remain streams. This clears the body caches, just like
     /// [`take_body()`](Self::take_body). If the stream was consumed without
     /// retaining raw bytes (for example by parsing multipart form data),
-    /// forwarding fails when the parsing helper consumed the stream or framing
-    /// headers indicate a missing body. URL-encoded forms retain their raw bytes;
+    /// forwarding fails regardless of the framing headers. URL-encoded forms
+    /// retain their raw bytes;
     /// call `payload()` before parsing a multipart form to retain its bytes
     /// for forwarding. A deliberately empty replacement should use
     /// `ReqBody::from("")` rather than `ReqBody::None`.
@@ -921,18 +929,10 @@ impl Request {
     pub fn take_body_for_forwarding(&mut self) -> crate::Result<ReqBody> {
         if self.body.is_none() {
             if let Some(bytes) = self.payload.get().cloned() {
-                self.clear_body_cache();
+                self.discard_body();
                 return Ok(ReqBody::Once(bytes));
             }
-            if self.body_failure.is_some()
-                || self.form_data.get().is_some()
-                || self.headers.contains_key(http::header::TRANSFER_ENCODING)
-                || self
-                    .headers
-                    .get_all(CONTENT_LENGTH)
-                    .iter()
-                    .any(|value| value != "0")
-            {
+            if self.body_failure.is_some() {
                 return Err(crate::Error::other(
                     "request body was consumed without a cached payload",
                 ));
@@ -2671,9 +2671,36 @@ Hello World\r\n\
 
         let old_body = req.take_body();
         assert!(old_body.is_none());
+        assert!(req.payload().await.is_err());
+        assert!(req.take_body_for_forwarding().is_err());
+    }
 
-        let payload = req.payload().await.unwrap();
-        assert!(payload.is_empty());
+    #[tokio::test]
+    async fn forwarding_tracks_consumption_without_framing_headers() {
+        for cache in [false, true] {
+            let mut req = TestClient::post("http://localhost/").body("data").build();
+            req.headers_mut().clear();
+            if cache {
+                req.payload().await.unwrap();
+            }
+            assert!(!req.take_body_for_forwarding().unwrap().is_none());
+            assert!(req.take_body_for_forwarding().is_err());
+            assert!(req.payload().await.is_err());
+            req.replace_body(ReqBody::from(""));
+            assert!(req.payload().await.unwrap().is_empty());
+            assert!(req.take_body_for_forwarding().is_ok());
+        }
+    }
+
+    #[test]
+    fn discarding_an_adapter_stream_is_not_an_empty_pass_through() {
+        let mut req = TestClient::post("http://localhost/").body("data").build();
+        let adapter = req.strip_to_hyper::<ReqBody>().unwrap();
+        req.merge_hyper(adapter.map(|_| ReqBody::None));
+        assert!(req.take_body_for_forwarding().is_err());
+
+        let mut req = Request::new();
+        assert!(req.take_body_for_forwarding().unwrap().is_none());
     }
 
     #[tokio::test]
