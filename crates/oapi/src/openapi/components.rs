@@ -501,17 +501,14 @@ fn rewrite_schema_ref_str(ref_location: &mut String, renames: &BTreeMap<String, 
     let Some(raw) = ref_location.strip_prefix("#/components/schemas/") else {
         return;
     };
-    if let Some(new_name) = renames.get(raw) {
-        let escaped = new_name.replace('~', "~0").replace('/', "~1");
-        *ref_location = format!("#/components/schemas/{escaped}");
-        return;
-    }
-    let unescaped = raw.replace("~1", "/").replace("~0", "~");
-    if unescaped != raw
-        && let Some(new_name) = renames.get(&unescaped)
-    {
-        let escaped = new_name.replace('~', "~0").replace('/', "~1");
-        *ref_location = format!("#/components/schemas/{escaped}");
+    // Only the first pointer token names the component. Preserve nested properties.
+    let token = raw.split('/').next().unwrap_or_default();
+    let suffix = &raw[token.len()..];
+    let decoded = token.replace("~1", "/").replace("~0", "~");
+    if let Some(new_name) = renames.get(&decoded) {
+        let mut location = crate::Ref::from_schema_name(new_name).ref_location;
+        location.push_str(suffix);
+        *ref_location = location;
     }
 }
 
@@ -1036,5 +1033,22 @@ mod tests {
         let mut ref_loc = "#/components/schemas/OldName".to_owned();
         rewrite_schema_ref_str(&mut ref_loc, &renames);
         assert_eq!(ref_loc, "#/components/schemas/ns~1a~0b");
+    }
+
+    #[test]
+    fn schema_rename_preserves_nested_pointer_and_distinguishes_literal_escapes() {
+        let renames = BTreeMap::from([
+            ("a/b".to_owned(), "a/b2".to_owned()),
+            ("a~1b".to_owned(), "a~1b2".to_owned()),
+        ]);
+        for (name, expected) in [("a/b", "a~1b2"), ("a~1b", "a~01b2")] {
+            let mut location = Ref::from_schema_name(name).ref_location;
+            location.push_str("/properties/x~1y");
+            rewrite_schema_ref_str(&mut location, &renames);
+            assert_eq!(
+                location,
+                format!("#/components/schemas/{expected}/properties/x~1y")
+            );
+        }
     }
 }
