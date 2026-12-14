@@ -46,6 +46,7 @@ impl FormFile {
     }
     /// Get content type.
     #[inline]
+    #[must_use]
     pub fn content_type(&self) -> Option<Mime> {
         self.file_part.content_type()
     }

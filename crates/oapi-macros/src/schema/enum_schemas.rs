@@ -377,6 +377,7 @@ impl TryToTokens for ReprEnum<'_> {
 
         regular_enum_to_tokens(
             tokens,
+            self.attributes,
             container_rules.as_ref(),
             &self.enum_features,
             || variant_tokens,
@@ -477,6 +478,7 @@ impl TryToTokens for SimpleEnum<'_> {
 
         regular_enum_to_tokens(
             tokens,
+            self.attributes,
             container_rules.as_ref(),
             &self.enum_features,
             || variant_tokens,
@@ -486,6 +488,7 @@ impl TryToTokens for SimpleEnum<'_> {
 
 fn regular_enum_to_tokens<T: enum_variant::Variant>(
     tokens: &mut TokenStream,
+    attributes: &[Attribute],
     container_rules: Option<&SerdeContainer>,
     enum_variant_features: &Vec<Feature>,
     get_variants_tokens_vec: impl FnOnce() -> Vec<T>,
@@ -515,8 +518,17 @@ fn regular_enum_to_tokens<T: enum_variant::Variant>(
                 }))
                 .to_token_stream()
             }
-            // This should not be possible as serde should not let that happen
-            SerdeEnumRepr::UnfinishedAdjacentlyTagged { .. } => panic!("Invalid serde enum repr"),
+            SerdeEnumRepr::UnfinishedAdjacentlyTagged { .. } => {
+                let span = attributes
+                    .iter()
+                    .find(|attr| attr.path().is_ident("serde"))
+                    .map_or_else(proc_macro2::Span::call_site, Spanned::span);
+                return Err(Diagnostic::spanned(
+                    span,
+                    DiagLevel::Error,
+                    "`#[serde(content = \"...\")]` requires `#[serde(tag = \"...\")]`",
+                ));
+            }
         },
         _ => Enum::new(enum_values).to_token_stream(),
     });
@@ -578,7 +590,11 @@ impl ComplexEnum<'_> {
             },
             SerdeEnumRepr::Untagged => UntaggedEnum::new().try_to_token_stream()?,
             SerdeEnumRepr::UnfinishedAdjacentlyTagged { .. } => {
-                unreachable!("invalid serde representation")
+                return Err(Diagnostic::spanned(
+                    variant.span(),
+                    DiagLevel::Error,
+                    "`#[serde(content = \"...\")]` requires `#[serde(tag = \"...\")]`",
+                ));
             }
         };
         tokens.extend(features.try_to_token_stream()?);
@@ -1307,9 +1323,11 @@ impl TryToTokens for ComplexEnum<'_> {
                                 self.rename_all,
                             ),
                         SerdeEnumRepr::UnfinishedAdjacentlyTagged { .. } => {
-                            unreachable!(
-                                "Serde should not have parsed an UnfinishedAdjacentlyTagged"
-                            )
+                            return Err(Diagnostic::spanned(
+                                variant.span(),
+                                DiagLevel::Error,
+                                "`#[serde(content = \"...\")]` requires `#[serde(tag = \"...\")]`",
+                            ));
                         }
                     }
                 }?;

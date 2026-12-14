@@ -176,7 +176,7 @@ impl Response {
     /// these hooks. Dropping the response cancels pending hooks.
     pub fn after_response_hook<F>(&mut self, hook: F)
     where
-        F: FnOnce(&Request, &mut Response) + Send + 'static,
+        F: FnOnce(&Request, &mut Self) + Send + 'static,
     {
         if self.extensions.get::<ResponseHooks>().is_none() {
             self.extensions.insert(ResponseHooks::default());

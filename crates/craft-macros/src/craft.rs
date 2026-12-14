@@ -292,6 +292,7 @@ fn rewrite_method(
                 ) -> ::std::pin::Pin<::std::boxed::Box<
                     dyn ::std::future::Future<Output = ()> + ::std::marker::Send + #lifetime
                 >>;
+                #[allow(non_camel_case_types)]
                 #[derive(Debug)]
                 struct handle { dispatch: Dispatch, #metadata_field }
                 #[#salvo::async_trait]

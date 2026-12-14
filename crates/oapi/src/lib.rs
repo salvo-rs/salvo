@@ -613,12 +613,12 @@ impl<T: ComposeSchema> ComposeSchema for Box<T> {
     }
 }
 
-impl<T: ToSchema + ToOwned> ToSchema for std::borrow::Cow<'_, T> {
+impl<T: ToSchema + ToOwned + ?Sized> ToSchema for std::borrow::Cow<'_, T> {
     fn to_schema(components: &mut Components) -> RefOr<schema::Schema> {
         T::to_schema(components)
     }
 }
-impl<T: ComposeSchema + ToOwned> ComposeSchema for std::borrow::Cow<'_, T> {
+impl<T: ComposeSchema + ToOwned + ?Sized> ComposeSchema for std::borrow::Cow<'_, T> {
     fn compose(
         components: &mut Components,
         generics: Vec<RefOr<schema::Schema>>,

@@ -98,6 +98,7 @@ impl Router {
     /// Router extensions are for construction and introspection. They are not
     /// copied into request extensions or consulted while routing requests.
     #[inline]
+    #[must_use]
     pub fn extensions(&self) -> &http::Extensions {
         &self.extensions
     }
@@ -351,11 +352,8 @@ impl Router {
             }
 
             stack.pop();
-            if let Some(parent) = stack.last() {
-                parent.rollback(path_state);
-            } else {
-                return None;
-            }
+            let parent = stack.last()?;
+            parent.rollback(path_state);
         }
     }
 

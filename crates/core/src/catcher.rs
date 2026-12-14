@@ -542,6 +542,7 @@ fn status_error_xml(
 /// shown in error page in debug mode for security reason.
 #[doc(hidden)]
 #[inline]
+#[must_use]
 pub fn status_error_bytes(
     err: &StatusError,
     prefer_format: &Mime,

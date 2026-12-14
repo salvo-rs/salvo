@@ -397,7 +397,7 @@ pub fn serve<'a>(
             let oauth_json = script_safe_json(serde_json::to_string(oauth)?);
             index = index.replace(
                 "//{{oauth}}",
-                &format!("window.ui.initOAuth({});", &oauth_json),
+                &format!("window.ui.initOAuth({oauth_json});"),
             );
         }
         Some(Cow::Owned(index.into_bytes()))
