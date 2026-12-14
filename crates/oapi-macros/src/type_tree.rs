@@ -109,10 +109,7 @@ impl<'t> TypeTree<'t> {
         if paths.len() > 1 {
             Ok(TypeTree {
                 path: None,
-                children: Some(match Self::convert_types(paths) {
-                    Ok(children) => children.collect(),
-                    Err(diag) => return Err(diag),
-                }),
+                children: Some(Self::convert_types(paths)?.collect()),
                 generic_type: None,
                 value_type: ValueType::Tuple,
                 array_len: None,
@@ -242,16 +239,22 @@ impl<'t> TypeTree<'t> {
             .map(|generic_type| generic_type.map(Self::from_type).collect::<DiagResult<_>>())
             .transpose()?;
 
+        let child_count = generic_schema_type
+            .children
+            .as_deref()
+            .map_or(0, <[Self]>::len);
+        generic_schema_type.generic_type = crate::schema_type::is_known_type_path(path)
+            .then(|| Self::get_generic_type(last_segment))
+            .flatten()
+            .filter(|generic_type| child_count >= generic_type.min_type_args());
+
         Ok(generic_schema_type)
     }
 
-    fn convert(path: &'t Path, last_segment: &'t PathSegment) -> Self {
-        let generic_type = crate::schema_type::is_known_type_path(path)
-            .then(|| Self::get_generic_type(last_segment))
-            .flatten();
+    fn convert(path: &'t Path, _last_segment: &'t PathSegment) -> Self {
         let schema_type = SchemaType {
             path,
-            nullable: matches!(generic_type, Some(GenericType::Option)),
+            nullable: false,
         };
 
         Self {
@@ -263,7 +266,7 @@ impl<'t> TypeTree<'t> {
             } else {
                 ValueType::Object
             },
-            generic_type,
+            generic_type: None,
             children: None,
             array_len: None,
         }
@@ -377,4 +380,23 @@ pub(crate) enum GenericType {
     RefCell,
     Arc,
     Rc,
+}
+
+impl GenericType {
+    fn min_type_args(self) -> usize {
+        match self {
+            Self::Map => 2,
+            Self::Vec
+            | Self::LinkedList
+            | Self::Set
+            | Self::Option
+            | Self::Cow
+            | Self::Box
+            | Self::RefCell
+            | Self::Arc
+            | Self::Rc => 1,
+            #[cfg(feature = "smallvec")]
+            Self::SmallVec => 1,
+        }
+    }
 }

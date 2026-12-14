@@ -1470,7 +1470,8 @@ impl Ref {
     /// references the reusable schemas.
     #[must_use]
     pub fn from_schema_name<I: Into<String>>(schema_name: I) -> Self {
-        Self::new(format!("#/components/schemas/{}", schema_name.into()))
+        let escaped = schema_name.into().replace('~', "~0").replace('/', "~1");
+        Self::new(format!("#/components/schemas/{escaped}"))
     }
 
     /// Construct a new [`Ref`] from provided response name. This will create a [`Ref`] that
@@ -1491,7 +1492,7 @@ impl Ref {
     /// to `#/components/schemas/...` format.
     #[must_use]
     pub fn ref_location_from_schema_name<S: Into<String>>(mut self, schema_name: S) -> Self {
-        self.ref_location = format!("#/components/schemas/{}", schema_name.into());
+        self.ref_location = Self::from_schema_name(schema_name).ref_location;
         self
     }
 

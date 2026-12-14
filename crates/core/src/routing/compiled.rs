@@ -162,7 +162,7 @@ impl CompiledRouter {
                     return None;
                 };
                 if let Some(prev) = &current_method {
-                    if prev != &candidate {
+                    if prev != candidate {
                         unreachable_method = true;
                     }
                 } else {
@@ -265,10 +265,7 @@ impl CompiledRouter {
         for (idx, seg) in segments.iter().enumerate() {
             match seg {
                 CompiledSegment::Literal(lit) => {
-                    node = node
-                        .literals
-                        .entry(lit.clone())
-                        .or_insert_with(TrieNode::new);
+                    node = node.literals.entry(lit.clone()).or_default();
                     node.record_order(order);
                 }
                 CompiledSegment::Param(name) => {

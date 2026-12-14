@@ -1,8 +1,11 @@
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
+use syn::spanned::Spanned;
 
 use crate::feature::{Feature, FeaturesExt, pop_feature};
-use crate::{ComponentSchema, ComponentSchemaProps, DiagResult, TryToTokens};
+use crate::{
+    ComponentSchema, ComponentSchemaProps, DiagLevel, DiagResult, Diagnostic, TryToTokens,
+};
 
 #[derive(Debug)]
 pub(crate) struct FlattenedMapSchema {
@@ -40,8 +43,18 @@ impl FlattenedMapSchema {
         // additionalProperties denoting the type
         // maps have 2 child schemas and we are interested the second one of them
         // which is used to determine the additional properties
+        let Some([key_type, value_type, ..]) = type_tree.children.as_deref() else {
+            return Err(Diagnostic::spanned(
+                type_tree
+                    .path
+                    .as_ref()
+                    .map_or_else(proc_macro2::Span::call_site, Spanned::span),
+                DiagLevel::Error,
+                "Flattened map type requires key and value generic type arguments",
+            ));
+        };
         let key_schema = ComponentSchema::new(ComponentSchemaProps {
-            type_tree: &type_tree.children.as_ref().expect("map children")[0],
+            type_tree: key_type,
             features: None,
             description: None,
             deprecated: None,
@@ -50,12 +63,7 @@ impl FlattenedMapSchema {
         })?
         .to_token_stream();
         let schema_property = ComponentSchema::new(ComponentSchemaProps {
-            type_tree: type_tree
-                .children
-                .as_ref()
-                .expect("`ComponentSchema` Map type should have children")
-                .get(1)
-                .expect("`ComponentSchema` Map type should have 2 child"),
+            type_tree: value_type,
             features: Some(features),
             description: None,
             deprecated: None,

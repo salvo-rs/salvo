@@ -268,8 +268,11 @@ impl NamedStructSchema<'_> {
         };
         let mut type_tree = override_type_tree.as_ref().unwrap_or(type_tree);
         let is_option = type_tree.is_option();
-        while flatten && type_tree.is_option() {
-            type_tree = &type_tree.children.as_ref().expect("Option has a child")[0];
+        while flatten
+            && type_tree.is_option()
+            && let Some(child) = type_tree.children.as_deref().and_then(|c| c.first())
+        {
+            type_tree = child;
         }
 
         Ok(NamedStructFieldOptions {

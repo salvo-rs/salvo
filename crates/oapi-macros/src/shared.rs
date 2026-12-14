@@ -329,7 +329,7 @@ pub(crate) fn rename<'r, R: Rename>(
     to: Option<Cow<'r, str>>,
     container_rule: Option<RenameRule>,
 ) -> Option<Cow<'r, str>> {
-    let rename = to.and_then(|to| if !to.is_empty() { Some(to) } else { None });
+    let rename = to.filter(|to| !to.is_empty());
 
     rename.or_else(|| {
         container_rule.map(|container_rule| Cow::Owned(R::rename(container_rule, value)))

@@ -304,7 +304,7 @@ impl TryToTokens for ToSchema<'_> {
                 };
                 quote! {
                     #name_tokens
-                    let ref_or = #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::new(format!("#/components/schemas/{}", name)));
+                    let ref_or = #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(&name));
                     if !components.schemas.contains_key(&name) {
                         #oapi::oapi::schema::register_schema(components, name, |components| {
                             (#variant_tokens).into()

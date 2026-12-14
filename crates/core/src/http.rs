@@ -85,6 +85,7 @@ pub use mime::Mime;
 pub use response::Response;
 
 // httpdate can format timestamps from 1970 through the last second of 9999.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 pub(crate) fn http_date_encodable(time: &SystemTime) -> bool {
     time.duration_since(UNIX_EPOCH)
         .is_ok_and(|elapsed| elapsed.as_secs() < 253_402_300_800)

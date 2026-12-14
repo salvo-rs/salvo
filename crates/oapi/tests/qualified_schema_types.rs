@@ -52,3 +52,29 @@ fn explicit_user_paths_are_not_reinterpreted_as_builtins() {
         json!({"custom":{"item":7},"duration":{"seconds":7},"standard":[7]})
     );
 }
+
+type Map = std::collections::HashMap<String, i32>;
+type Cow<'a> = std::borrow::Cow<'a, str>;
+
+#[derive(Serialize, ToSchema)]
+struct AliasedBuiltins<'a> {
+    counts: Map,
+    label: Cow<'a>,
+}
+
+#[test]
+fn generic_type_aliases_with_fewer_type_args_fall_through_to_to_schema() {
+    let mut components = Components::new();
+    let RefOr::Ref(reference) = AliasedBuiltins::to_schema(&mut components) else {
+        panic!("named schema");
+    };
+    let document = json!({"components": components});
+    let schema = document.pointer(&reference.ref_location[1..]).unwrap();
+
+    assert_eq!(schema["properties"]["counts"]["type"], "object");
+    assert_eq!(
+        schema["properties"]["counts"]["additionalProperties"]["type"],
+        "integer"
+    );
+    assert_eq!(schema["properties"]["label"]["type"], "string");
+}

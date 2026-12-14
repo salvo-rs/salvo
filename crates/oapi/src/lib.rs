@@ -613,12 +613,12 @@ impl<T: ComposeSchema> ComposeSchema for Box<T> {
     }
 }
 
-impl<T: ToSchema + ToOwned> ToSchema for std::borrow::Cow<'_, T> {
+impl<T: ToSchema + ToOwned + ?Sized> ToSchema for std::borrow::Cow<'_, T> {
     fn to_schema(components: &mut Components) -> RefOr<schema::Schema> {
         T::to_schema(components)
     }
 }
-impl<T: ComposeSchema + ToOwned> ComposeSchema for std::borrow::Cow<'_, T> {
+impl<T: ComposeSchema + ToOwned + ?Sized> ComposeSchema for std::borrow::Cow<'_, T> {
     fn compose(
         components: &mut Components,
         generics: Vec<RefOr<schema::Schema>>,
@@ -827,7 +827,7 @@ impl<K: ComposeSchema, V: ComposeSchema> ComposeSchema for HashMap<K, V> {
 impl ToSchema for StatusError {
     fn to_schema(components: &mut Components) -> RefOr<schema::Schema> {
         let name = components.assign_name::<Self>(Default::default());
-        let ref_or = crate::RefOr::Ref(crate::Ref::new(format!("#/components/schemas/{name}")));
+        let ref_or = crate::RefOr::Ref(crate::Ref::from_schema_name(&name));
         if !components.schemas.contains_key(&name) {
             components.schemas.insert(name.clone(), ref_or.clone());
             // This is the JSON body the default catcher writes for a status error:
@@ -945,7 +945,7 @@ where
             Default::default()
         };
         let name = components.assign_name::<Self>(name_rule);
-        let ref_or = crate::RefOr::Ref(crate::Ref::new(format!("#/components/schemas/{name}")));
+        let ref_or = crate::RefOr::Ref(crate::Ref::from_schema_name(&name));
         if !components.schemas.contains_key(&name) {
             components.schemas.insert(name.clone(), ref_or.clone());
             let schema = if TypeId::of::<Extensions>() == TypeId::of::<NoExtensions>() {

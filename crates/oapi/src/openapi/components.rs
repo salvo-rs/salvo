@@ -501,16 +501,14 @@ fn rewrite_schema_ref_str(ref_location: &mut String, renames: &BTreeMap<String, 
     let Some(raw) = ref_location.strip_prefix("#/components/schemas/") else {
         return;
     };
-    if let Some(new_name) = renames.get(raw) {
-        *ref_location = format!("#/components/schemas/{new_name}");
-        return;
-    }
-    let unescaped = raw.replace("~1", "/").replace("~0", "~");
-    if unescaped != raw
-        && let Some(new_name) = renames.get(&unescaped)
-    {
-        let escaped = new_name.replace('~', "~0").replace('/', "~1");
-        *ref_location = format!("#/components/schemas/{escaped}");
+    // Only the first pointer token names the component. Preserve nested properties.
+    let token = raw.split('/').next().unwrap_or_default();
+    let suffix = &raw[token.len()..];
+    let decoded = token.replace("~1", "/").replace("~0", "~");
+    if let Some(new_name) = renames.get(&decoded) {
+        let mut location = crate::Ref::from_schema_name(new_name).ref_location;
+        location.push_str(suffix);
+        *ref_location = location;
     }
 }
 
@@ -565,6 +563,9 @@ fn rewrite_schema(schema: &mut Schema, renames: &BTreeMap<String, String>) {
             for prop in obj.properties.values_mut() {
                 rewrite_ref_or_schema(prop, renames);
             }
+            if let Some(property_names) = &mut obj.property_names {
+                rewrite_ref_or_schema(property_names, renames);
+            }
             if let Some(add) = &mut obj.additional_properties
                 && let crate::schema::AdditionalProperties::RefOr(inner) = add.as_mut()
             {
@@ -584,6 +585,9 @@ fn rewrite_encoding(encoding: &mut super::Encoding, renames: &BTreeMap<String, S
     for nested in &mut encoding.prefix_encoding {
         rewrite_encoding(nested, renames);
     }
+    if let Some(nested) = &mut encoding.item_encoding {
+        rewrite_encoding(nested, renames);
+    }
 }
 
 fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
@@ -599,17 +603,26 @@ fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
     for encoding in &mut content.prefix_encoding {
         rewrite_encoding(encoding, renames);
     }
+    if let Some(encoding) = &mut content.item_encoding {
+        rewrite_encoding(encoding, renames);
+    }
 }
 
 fn rewrite_header(header: &mut Header, renames: &BTreeMap<String, String>) {
     if let Some(schema) = &mut header.schema {
         rewrite_ref_or_schema(schema, renames);
     }
+    for content in header.content.values_mut() {
+        rewrite_content(content, renames);
+    }
 }
 
 fn rewrite_parameter(param: &mut Parameter, renames: &BTreeMap<String, String>) {
     if let Some(schema) = &mut param.schema {
         rewrite_ref_or_schema(schema, renames);
+    }
+    for content in param.content.values_mut() {
+        rewrite_content(content, renames);
     }
 }
 
@@ -918,5 +931,124 @@ mod tests {
                 ["$ref"],
             "#/components/schemas/Shared2"
         );
+    }
+
+    #[test]
+    fn merge_rewrites_refs_in_property_names_content_item_encoding_and_escapes_pointer_chars() {
+        use crate::{Encoding, Object};
+
+        struct FirstKey;
+        struct SecondKey;
+
+        let mut doc_a = crate::OpenApi::new("Doc A", "1.0.0");
+        let name_a = doc_a
+            .components
+            .naming
+            .assign_name::<FirstKey>(crate::naming::NameRule::Force("SharedKey"));
+        doc_a.components.schemas.insert(
+            name_a,
+            Object::with_type(crate::BasicType::String).description("from_a"),
+        );
+
+        let mut doc_b = crate::OpenApi::new("Doc B", "1.0.0");
+        let name_b = doc_b
+            .components
+            .naming
+            .assign_name::<SecondKey>(crate::naming::NameRule::Force("SharedKey"));
+        doc_b.components.schemas.insert(
+            name_b,
+            Object::with_type(crate::BasicType::String).description("from_b"),
+        );
+        doc_b.components.schemas.insert(
+            "MapHolder",
+            Object::new().property_names(Ref::from_schema_name("SharedKey")),
+        );
+
+        let param_with_content = Parameter::new("filter")
+            .location(ParameterIn::Query)
+            .content(
+                "application/json",
+                Content::new(Ref::from_schema_name("SharedKey")),
+            );
+        let header_with_content = Header::with_content(
+            "application/json",
+            Content::new(Ref::from_schema_name("SharedKey")),
+        );
+        let nested_item_encoding =
+            Encoding::default().header("X-Nested", Header::new(Ref::from_schema_name("SharedKey")));
+        let item_encoding = Encoding::default()
+            .header("X-Item", Header::new(Ref::from_schema_name("SharedKey")))
+            .item_encoding(nested_item_encoding);
+        let content_with_item_encoding =
+            Content::new(Ref::from_schema_name("SharedKey")).item_encoding(item_encoding);
+
+        doc_b.paths.insert(
+            "/items",
+            PathItem::new(
+                PathItemType::Post,
+                Operation::new()
+                    .add_parameter(param_with_content)
+                    .request_body(
+                        RequestBody::new()
+                            .add_content("multipart/mixed", content_with_item_encoding),
+                    )
+                    .add_response(
+                        "200",
+                        Response::new("ok").add_header("X-Meta", header_with_content),
+                    ),
+            ),
+        );
+
+        let merged = doc_a.merge(doc_b);
+        let value = serde_json::to_value(&merged).unwrap();
+
+        assert_eq!(
+            value["components"]["schemas"]["MapHolder"]["propertyNames"]["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+        assert_eq!(
+            value["paths"]["/items"]["post"]["parameters"][0]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+        assert_eq!(
+            value["paths"]["/items"]["post"]["responses"]["200"]["headers"]["X-Meta"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+        assert_eq!(
+            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]["itemEncoding"]
+                ["headers"]["X-Item"]["schema"]["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+        assert_eq!(
+            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]["itemEncoding"]
+                ["itemEncoding"]["headers"]["X-Nested"]["schema"]["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+
+        // Direct-match rename with `/` and `~` must JSON-Pointer-escape the new name.
+        let mut renames = BTreeMap::new();
+        renames.insert("OldName".to_owned(), "ns/a~b".to_owned());
+        let mut ref_loc = "#/components/schemas/OldName".to_owned();
+        rewrite_schema_ref_str(&mut ref_loc, &renames);
+        assert_eq!(ref_loc, "#/components/schemas/ns~1a~0b");
+    }
+
+    #[test]
+    fn schema_rename_preserves_nested_pointer_and_distinguishes_literal_escapes() {
+        let renames = BTreeMap::from([
+            ("a/b".to_owned(), "a/b2".to_owned()),
+            ("a~1b".to_owned(), "a~1b2".to_owned()),
+        ]);
+        for (name, expected) in [("a/b", "a~1b2"), ("a~1b", "a~01b2")] {
+            let mut location = Ref::from_schema_name(name).ref_location;
+            location.push_str("/properties/x~1y");
+            rewrite_schema_ref_str(&mut location, &renames);
+            assert_eq!(
+                location,
+                format!("#/components/schemas/{expected}/properties/x~1y")
+            );
+        }
     }
 }
