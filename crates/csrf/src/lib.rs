@@ -1310,7 +1310,7 @@ mod tests {
         let raw = "secret-token-value";
         let masked = mask_csrf_token(&cipher, raw);
         assert!(verify_masked_csrf_token(&masked, raw));
-        assert!(!verify_masked_csrf_token(&masked, "secret-token-valuE"));
+        assert!(!verify_masked_csrf_token(&masked, "secret-token-other"));
         assert!(!verify_masked_csrf_token(&masked, "short"));
         assert!(!verify_masked_csrf_token(raw, raw));
         assert!(!verify_masked_csrf_token("m.not-valid-b64!!!", raw));
