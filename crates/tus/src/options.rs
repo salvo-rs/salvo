@@ -474,8 +474,21 @@ fn is_valid_upload_host(host: &str) -> bool {
     {
         return false;
     }
-    host.parse::<salvo_core::http::uri::Authority>()
-        .is_ok_and(|authority| !authority.host().is_empty() && authority.as_str() == host)
+    let Ok(authority) = host.parse::<salvo_core::http::uri::Authority>() else {
+        return false;
+    };
+    let name = authority.host();
+    if name.is_empty() || (name.len() != host.len() && authority.port_u16().is_none()) {
+        return false;
+    }
+    // Authority accepts bracketed text without checking the address itself.
+    if name.starts_with('[') {
+        return name
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+            .is_some_and(|addr| addr.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    true
 }
 
 fn split_outside_quotes(input: &str, delimiter: char) -> Vec<&str> {
@@ -1183,6 +1196,10 @@ mod tests {
             "evil.example?x=1",
             "evil.example#frag",
             "bad host",
+            "uploads.example:abc",
+            "uploads.example:65536",
+            "uploads.example:",
+            "[not-an-ip]:443",
         ] {
             let mut req = Request::default();
             req.headers_mut()
