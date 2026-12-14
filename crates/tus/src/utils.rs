@@ -50,34 +50,42 @@ pub fn is_safe_upload_id(id: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
 /// Sanitize a path component to remove potentially dangerous sequences.
 /// Returns None if the path component is unsafe.
 #[must_use]
 pub fn sanitize_path_component(component: &str) -> Option<&str> {
     let component = component.trim();
 
-    // Reject empty components
-    if component.is_empty() {
+    // Reject empty components and path traversal sequences
+    if component.is_empty() || component == "." || component == ".." {
         return None;
     }
 
-    // Reject path traversal sequences
-    if component == "." || component == ".." {
+    // Reject trailing dots or spaces (problematic on Windows filesystems)
+    if component.ends_with('.') || component.ends_with(' ') {
         return None;
     }
 
-    // Reject components with path separators
-    if component.contains('/') || component.contains('\\') {
+    // Reject null bytes, ASCII control chars, path separators, and Windows-invalid chars
+    if component.chars().any(|c| {
+        c == '\0'
+            || c.is_ascii_control()
+            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
         return None;
     }
 
-    // Reject components with null bytes
-    if component.contains('\0') {
-        return None;
-    }
-
-    // Reject Windows drive letters
-    if component.len() >= 2 && component.chars().nth(1) == Some(':') {
+    // Reject Windows reserved device names (including with extensions like CON.txt)
+    if is_windows_reserved_device_name(component) {
         return None;
     }
 
@@ -312,6 +320,19 @@ mod tests {
         assert_eq!(sanitize_path_component("path/file"), None);
         assert_eq!(sanitize_path_component("path\\file"), None);
         assert_eq!(sanitize_path_component("C:file"), None);
+        assert_eq!(sanitize_path_component("file:stream"), None);
         assert_eq!(sanitize_path_component("file\0name"), None);
+        assert_eq!(sanitize_path_component("file\nname"), None);
+        assert_eq!(sanitize_path_component("file\x1fname"), None);
+        for bad in [
+            "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "file.", "file.. ", "CON", "con.txt", "PRN",
+            "AUX.log", "NUL", "COM1", "com9.dat", "LPT1", "lpt9.txt",
+        ] {
+            assert_eq!(
+                sanitize_path_component(bad),
+                None,
+                "expected invalid component to be rejected: {bad}"
+            );
+        }
     }
 }

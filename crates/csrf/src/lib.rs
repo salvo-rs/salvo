@@ -37,6 +37,7 @@ use rand::distr::StandardUniform;
 use salvo_core::handler::Skipper;
 use salvo_core::http::StatusCode;
 use salvo_core::{Depot, FlowCtrl, Handler, Request, Response, async_trait, cfg_feature};
+use subtle::ConstantTimeEq;
 
 cfg_feature! {
     #![feature = "cookie-store"]
@@ -439,29 +440,21 @@ fn verify_masked_csrf_token(submitted: &str, current_token: &str) -> bool {
     if encoded.len() != expected_b64_len {
         return false;
     }
-    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+    let Ok(mut decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
         return false;
     };
     if decoded.len() != combined_len {
         return false;
     }
-    let (pad, masked) = decoded.split_at(raw.len());
-    let mut diff = 0u8;
-    for ((&p, &m), &expected) in pad.iter().zip(masked.iter()).zip(raw.iter()) {
-        diff |= (p ^ m) ^ expected;
+    let (pad, masked) = decoded.split_at_mut(raw.len());
+    for (p, &m) in pad.iter_mut().zip(masked.iter()) {
+        *p ^= m;
     }
-    diff == 0
+    bool::from(pad.ct_eq(raw))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[async_trait]
@@ -1304,5 +1297,22 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(tampered_res.status_code, Some(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn test_constant_time_eq_and_verify_masked_csrf_token() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+
+        let cipher = TestCipher::default();
+        let raw = "secret-token-value";
+        let masked = mask_csrf_token(&cipher, raw);
+        assert!(verify_masked_csrf_token(&masked, raw));
+        assert!(!verify_masked_csrf_token(&masked, "secret-token-other"));
+        assert!(!verify_masked_csrf_token(&masked, "short"));
+        assert!(!verify_masked_csrf_token(raw, raw));
+        assert!(!verify_masked_csrf_token("m.not-valid-b64!!!", raw));
     }
 }

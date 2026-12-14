@@ -344,16 +344,16 @@ impl DiskStore {
 
     fn sanitize_filename(name: &str) -> Option<String> {
         let trimmed = name.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.chars().any(|c| c.is_ascii_control())
+        {
             return None;
         }
         let file_name = Path::new(trimmed)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())?;
-        if file_name == "." || file_name == ".." {
-            return None;
-        }
-        Some(file_name)
+        sanitize_path_component(&file_name).map(str::to_owned)
     }
 
     fn filename_from_meta(meta: &MetaUpload) -> Option<String> {
@@ -1083,6 +1083,28 @@ mod tests {
         assert_eq!(DiskStore::sanitize_filename("   "), None);
         assert_eq!(DiskStore::sanitize_filename("."), None);
         assert_eq!(DiskStore::sanitize_filename(".."), None);
+        for bad in [
+            "file:ads.txt",
+            "file\0.txt",
+            "file\n.txt",
+            "bad<name>.txt",
+            "bad\"name\".txt",
+            "bad|name?.txt",
+            "bad*.txt",
+            "trailing.",
+            "trailing. ",
+            "CON",
+            "CON.txt",
+            "/path/to/NUL.log",
+            "COM1",
+            "lpt9.bin",
+        ] {
+            assert_eq!(
+                DiskStore::sanitize_filename(bad),
+                None,
+                "expected invalid filename to be rejected: {bad}"
+            );
+        }
     }
 
     #[test]
