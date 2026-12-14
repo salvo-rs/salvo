@@ -11,8 +11,8 @@ pub mod oauth;
 pub use config::Config;
 pub use oauth::Config as OauthConfig;
 use rust_embed::RustEmbed;
-use salvo_core::hyper::body::Bytes;
 use salvo_core::http::{HeaderValue, ResBody, StatusError, header};
+use salvo_core::hyper::body::Bytes;
 use salvo_core::routing::redirect_to_dir_url;
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, Router, async_trait};
 use serde::Serialize;
@@ -448,7 +448,9 @@ mod tests {
         let swagger = SwaggerUi::new("/a.json").url("/b.json").url("/c.json");
         assert_eq!(
             documents(&swagger),
-            documents(&SwaggerUi::new(Config::new(["/a.json", "/b.json", "/c.json"])))
+            documents(&SwaggerUi::new(Config::new([
+                "/a.json", "/b.json", "/c.json"
+            ])))
         );
         assert_eq!(
             documents(&swagger),
@@ -522,7 +524,10 @@ mod tests {
     fn other_settings_survive_url_changes() {
         let swagger = SwaggerUi::new(Config::new(["/a.json"]).persist_authorization(true))
             .url("/b.json")
-            .urls(vec![Url::new("only", "/c.json"), Url::new("other", "/d.json")]);
+            .urls(vec![
+                Url::new("only", "/c.json"),
+                Url::new("other", "/d.json"),
+            ]);
         let config = serde_json::to_value(&swagger.config).unwrap();
         assert_eq!(config["persistAuthorization"], true);
         assert_eq!(config["urls"][0]["name"], "only");

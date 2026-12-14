@@ -3,7 +3,9 @@ use quote::{ToTokens, quote};
 use syn::spanned::Spanned;
 
 use crate::feature::{Feature, FeaturesExt, pop_feature};
-use crate::{ComponentSchema, ComponentSchemaProps, DiagLevel, DiagResult, Diagnostic, TryToTokens};
+use crate::{
+    ComponentSchema, ComponentSchemaProps, DiagLevel, DiagResult, Diagnostic, TryToTokens,
+};
 
 #[derive(Debug)]
 pub(crate) struct FlattenedMapSchema {

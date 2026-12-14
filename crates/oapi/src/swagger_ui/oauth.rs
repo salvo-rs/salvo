@@ -76,8 +76,11 @@ impl Config {
     /// # use salvo_oapi::swagger_ui::oauth;
     /// let config = oauth::Config::new();
     /// ```
-    #[must_use] pub fn new() -> Self {
-        Self { ..Default::default() }
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
     }
 
     /// Add client_id into [`Config`].
@@ -91,7 +94,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .client_id("client-id");
     /// ```
-    #[must_use] pub fn client_id(mut self, client_id: &str) -> Self {
+    #[must_use]
+    pub fn client_id(mut self, client_id: &str) -> Self {
         self.client_id = Some(String::from(client_id));
 
         self
@@ -110,7 +114,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .client_secret("client-secret");
     /// ```
-    #[must_use] pub fn client_secret(mut self, client_secret: &str) -> Self {
+    #[must_use]
+    pub fn client_secret(mut self, client_secret: &str) -> Self {
         self.client_secret = Some(String::from(client_secret));
 
         self
@@ -128,7 +133,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .realm("realm");
     /// ```
-    #[must_use] pub fn realm(mut self, realm: &str) -> Self {
+    #[must_use]
+    pub fn realm(mut self, realm: &str) -> Self {
         self.realm = Some(String::from(realm));
 
         self
@@ -146,7 +152,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .app_name("app-name");
     /// ```
-    #[must_use] pub fn app_name(mut self, app_name: &str) -> Self {
+    #[must_use]
+    pub fn app_name(mut self, app_name: &str) -> Self {
         self.app_name = Some(String::from(app_name));
 
         self
@@ -164,7 +171,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .scope_separator(",");
     /// ```
-    #[must_use] pub fn scope_separator(mut self, scope_separator: &str) -> Self {
+    #[must_use]
+    pub fn scope_separator(mut self, scope_separator: &str) -> Self {
         self.scope_separator = Some(String::from(scope_separator));
 
         self
@@ -182,7 +190,8 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .scopes(vec![String::from("openid")]);
     /// ```
-    #[must_use] pub fn scopes(mut self, scopes: Vec<String>) -> Self {
+    #[must_use]
+    pub fn scopes(mut self, scopes: Vec<String>) -> Self {
         self.scopes = Some(scopes);
 
         self
@@ -201,7 +210,11 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .additional_query_string_params(HashMap::from([(String::from("a"), String::from("1"))]));
     /// ```
-    #[must_use] pub fn additional_query_string_params(mut self, additional_query_string_params: HashMap<String, String>) -> Self {
+    #[must_use]
+    pub fn additional_query_string_params(
+        mut self,
+        additional_query_string_params: HashMap<String, String>,
+    ) -> Self {
         self.additional_query_string_params = Some(additional_query_string_params);
 
         self
@@ -222,11 +235,13 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .use_basic_authentication_with_access_code_grant(true);
     /// ```
-    #[must_use] pub fn use_basic_authentication_with_access_code_grant(
+    #[must_use]
+    pub fn use_basic_authentication_with_access_code_grant(
         mut self,
         use_basic_authentication_with_access_code_grant: bool,
     ) -> Self {
-        self.use_basic_authentication_with_access_code_grant = Some(use_basic_authentication_with_access_code_grant);
+        self.use_basic_authentication_with_access_code_grant =
+            Some(use_basic_authentication_with_access_code_grant);
 
         self
     }
@@ -245,7 +260,11 @@ impl Config {
     /// let config = oauth::Config::new()
     ///     .use_pkce_with_authorization_code_grant(true);
     /// ```
-    #[must_use] pub fn use_pkce_with_authorization_code_grant(mut self, use_pkce_with_authorization_code_grant: bool) -> Self {
+    #[must_use]
+    pub fn use_pkce_with_authorization_code_grant(
+        mut self,
+        use_pkce_with_authorization_code_grant: bool,
+    ) -> Self {
         self.use_pkce_with_authorization_code_grant = Some(use_pkce_with_authorization_code_grant);
 
         self

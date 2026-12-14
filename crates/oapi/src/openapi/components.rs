@@ -977,10 +977,8 @@ mod tests {
             "application/json",
             Content::new(Ref::from_schema_name("SharedKey")),
         );
-        let nested_item_encoding = Encoding::default().header(
-            "X-Nested",
-            Header::new(Ref::from_schema_name("SharedKey")),
-        );
+        let nested_item_encoding =
+            Encoding::default().header("X-Nested", Header::new(Ref::from_schema_name("SharedKey")));
         let item_encoding = Encoding::default()
             .header("X-Item", Header::new(Ref::from_schema_name("SharedKey")))
             .item_encoding(nested_item_encoding);
@@ -1012,23 +1010,23 @@ mod tests {
             "#/components/schemas/SharedKey2"
         );
         assert_eq!(
-            value["paths"]["/items"]["post"]["parameters"][0]["content"]["application/json"]
+            value["paths"]["/items"]["post"]["parameters"][0]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/SharedKey2"
+        );
+        assert_eq!(
+            value["paths"]["/items"]["post"]["responses"]["200"]["headers"]["X-Meta"]["content"]["application/json"]
                 ["schema"]["$ref"],
             "#/components/schemas/SharedKey2"
         );
         assert_eq!(
-            value["paths"]["/items"]["post"]["responses"]["200"]["headers"]["X-Meta"]["content"]
-                ["application/json"]["schema"]["$ref"],
+            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]["itemEncoding"]
+                ["headers"]["X-Item"]["schema"]["$ref"],
             "#/components/schemas/SharedKey2"
         );
         assert_eq!(
-            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]
-                ["itemEncoding"]["headers"]["X-Item"]["schema"]["$ref"],
-            "#/components/schemas/SharedKey2"
-        );
-        assert_eq!(
-            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]
-                ["itemEncoding"]["itemEncoding"]["headers"]["X-Nested"]["schema"]["$ref"],
+            value["paths"]["/items"]["post"]["requestBody"]["content"]["multipart/mixed"]["itemEncoding"]
+                ["itemEncoding"]["headers"]["X-Nested"]["schema"]["$ref"],
             "#/components/schemas/SharedKey2"
         );
 

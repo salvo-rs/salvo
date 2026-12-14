@@ -265,10 +265,7 @@ impl CompiledRouter {
         for (idx, seg) in segments.iter().enumerate() {
             match seg {
                 CompiledSegment::Literal(lit) => {
-                    node = node
-                        .literals
-                        .entry(lit.clone())
-                        .or_default();
+                    node = node.literals.entry(lit.clone()).or_default();
                     node.record_order(order);
                 }
                 CompiledSegment::Param(name) => {
