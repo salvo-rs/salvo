@@ -279,7 +279,6 @@ fn strip_route_prefix<'a>(raw_path: &'a str, normalized_prefix: &str) -> Option<
 /// Returns `None` when the request path equals `prefix` or does not match `prefix` on a
 /// `/` segment boundary. Prefer [`Proxy::url_path_prefix`] when non-matching paths should be
 /// rejected with `400 Bad Request` rather than forwarded to the upstream root.
-#[must_use]
 pub fn prefix_url_path_getter(prefix: impl AsRef<str>) -> UrlPartGetter {
     let normalized = normalize_route_prefix(prefix.as_ref());
     Box::new(move |req, _depot| {
