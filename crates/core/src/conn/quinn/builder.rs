@@ -144,8 +144,8 @@ impl Builder {
             .map_err(|e| IoError::other(format!("invalid connection: {e}")))?;
 
         // Own every request task for the connection's entire lifetime. Dropping
-        // this future (including a server force-stop) or leaving the accept loop
-        // aborts pending handlers instead of detaching them from the connection.
+        // this future (including a server force-stop) or aborting the connection
+        // cancels pending handlers instead of detaching them from the connection.
         let mut requests = JoinSet::new();
         // Resolving a request waits for its HEADERS frame. Keep those futures
         // owned by the connection. HTTP-only peers resolve them independently;
@@ -154,6 +154,10 @@ impl Builder {
         let mut resolving = FuturesUnordered::new();
         let mut shutting_down = false;
         loop {
+            if shutting_down && resolving.is_empty() && requests.is_empty() {
+                raw_conn.close(0u32.into(), b"graceful shutdown");
+                break;
+            }
             let waiting_headers = !resolving.is_empty();
             let resolved = tokio::select! {
                 accepted = poll_fn(|cx| {
@@ -304,6 +308,19 @@ impl Builder {
                 }
                 Err(error) => {
                     tracing::error!("error resolving request: {error:?}");
+                }
+            }
+        }
+        while !requests.is_empty() {
+            tokio::select! {
+                completed = requests.join_next() => {
+                    if let Some(Err(error)) = completed {
+                        tracing::error!(?error, "HTTP/3 request task failed");
+                    }
+                }
+                _ = conn_ctrl.aborted() => {
+                    raw_conn.close(0u32.into(), b"aborted by handler");
+                    return Ok(());
                 }
             }
         }
