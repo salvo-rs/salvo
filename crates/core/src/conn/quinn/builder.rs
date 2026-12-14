@@ -192,7 +192,7 @@ impl Builder {
                             if !error.is_h3_no_error() {
                                 tracing::error!("Connection errored with {}", error);
                             }
-                            break;
+                            return Ok(());
                         }
                     }
                     None
@@ -311,8 +311,11 @@ impl Builder {
                 }
             }
         }
+        // GOAWAY may end acceptance before handlers finish. A disconnected
+        // peer can no longer receive responses, so drop the JoinSet promptly.
         while !requests.is_empty() {
             tokio::select! {
+                _ = raw_conn.closed() => return Ok(()),
                 completed = requests.join_next() => {
                     if let Some(Err(error)) = completed {
                         tracing::error!(?error, "HTTP/3 request task failed");
