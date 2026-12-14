@@ -152,7 +152,7 @@ async fn ipv4_proxy_is_trusted_through_a_dual_stack_listener() {
         );
     }
 
-    // A mapped address of an untrusted peer stays untrusted.
+    // A mapped address of an untrusted peer stays untrusted (and is returned in canonical form).
     let issuer = issuer();
     let mut req = request(&["198.51.100.7"]);
     *req.remote_addr_mut() = "[::ffff:10.0.0.9]:443"
@@ -161,6 +161,6 @@ async fn ipv4_proxy_is_trusted_through_a_dual_stack_listener() {
         .into();
     assert_eq!(
         issuer.issue(&mut req, &Depot::new()).await,
-        Some("::ffff:10.0.0.9".parse::<IpAddr>().unwrap())
+        Some("10.0.0.9".parse::<IpAddr>().unwrap())
     );
 }

@@ -389,6 +389,10 @@ impl TusOptions {
             ));
         }
 
+        if !is_valid_upload_proto(proto) || !is_valid_upload_host(host) {
+            return Err(TusError::GenerateUploadURLError);
+        }
+
         Ok(format!("{proto}://{host}{path}/{upload_id}"))
     }
 
@@ -454,6 +458,53 @@ impl Default for TusOptions {
     }
 }
 
+fn is_valid_upload_proto(proto: &str) -> bool {
+    proto.eq_ignore_ascii_case("http") || proto.eq_ignore_ascii_case("https")
+}
+
+fn is_valid_upload_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    host.parse::<salvo_core::http::uri::Authority>()
+        .is_ok_and(|authority| !authority.host().is_empty() && authority.as_str() == host)
+}
+
+fn split_outside_quotes(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == delimiter {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+
+    parts.push(&input[start..]);
+    parts
+}
+
 fn select_forwarded_item<'a>(
     headers: &'a HeaderMap,
     name: &str,
@@ -463,15 +514,19 @@ fn select_forwarded_item<'a>(
         None => headers
             .get(name)
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.split(',').next().unwrap_or(v).trim())
-            .filter(|v| !v.is_empty()),
+            .and_then(|v| {
+                split_outside_quotes(v, ',')
+                    .into_iter()
+                    .map(str::trim)
+                    .find(|item| !item.is_empty())
+            }),
         Some(0) => None,
         Some(hops) => {
             let items: Vec<&'a str> = headers
                 .get_all(name)
                 .iter()
                 .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
+                .flat_map(|v| split_outside_quotes(v, ','))
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .collect();
@@ -481,11 +536,21 @@ fn select_forwarded_item<'a>(
 }
 
 fn parse_forwarded_entry_param<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
-    for part in entry.split(';') {
+    for part in split_outside_quotes(entry, ';') {
         let part = part.trim();
-        let (k, v) = part.split_once('=')?;
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
         if k.trim().eq_ignore_ascii_case(key) {
-            let v = v.trim().trim_matches('"');
+            let v = v.trim();
+            let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                &v[1..v.len() - 1]
+            } else {
+                v
+            };
             if !v.is_empty() {
                 return Some(v);
             }
@@ -499,7 +564,10 @@ fn parse_forwarded_entry_param<'a>(entry: &'a str, key: &str) -> Option<&'a str>
 /// Forwarded: for=192.0.2.43; proto=https; host=example.com
 #[cfg(test)]
 fn parse_forwarded_param<'a>(forwarded: &'a str, key: &str) -> Option<&'a str> {
-    let first = forwarded.split(',').next()?.trim();
+    let first = split_outside_quotes(forwarded, ',')
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty())?;
     parse_forwarded_entry_param(first, key)
 }
 
@@ -1058,5 +1126,87 @@ mod tests {
         // But since we're using tokio::select!, it depends on which branch wins
         // We'll just verify the cancel mechanism works
         assert!(context3.signal.is_cancelled());
+    }
+
+    #[test]
+    fn test_parse_forwarded_quote_aware_and_skips_empty_segments() {
+        // Quoted values with `,`, `;`, `\"`, and `\\` must not split the entry or parameters.
+        let forwarded = r#"by="a,b;c\"d\\"; ; invalid_segment; proto=https; host="uploads.example:8443", for=198.51.100.2; proto=http; host=second.example"#;
+        assert_eq!(parse_forwarded_param(forwarded, "proto"), Some("https"));
+        assert_eq!(
+            parse_forwarded_param(forwarded, "host"),
+            Some("uploads.example:8443")
+        );
+
+        // Hop counting must not be fooled by commas inside quoted values.
+        let mut headers = HeaderMap::new();
+        headers.insert("forwarded", forwarded.parse().unwrap());
+        let selected = TusOptions::extract_host_and_proto(
+            &headers,
+            true,
+            Some(2),
+            HostProto {
+                proto: "http",
+                host: "direct.internal",
+            },
+        );
+        assert_eq!(selected.proto, "https");
+        assert_eq!(selected.host, "uploads.example:8443");
+    }
+
+    #[test]
+    fn test_generate_upload_url_rejects_invalid_proto_and_host() {
+        let options = TusOptions {
+            relative_location: false,
+            respect_forwarded_headers: true,
+            ..TusOptions::default()
+        };
+
+        for bad_proto in ["javascript", "file", "ftp", "http://evil"] {
+            let mut req = Request::default();
+            req.headers_mut()
+                .insert("x-forwarded-host", "uploads.example".parse().unwrap());
+            req.headers_mut()
+                .insert("x-forwarded-proto", bad_proto.parse().unwrap());
+            assert!(
+                matches!(
+                    options.generate_upload_url(&mut req, "abc123"),
+                    Err(TusError::GenerateUploadURLError)
+                ),
+                "expected invalid proto to be rejected: {bad_proto}"
+            );
+        }
+
+        for bad_host in [
+            "user@evil.example",
+            "evil.example/injected",
+            "evil.example?x=1",
+            "evil.example#frag",
+            "bad host",
+        ] {
+            let mut req = Request::default();
+            req.headers_mut()
+                .insert("x-forwarded-host", bad_host.parse().unwrap());
+            req.headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            assert!(
+                matches!(
+                    options.generate_upload_url(&mut req, "abc123"),
+                    Err(TusError::GenerateUploadURLError)
+                ),
+                "expected invalid host to be rejected: {bad_host}"
+            );
+        }
+
+        // Valid IPv6 authority and uppercase HTTPS scheme are accepted.
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert("x-forwarded-host", "[::1]:8443".parse().unwrap());
+        req.headers_mut()
+            .insert("x-forwarded-proto", "HTTPS".parse().unwrap());
+        assert_eq!(
+            options.generate_upload_url(&mut req, "abc123").unwrap(),
+            "HTTPS://[::1]:8443/tus-files/abc123"
+        );
     }
 }

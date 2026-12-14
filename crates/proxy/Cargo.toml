@@ -60,7 +60,7 @@ tempfile = { workspace = true }
 salvo-csrf = { workspace = true, features = ["cookie-store", "hmac-cipher"] }
 tracing-test = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
-salvo_core = { workspace = true, features = ["http1", "server", "server-handle", "test"] }
+salvo_core = { workspace = true, features = ["http1", "multipart", "server", "server-handle", "test"] }
 # Both backends on purpose: this makes rustls unable to pick a provider from crate features,
 # which is exactly the situation that used to panic when building the default HTTPS connector.
 rustls = { workspace = true, features = ["aws-lc-rs", "ring"] }

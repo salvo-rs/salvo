@@ -50,7 +50,7 @@ use salvo_core::http::header::{
     SET_COOKIE, UPGRADE, VARY,
 };
 use salvo_core::http::uri::Uri;
-use salvo_core::http::{ReqBody, ResBody, StatusCode};
+use salvo_core::http::{Method, ReqBody, ResBody, StatusCode};
 use salvo_core::routing::normalize_url_path;
 use salvo_core::{
     BoxedError, Depot, Error, FlowCtrl, Handler, Request, Response, async_trait, cfg_feature,
@@ -723,6 +723,7 @@ where
         let mut request_builder = hyper::Request::builder()
             .method(req.method())
             .uri(&forward_url);
+        let had_content_length = req.headers().contains_key(CONTENT_LENGTH);
         let connection_headers = connection_header_names(req.headers());
         let upgrade_type = get_upgrade_type(req.headers());
         for (key, value) in req.headers() {
@@ -784,7 +785,26 @@ where
         // Middleware may have consumed or replaced the body. Never reuse the
         // inbound length; let the client frame streams with an unknown length.
         if let Some(length) = hyper::body::Body::size_hint(&body).exact() {
-            request_builder = request_builder.header(CONTENT_LENGTH, length);
+            let method = req.method();
+            let anticipates_body = !matches!(
+                *method,
+                Method::GET
+                    | Method::HEAD
+                    | Method::DELETE
+                    | Method::OPTIONS
+                    | Method::TRACE
+                    | Method::CONNECT
+            );
+            let should_send_content_length = if length > 0 {
+                true
+            } else if *method == Method::TRACE {
+                false
+            } else {
+                anticipates_body || had_content_length
+            };
+            if should_send_content_length {
+                request_builder = request_builder.header(CONTENT_LENGTH, length);
+            }
         }
         request_builder.body(body).map_err(Error::other)
     }
@@ -2169,5 +2189,83 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             upstream_error_status(&wrapped_io_timeout),
             StatusCode::GATEWAY_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn test_build_proxied_request_content_length_zero_rules() {
+        let proxy = Proxy::new("http://example.com", HyperClient::default());
+        let depot = Depot::new();
+
+        // Bodyless methods without inbound Content-Length must not get Content-Length: 0.
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::TRACE,
+            Method::CONNECT,
+        ] {
+            let mut request = Request::new();
+            *request.method_mut() = method.clone();
+            let proxied = proxy
+                .build_proxied_request(&mut request, &depot)
+                .await
+                .unwrap();
+            assert!(
+                !proxied.headers().contains_key(CONTENT_LENGTH),
+                "{method} without inbound Content-Length should not inject Content-Length: 0"
+            );
+        }
+
+        // Bodyless methods (except TRACE) preserve Content-Length: 0 when explicitly sent inbound.
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::CONNECT,
+        ] {
+            let mut request = Request::new();
+            *request.method_mut() = method.clone();
+            request
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            let proxied = proxy
+                .build_proxied_request(&mut request, &depot)
+                .await
+                .unwrap();
+            assert_eq!(
+                proxied.headers().get(CONTENT_LENGTH),
+                Some(&HeaderValue::from_static("0")),
+                "{method} with inbound Content-Length: 0 should preserve it"
+            );
+        }
+
+        // TRACE must never emit Content-Length: 0 even if inbound carried Content-Length.
+        let mut trace_req = Request::new();
+        *trace_req.method_mut() = Method::TRACE;
+        trace_req
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        let proxied_trace = proxy
+            .build_proxied_request(&mut trace_req, &depot)
+            .await
+            .unwrap();
+        assert!(!proxied_trace.headers().contains_key(CONTENT_LENGTH));
+
+        // Methods that anticipate a body (POST, PUT, PATCH) still emit Content-Length: 0.
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let mut request = Request::new();
+            *request.method_mut() = method.clone();
+            let proxied = proxy
+                .build_proxied_request(&mut request, &depot)
+                .await
+                .unwrap();
+            assert_eq!(
+                proxied.headers().get(CONTENT_LENGTH),
+                Some(&HeaderValue::from_static("0")),
+                "{method} should still include Content-Length: 0"
+            );
+        }
     }
 }
