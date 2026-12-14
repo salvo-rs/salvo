@@ -60,6 +60,7 @@ impl Handler for Waiting {
 enum Stop {
     Forceful,
     Disconnect,
+    DisconnectDuringShutdown,
     GracefulTimeout,
     Graceful,
     HandlerAbort,
@@ -145,6 +146,16 @@ async fn requests_are_released(stop: Stop) {
     match stop {
         Stop::Forceful => handle.stop_forceful(),
         Stop::Disconnect => connection.close(0u32.into(), b"client disconnected"),
+        Stop::DisconnectDuringShutdown => {
+            handle.stop_graceful(None);
+            assert!(
+                timeout(Duration::from_millis(100), &mut server_task)
+                    .await
+                    .is_err()
+            );
+            assert!(dropped_rx.try_recv().is_err());
+            connection.close(0u32.into(), b"client disconnected during drain");
+        }
         Stop::GracefulTimeout => handle.stop_graceful(Some(Duration::from_millis(50))),
         Stop::HandlerAbort => release.notify_waiters(),
         Stop::Graceful => {
@@ -191,7 +202,7 @@ async fn requests_are_released(stop: Stop) {
     }
     if !matches!(
         stop,
-        Stop::Graceful | Stop::Forceful | Stop::GracefulTimeout
+        Stop::Graceful | Stop::DisconnectDuringShutdown | Stop::Forceful | Stop::GracefulTimeout
     ) {
         handle.stop_forceful();
     }
@@ -227,4 +238,9 @@ async fn graceful_stop_drains_h3_requests() {
 #[tokio::test]
 async fn handler_abort_releases_other_h3_requests() {
     requests_are_released(Stop::HandlerAbort).await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_during_graceful_stop_releases_h3_requests() {
+    requests_are_released(Stop::DisconnectDuringShutdown).await;
 }

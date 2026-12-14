@@ -376,16 +376,15 @@ pub fn http_range(data: &[u8]) {
         (1024u64, data)
     };
     let header = String::from_utf8_lossy(raw_header);
-    let effective_size = size.min(i64::MAX as u64);
     if let Ok(ranges) = HttpRange::parse(&header, size) {
         for range in &ranges {
             assert!(range.length > 0);
-            assert!(range.start < effective_size);
+            assert!(range.start < size);
             let end = range
                 .start
                 .checked_add(range.length)
                 .expect("normalized HttpRange start + length must not overflow");
-            assert!(end <= effective_size);
+            assert!(end <= size);
         }
         if !ranges.is_empty() && ranges.len() <= 64 {
             let formatted = ranges

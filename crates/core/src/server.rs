@@ -50,25 +50,20 @@ fn reap_finished_connections(connections: &mut JoinSet<()>) {
 struct ConnectionGuard {
     alive: Arc<AtomicUsize>,
     notify: Arc<Notify>,
-    graceful_stop: CancellationToken,
 }
 
 #[cfg(feature = "server-handle")]
 impl ConnectionGuard {
-    fn new(alive: Arc<AtomicUsize>, notify: Arc<Notify>, graceful_stop: CancellationToken) -> Self {
+    fn new(alive: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
         alive.fetch_add(1, Ordering::Release);
-        Self {
-            alive,
-            notify,
-            graceful_stop,
-        }
+        Self { alive, notify }
     }
 }
 
 #[cfg(feature = "server-handle")]
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        if self.alive.fetch_sub(1, Ordering::AcqRel) == 1 && self.graceful_stop.is_cancelled() {
+        if self.alive.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.notify.notify_one();
         }
     }
@@ -478,7 +473,6 @@ impl<A: Acceptor + Send> Server<A> {
                                 let connection_guard = ConnectionGuard::new(
                                     alive_connections.clone(),
                                     notify.clone(),
-                                    graceful_stop_token.clone(),
                                 );
                                 let upgrade_scope = conn_ctrl.upgrade_scope();
                                 let service = service.clone();
