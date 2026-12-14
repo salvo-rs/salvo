@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Updated `saysion` and `certon` workspace requirements to `0.6.1` to align
+  cryptography/randomness dependencies and pull in OCSP/AIA redirect hardening.
+- Aligned `examples/Cargo.toml` `parking_lot` dependency to `0.13`. (#2098)
+
+### Fixed
+
+- Harden HTTP/3 graceful shutdown on idle connections, drain in-flight request
+  tasks while releasing handlers on transport failure or disconnect, eliminate
+  the `ConnectionGuard::drop` shutdown notification race, and enforce strict
+  unsigned `u64` parsing/clamping in `HttpRange::parse`. (#2094)
+- Harden `TrustedProxyIssuer` `X-Real-IP` fallback and IP canonicalization in
+  `salvo-rate-limiter`, use `subtle::ConstantTimeEq` in `salvo-csrf`, fix
+  RFC 7239 `Forwarded` parsing / upload host validation / Windows NTFS ADS
+  sanitization in `salvo-tus`, and omit `Content-Length: 0` on bodyless
+  requests in `salvo-proxy`. (#2095)
+- Fix `salvo-oapi-macros` panics on shadowed std-container type aliases and
+  incomplete `#[serde(content = "...")]` attributes, complete nested `$ref`
+  rewriting with RFC 6901 pointer escaping in `salvo-oapi`, add
+  `#[allow(non_camel_case_types)]` in `salvo-craft-macros`, and clean up
+  workspace clippy warnings. (#2096, #2097)
+
 ## [2.0.0-rc.1] - 2026-12-12
 
 ### Migration from rc.0
