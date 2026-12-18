@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use certon::error::StorageError;
 use certon::storage::{KeyInfo, LockToken, Storage};
+use jiff::Timestamp;
 use salvo_core::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -38,7 +38,7 @@ impl Storage for MemoryStorage {
                 value.to_vec(),
                 KeyInfo {
                     key: key.into(),
-                    modified: SystemTime::now().into(),
+                    modified: Timestamp::now(),
                     size: value.len() as u64,
                     is_terminal: true,
                 },
@@ -98,7 +98,7 @@ impl Storage for MemoryStorage {
         if values.keys().any(|name| is_child(name, key)) {
             return Ok(KeyInfo {
                 key: key.into(),
-                modified: SystemTime::now().into(),
+                modified: Timestamp::now(),
                 size: 0,
                 is_terminal: false,
             });

@@ -96,7 +96,7 @@ full = [
     "serve-static-embed",
     "otel",
     "oapi",
-    "oapi-full",
+    "oapi-preset",
     "rfc9457",
     "aws-lc-rs",
     "matched-path",
@@ -184,7 +184,7 @@ oapi = [
     "salvo-oapi/rapidoc",
     "salvo-oapi/redoc",
 ]
-oapi-full = ["oapi", "salvo-oapi/full"]
+oapi-preset = ["oapi", "salvo-oapi/preset"]
 rfc9457 = ["salvo_core/rfc9457", "salvo-oapi?/rfc9457"]
 aws-lc-rs = [
     "salvo_core/aws-lc-rs",

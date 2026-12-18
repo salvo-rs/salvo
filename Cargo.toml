@@ -48,7 +48,7 @@ salvo-craft = { version = "2.0.0-rc.2", path = "crates/craft", default-features 
 salvo-craft-macros = { version = "2.0.0-rc.2", path = "crates/craft-macros", default-features = false }
 salvo-tus = { version = "2.0.0-rc.2", path = "crates/tus", default-features = false }
 
-certon = { version = "0.6.1", default-features = false }
+certon = { version = "0.7", default-features = false }
 
 aead = "0.6"
 aes-gcm = "0.11"
@@ -58,7 +58,7 @@ async-trait = "0.1"
 assert-json-diff = "2"
 base64 = "0.23"
 bytes = "1"
-bcrypt = "0.19.2"
+bcrypt = "0.19.3"
 cookie = "0.18"
 chacha20poly1305 = "0.11"
 chardetng = "1.0"
@@ -76,7 +76,7 @@ futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
 h3-datagram = "0.0.3"
 headers = "0.4"
-http = "1.5"
+http = "1.6"
 http-body-util = "0.1"
 hmac = "0.13"
 hex = "0.4"
@@ -84,6 +84,7 @@ hyper = { version = "1", default-features = false }
 hyper-rustls = { version = "0.27", default-features = false }
 hyper-util = { version = "0.1", default-features = true }
 indexmap = "2"
+jiff = { version = "1", default-features = false }
 jsonwebtoken = "12"
 mime = "0.3"
 mime-infer = "6"
@@ -112,7 +113,7 @@ reqwest = { version = "0.13", default-features = false }
 rust_decimal = "1"
 rustls = { version = "0.23.46", default-features = false }
 rust-embed = { version = ">= 6, <= 9" }
-saysion = "0.6.1"
+saysion = "0.7"
 serde = "1"
 serde_json = "1"
 serde-xml-rs = "0.8"
@@ -137,12 +138,12 @@ tokio-tungstenite = { version = "0.30", default-features = false }
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false }
 tracing = "0.1"
-tracing-test = "0.2.1"
+tracing-test = "0.2.6"
 ulid = { version = "3", default-features = false }
 url = "2"
 uuid = "1"
 x509-parser = "0.18"
-xxhash-rust = "0.8.6"
+xxhash-rust = "0.8.21"
 
 # Compress
 brotli = { version = "9", default-features = false }

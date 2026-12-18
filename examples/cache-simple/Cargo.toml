@@ -8,6 +8,6 @@ rust-version.workspace = true
 [dependencies]
 salvo = { workspace = true, features = ["cache"] }
 tokio = { workspace = true, features = ["macros"] }
-time.workspace = true
+jiff = { workspace = true, features = ["std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

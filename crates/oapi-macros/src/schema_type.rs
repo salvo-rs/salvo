@@ -52,6 +52,11 @@ pub(crate) fn is_known_type_path(path: &Path) -> bool {
             "time",
             "Date" | "PrimitiveDateTime" | "OffsetDateTime" | "Duration",
         ]
+        | [
+            "jiff",
+            "Timestamp" | "ZonedDateTime" | "Span" | "SignedDuration",
+        ]
+        | ["jiff", "civil", "Date" | "Time" | "DateTime"]
         | ["rust_decimal", "Decimal"]
         | ["url", "Url"]
         | ["uuid", "Uuid"]
@@ -147,6 +152,7 @@ impl SchemaType<'_> {
             feature = "ulid",
             feature = "uuid",
             feature = "time",
+            feature = "jiff",
             feature = "compact_str"
         )))]
         {
@@ -161,6 +167,7 @@ impl SchemaType<'_> {
             feature = "ulid",
             feature = "uuid",
             feature = "time",
+            feature = "jiff",
             feature = "compact_str"
         ))]
         {
@@ -194,6 +201,19 @@ impl SchemaType<'_> {
                 primitive = matches!(
                     name,
                     "Date" | "PrimitiveDateTime" | "OffsetDateTime" | "Duration"
+                );
+            }
+            #[cfg(feature = "jiff")]
+            if !primitive {
+                primitive = matches!(
+                    name,
+                    "Timestamp"
+                        | "ZonedDateTime"
+                        | "Span"
+                        | "SignedDuration"
+                        | "Date"
+                        | "Time"
+                        | "DateTime"
                 );
             }
             #[cfg(feature = "compact_str")]
@@ -337,11 +357,17 @@ impl TryToTokens for SchemaType<'_> {
                 schema_type_tokens(tokens, &oapi, SchemaTypeInner::Number, self.nullable)
             }
             #[cfg(feature = "chrono")]
-            "DateTime" | "NaiveDateTime" | "NaiveDate" | "NaiveTime" => {
+            "NaiveDateTime" | "NaiveDate" | "NaiveTime" => {
                 schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable)
             }
+            #[cfg(any(feature = "chrono", feature = "jiff"))]
+            "DateTime" => schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable),
+            #[cfg(any(feature = "chrono", feature = "time", feature = "jiff"))]
+            "Date" => schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable),
             #[cfg(any(feature = "chrono", feature = "time"))]
-            "Date" | "Duration" => {
+            "Duration" => schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable),
+            #[cfg(feature = "jiff")]
+            "Timestamp" | "ZonedDateTime" | "Time" | "Span" | "SignedDuration" => {
                 schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable)
             }
             #[cfg(feature = "compact_str")]
@@ -436,6 +462,7 @@ impl Type<'_> {
             feature = "ulid",
             feature = "uuid",
             feature = "time",
+            feature = "jiff",
             feature = "compact_str"
         )))]
         {
@@ -450,6 +477,7 @@ impl Type<'_> {
             feature = "ulid",
             feature = "uuid",
             feature = "time",
+            feature = "jiff",
             feature = "compact_str"
         ))]
         {
@@ -483,6 +511,20 @@ impl Type<'_> {
             #[cfg(feature = "time")]
             if !known_format {
                 known_format = matches!(name, "Date" | "PrimitiveDateTime" | "OffsetDateTime");
+            }
+
+            #[cfg(feature = "jiff")]
+            if !known_format {
+                known_format = matches!(
+                    name,
+                    "Timestamp"
+                        | "ZonedDateTime"
+                        | "Span"
+                        | "SignedDuration"
+                        | "Date"
+                        | "Time"
+                        | "DateTime"
+                );
             }
 
             #[cfg(feature = "compact_str")]
@@ -560,7 +602,7 @@ impl TryToTokens for Type<'_> {
             "NaiveDate" => {
                 tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Date) })
             }
-            #[cfg(feature = "chrono")]
+            #[cfg(any(feature = "chrono", feature = "jiff"))]
             "DateTime" => {
                 tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::DateTime) })
             }
@@ -572,8 +614,18 @@ impl TryToTokens for Type<'_> {
             "CompactString" => {
                 tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::String) })
             }
-            #[cfg(feature = "time")]
+            #[cfg(any(feature = "time", feature = "jiff"))]
             "Date" => tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Date) }),
+            #[cfg(feature = "jiff")]
+            "Time" => tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Time) }),
+            #[cfg(feature = "jiff")]
+            "Timestamp" | "ZonedDateTime" => {
+                tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::DateTime) })
+            }
+            #[cfg(feature = "jiff")]
+            "Span" | "SignedDuration" => {
+                tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Duration) })
+            }
             #[cfg(feature = "url")]
             "Url" => tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Url) }),
             #[cfg(feature = "ulid")]

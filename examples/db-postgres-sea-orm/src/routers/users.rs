@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{EncodingKey, encode};
 use salvo::prelude::*;
 use salvo_oapi::endpoint;
 use salvo_oapi::extract::{HeaderParam, JsonBody, PathParam};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, ModelTrait, QueryFilter};
-use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::auth_user;
@@ -373,10 +373,10 @@ async fn get_access_token(
         return;
     }
 
-    let exp = OffsetDateTime::now_utc() + Duration::days(1);
+    let exp = Timestamp::now() + SignedDuration::from_hours(24);
     let claim = JwtClaims {
         username: user.username.clone(),
-        exp: exp.unix_timestamp(),
+        exp: exp.as_second(),
     };
     let token = encode(
         &jsonwebtoken::Header::default(),

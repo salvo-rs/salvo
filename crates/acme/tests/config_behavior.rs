@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rcgen::{CertificateParams, CertificateSigningRequestParams, CertifiedIssuer, IsCa, KeyPair};
 use salvo_acme::{AcmeConfig, AcmeListener, CertIssuer, IssuedCertificate, OcspConfig};
@@ -37,13 +37,13 @@ impl CertIssuer for LocalIssuer {
     ) -> salvo_acme::certon::Result<IssuedCertificate> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let mut request = CertificateSigningRequestParams::from_der(&csr.to_vec().into()).unwrap();
-        let now = time::OffsetDateTime::now_utc();
+        let now = SystemTime::now();
         if self.expiring_first && call == 0 {
-            request.params.not_before = now - time::Duration::days(50);
-            request.params.not_after = now + time::Duration::days(40);
+            request.params.not_before = (now - Duration::from_secs(50 * 86_400)).into();
+            request.params.not_after = (now + Duration::from_secs(40 * 86_400)).into();
         } else {
-            request.params.not_before = now - time::Duration::minutes(1);
-            request.params.not_after = now + time::Duration::days(90);
+            request.params.not_before = (now - Duration::from_secs(60)).into();
+            request.params.not_after = (now + Duration::from_secs(90 * 86_400)).into();
         }
         let certificate = request.signed_by(&self.ca).unwrap();
         Ok(IssuedCertificate {

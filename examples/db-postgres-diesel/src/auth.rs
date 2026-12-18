@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use diesel::prelude::*;
+use jiff::Timestamp;
 use jsonwebtoken::{DecodingKey, Validation, decode};
 use salvo::prelude::*;
 use salvo_oapi::endpoint;
 use salvo_oapi::extract::HeaderParam;
-use time::OffsetDateTime;
 
 use crate::db::DbPool;
 use crate::models::users::User;
@@ -45,7 +45,7 @@ pub fn auth_user(
     };
 
     // ✅ Check token expiration
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = Timestamp::now().as_second();
     if decoded.claims.exp < current_timestamp {
         println!("⏰ Token expired at {}", decoded.claims.exp);
         res.status_code(StatusCode::UNAUTHORIZED);

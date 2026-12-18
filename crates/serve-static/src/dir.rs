@@ -10,8 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
-use std::time::SystemTime;
 
+use jiff::Timestamp;
 use salvo_core::fs::{NamedFile, extension_content_encoding};
 use salvo_core::handler::Handler;
 use salvo_core::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
@@ -22,8 +22,6 @@ use salvo_core::routing::{decode_url_path, encode_url_path, redirect_to_dir_url}
 use salvo_core::writing::Text;
 use salvo_core::{Depot, FlowCtrl, IntoVecString, async_trait};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
-use time::macros::format_description;
 use tokio::fs::DirEntry;
 
 use super::path_policy::{self, Resolution};
@@ -728,7 +726,7 @@ impl CurrentInfo {
 struct FileInfo {
     name: String,
     size: u64,
-    modified: OffsetDateTime,
+    modified: Timestamp,
 }
 impl FileInfo {
     #[inline]
@@ -739,15 +737,16 @@ impl FileInfo {
             size: metadata.len(),
             modified: metadata
                 .modified()
-                .unwrap_or_else(|_| SystemTime::now())
-                .into(),
+                .ok()
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .unwrap_or_else(Timestamp::now),
         }
     }
 }
 #[derive(Serialize, Deserialize, Debug)]
 struct DirInfo {
     name: String,
-    modified: OffsetDateTime,
+    modified: Timestamp,
 }
 impl DirInfo {
     #[inline]
@@ -756,8 +755,9 @@ impl DirInfo {
             name,
             modified: metadata
                 .modified()
-                .unwrap_or_else(|_| SystemTime::now())
-                .into(),
+                .ok()
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .unwrap_or_else(Timestamp::now),
         }
     }
 }
@@ -1188,7 +1188,6 @@ fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
     if current.dirs.is_empty() && current.files.is_empty() {
         xml.push_str("No files");
     } else {
-        let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
         for dir in &current.dirs {
             if xml.exceeded {
                 return None;
@@ -1197,7 +1196,7 @@ fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
                 xml,
                 "<dir><name>{}</name><modified>{}</modified><link>{}</link></dir>",
                 xml_escape(&dir.name),
-                dir.modified.format(&format).unwrap_or_else(|_| "-".into()),
+                dir.modified.strftime("%Y-%m-%d %H:%M:%S"),
                 encode_url_path(&dir.name),
             );
         }
@@ -1209,7 +1208,7 @@ fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
                 xml,
                 "<file><name>{}</name><modified>{}</modified><size>{}</size><link>{}</link></file>",
                 xml_escape(&file.name),
-                file.modified.format(&format).unwrap_or_else(|_| "-".into()),
+                file.modified.strftime("%Y-%m-%d %H:%M:%S"),
                 file.size,
                 encode_url_path(&file.name),
             );
@@ -1303,7 +1302,6 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
             html,
             "</th><th>Name</th><th>Last modified</th><th>Size</th></tr>"
         );
-        let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
         for dir in &current.dirs {
             if html.exceeded {
                 return None;
@@ -1314,7 +1312,7 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
                 DIR_ICON,
                 encode_url_path(&dir.name),
                 xml_escape(&dir.name),
-                dir.modified.format(&format).unwrap_or_else(|_| "-".into()),
+                dir.modified.strftime("%Y-%m-%d %H:%M:%S"),
             );
         }
         for file in &current.files {
@@ -1327,7 +1325,7 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
                 FILE_ICON,
                 encode_url_path(&file.name),
                 xml_escape(&file.name),
-                file.modified.format(&format).unwrap_or_else(|_| "-".into()),
+                file.modified.strftime("%Y-%m-%d %H:%M:%S"),
                 human_size(file.size)
             );
         }
@@ -1341,7 +1339,6 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
 }
 fn list_text(current: &CurrentInfo, limit: usize) -> Option<String> {
     use std::fmt::Write;
-    let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
     let mut txt = ListingOutput::new(limit);
     let _ = write!(txt, "Directory: {}\n\n", current.path);
     for dir in &current.dirs {
@@ -1351,7 +1348,7 @@ fn list_text(current: &CurrentInfo, limit: usize) -> Option<String> {
         let _ = writeln!(
             txt,
             "[DIR]  {}  {}",
-            dir.modified.format(&format).unwrap_or_else(|_| "-".into()),
+            dir.modified.strftime("%Y-%m-%d %H:%M:%S"),
             dir.name,
         );
     }
@@ -1363,7 +1360,7 @@ fn list_text(current: &CurrentInfo, limit: usize) -> Option<String> {
             txt,
             "{:>10}  {}  {}",
             human_size(file.size),
-            file.modified.format(&format).unwrap_or_else(|_| "-".into()),
+            file.modified.strftime("%Y-%m-%d %H:%M:%S"),
             file.name,
         );
     }

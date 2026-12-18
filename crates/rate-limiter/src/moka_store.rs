@@ -155,7 +155,7 @@ where
                 let retain_for = if expires {
                     // reset() is expressed in whole Unix seconds. Retain through
                     // that whole second so rounding cannot expire a live window.
-                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    let now = jiff::Timestamp::now().as_second();
                     let seconds = guard
                         .reset(quota)
                         .await

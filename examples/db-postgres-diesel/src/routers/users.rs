@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use diesel::prelude::*;
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{EncodingKey, encode};
 use salvo::prelude::*;
 use salvo_oapi::endpoint;
 use salvo_oapi::extract::{HeaderParam, JsonBody, PathParam};
-use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::auth_user;
@@ -365,10 +365,10 @@ fn get_access_token(
         return;
     }
 
-    let exp = OffsetDateTime::now_utc() + Duration::days(1);
+    let exp = Timestamp::now() + SignedDuration::from_hours(24);
     let claim = JwtClaims {
         username: user.username.clone(),
-        exp: exp.unix_timestamp(),
+        exp: exp.as_second(),
     };
     let token = encode(
         &jsonwebtoken::Header::default(),

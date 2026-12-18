@@ -64,6 +64,8 @@ Multiple OpenAPI documentation UIs are available:
 
 # Crate Features
 
+- **`preset`** - Recommended batteries-included feature bundle (all UIs, YAML, `rfc9457`, `anyhow`, `jiff`, `uuid`, `ulid`, `url`, `decimal`, `smallvec`, `indexmap`, `compact_str`, `non-strict-integers`)
+
 ## Serialization
 
 - **`yaml`** - Enable YAML serialization of OpenAPI objects
@@ -75,6 +77,8 @@ Multiple OpenAPI documentation UIs are available:
   - `Date` and `NaiveDate` use `format: date`
 
 - **`time`** - Support for `time` crate types (`OffsetDateTime`, `PrimitiveDateTime`, `Date`, `Duration`)
+
+- **`jiff`** - Support for `jiff` crate types (`Timestamp`, `ZonedDateTime`, `civil::Date`, `civil::Time`, `civil::DateTime`, `Span`, `SignedDuration`)
 
 - **`decimal`** - Support for `rust_decimal::Decimal` as String (default)
 

@@ -25,6 +25,7 @@ embed = ["dep:rust-embed", "dep:hex"]
 
 [dependencies]
 hex = { workspace = true, optional = true }
+jiff = { workspace = true, features = ["std", "serde"] }
 mime = { workspace = true }
 mime-infer = { workspace = true }
 path-slash = { workspace = true }
@@ -33,7 +34,6 @@ rust-embed = { workspace = true, optional = true }
 salvo_core = { workspace = true, default-features = false, features = ["fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-time = { workspace = true, features = ["formatting", "macros", "serde"] }
 tracing = { workspace = true }
 tokio = { workspace = true }
 

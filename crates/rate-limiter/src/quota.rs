@@ -3,8 +3,8 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::hash::Hash;
 
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
-use time::Duration;
 
 /// Used to get quota settings, for example from a database.
 pub trait QuotaGetter<Key>: Send + Sync + 'static {
@@ -27,53 +27,53 @@ pub struct BasicQuota {
     /// The limit of requests.
     pub limit: usize,
     /// The period of requests.
-    pub period: Duration,
+    pub period: SignedDuration,
 }
 impl BasicQuota {
     /// Creates a new `BasicQuota`.
     #[must_use]
-    pub const fn new(limit: usize, period: Duration) -> Self {
+    pub const fn new(limit: usize, period: SignedDuration) -> Self {
         Self { limit, period }
     }
 
     /// Sets the limit of the quota per second.
     #[must_use]
     pub const fn per_second(limit: usize) -> Self {
-        Self::new(limit, Duration::seconds(1))
+        Self::new(limit, SignedDuration::from_secs(1))
     }
     /// Creates a quota with a custom number of seconds.
     #[must_use]
     pub const fn set_seconds(limit: usize, seconds: i64) -> Self {
-        Self::new(limit, Duration::seconds(seconds))
+        Self::new(limit, SignedDuration::from_secs(seconds))
     }
 
     /// Sets the limit of the quota per minute.
     #[must_use]
     pub const fn per_minute(limit: usize) -> Self {
-        Self::new(limit, Duration::seconds(60))
+        Self::new(limit, SignedDuration::from_secs(60))
     }
     /// Creates a quota with a custom number of minutes.
     #[must_use]
     pub const fn set_minutes(limit: usize, minutes: i64) -> Self {
-        Self::new(limit, Duration::seconds(60 * minutes))
+        Self::new(limit, SignedDuration::from_secs(60 * minutes))
     }
 
     /// Sets the limit of the quota per hour.
     #[must_use]
     pub const fn per_hour(limit: usize) -> Self {
-        Self::new(limit, Duration::seconds(3600))
+        Self::new(limit, SignedDuration::from_secs(3600))
     }
     /// Creates a quota with a custom number of hours.
     #[must_use]
     pub const fn set_hours(limit: usize, hours: i64) -> Self {
-        Self::new(limit, Duration::seconds(3600 * hours))
+        Self::new(limit, SignedDuration::from_secs(3600 * hours))
     }
 
     pub(crate) fn normalized(&self) -> Self {
         let mut quota = self.clone();
         quota.limit = quota.limit.max(1);
-        if quota.period <= Duration::ZERO {
-            quota.period = Duration::seconds(1);
+        if quota.period <= SignedDuration::ZERO {
+            quota.period = SignedDuration::from_secs(1);
         }
         quota
     }
@@ -86,14 +86,14 @@ pub struct CelledQuota {
     /// The limit of requests.
     pub limit: usize,
     /// The period of requests.
-    pub period: Duration,
+    pub period: SignedDuration,
     /// The number of cells the period is split into.
     pub cells: usize,
 }
 impl CelledQuota {
     /// Creates a new `CelledQuota`.
     #[must_use]
-    pub const fn new(limit: usize, cells: usize, period: Duration) -> Self {
+    pub const fn new(limit: usize, cells: usize, period: SignedDuration) -> Self {
         Self {
             limit,
             cells,
@@ -104,45 +104,45 @@ impl CelledQuota {
     /// Sets the limit of the quota per second.
     #[must_use]
     pub const fn per_second(limit: usize, cells: usize) -> Self {
-        Self::new(limit, cells, Duration::seconds(1))
+        Self::new(limit, cells, SignedDuration::from_secs(1))
     }
     /// Creates a quota with a custom number of seconds.
     #[must_use]
     pub const fn set_seconds(limit: usize, cells: usize, seconds: i64) -> Self {
-        Self::new(limit, cells, Duration::seconds(seconds))
+        Self::new(limit, cells, SignedDuration::from_secs(seconds))
     }
 
     /// Sets the limit of the quota per minute.
     #[must_use]
     pub const fn per_minute(limit: usize, cells: usize) -> Self {
-        Self::new(limit, cells, Duration::seconds(60))
+        Self::new(limit, cells, SignedDuration::from_secs(60))
     }
     /// Creates a quota with a custom number of minutes.
     #[must_use]
     pub const fn set_minutes(limit: usize, cells: usize, minutes: i64) -> Self {
-        Self::new(limit, cells, Duration::seconds(60 * minutes))
+        Self::new(limit, cells, SignedDuration::from_secs(60 * minutes))
     }
 
     /// Sets the limit of the quota per hour.
     #[must_use]
     pub const fn per_hour(limit: usize, cells: usize) -> Self {
-        Self::new(limit, cells, Duration::seconds(3600))
+        Self::new(limit, cells, SignedDuration::from_secs(3600))
     }
     /// Creates a quota with a custom number of hours.
     #[must_use]
     pub const fn set_hours(limit: usize, cells: usize, hours: i64) -> Self {
-        Self::new(limit, cells, Duration::seconds(3600 * hours))
+        Self::new(limit, cells, SignedDuration::from_secs(3600 * hours))
     }
 
     pub(crate) fn normalized(&self) -> Self {
         let mut quota = self.clone();
         quota.limit = quota.limit.max(1);
-        if quota.period <= Duration::ZERO {
-            quota.period = Duration::seconds(1);
+        if quota.period <= SignedDuration::ZERO {
+            quota.period = SignedDuration::from_secs(1);
         }
         quota.cells = quota.cells.max(1).min(quota.limit).min(u32::MAX as usize);
 
-        let max_nonzero_cells = usize::try_from(quota.period.whole_nanoseconds())
+        let max_nonzero_cells = usize::try_from(quota.period.as_nanos())
             .unwrap_or(usize::MAX)
             .max(1);
         quota.cells = quota.cells.min(max_nonzero_cells);
@@ -175,27 +175,27 @@ mod tests {
     fn test_basic_quota() {
         let quota = BasicQuota::per_second(10);
         assert_eq!(quota.limit, 10);
-        assert_eq!(quota.period, Duration::seconds(1));
+        assert_eq!(quota.period, SignedDuration::from_secs(1));
 
         let quota = BasicQuota::set_seconds(15, 2);
         assert_eq!(quota.limit, 15);
-        assert_eq!(quota.period, Duration::seconds(2));
+        assert_eq!(quota.period, SignedDuration::from_secs(2));
 
         let quota = BasicQuota::per_minute(10);
         assert_eq!(quota.limit, 10);
-        assert_eq!(quota.period, Duration::seconds(60));
+        assert_eq!(quota.period, SignedDuration::from_secs(60));
 
         let quota = BasicQuota::set_minutes(15, 2);
         assert_eq!(quota.limit, 15);
-        assert_eq!(quota.period, Duration::seconds(120));
+        assert_eq!(quota.period, SignedDuration::from_secs(120));
 
         let quota = BasicQuota::per_hour(10);
         assert_eq!(quota.limit, 10);
-        assert_eq!(quota.period, Duration::seconds(3600));
+        assert_eq!(quota.period, SignedDuration::from_secs(3600));
 
         let quota = BasicQuota::set_hours(15, 2);
         assert_eq!(quota.limit, 15);
-        assert_eq!(quota.period, Duration::seconds(7200));
+        assert_eq!(quota.period, SignedDuration::from_secs(7200));
     }
 
     #[test]
@@ -203,7 +203,7 @@ mod tests {
         let quota = BasicQuota::set_seconds(0, 0).normalized();
 
         assert_eq!(quota.limit, 1);
-        assert_eq!(quota.period, Duration::seconds(1));
+        assert_eq!(quota.period, SignedDuration::from_secs(1));
     }
 
     #[test]
@@ -211,43 +211,43 @@ mod tests {
         let quota = CelledQuota::per_second(10, 3);
         assert_eq!(quota.limit, 10);
         assert_eq!(quota.cells, 3);
-        assert_eq!(quota.period, Duration::seconds(1));
+        assert_eq!(quota.period, SignedDuration::from_secs(1));
 
         let quota = CelledQuota::set_seconds(15, 7, 2);
         assert_eq!(quota.limit, 15);
         assert_eq!(quota.cells, 7);
-        assert_eq!(quota.period, Duration::seconds(2));
+        assert_eq!(quota.period, SignedDuration::from_secs(2));
 
         let quota = CelledQuota::per_minute(10, 9);
         assert_eq!(quota.limit, 10);
         assert_eq!(quota.cells, 9);
-        assert_eq!(quota.period, Duration::seconds(60));
+        assert_eq!(quota.period, SignedDuration::from_secs(60));
 
         let quota = CelledQuota::set_minutes(15, 7, 2);
         assert_eq!(quota.limit, 15);
         assert_eq!(quota.cells, 7);
-        assert_eq!(quota.period, Duration::seconds(120));
+        assert_eq!(quota.period, SignedDuration::from_secs(120));
 
         let quota = CelledQuota::per_hour(10, 3);
         assert_eq!(quota.limit, 10);
         assert_eq!(quota.cells, 3);
-        assert_eq!(quota.period, Duration::seconds(3600));
+        assert_eq!(quota.period, SignedDuration::from_secs(3600));
 
         let quota = CelledQuota::set_hours(15, 6, 2);
         assert_eq!(quota.limit, 15);
         assert_eq!(quota.cells, 6);
-        assert_eq!(quota.period, Duration::seconds(7200));
+        assert_eq!(quota.period, SignedDuration::from_secs(7200));
     }
 
     #[test]
     fn test_celled_quota_normalized() {
-        let quota = CelledQuota::new(0, 0, Duration::seconds(0)).normalized();
+        let quota = CelledQuota::new(0, 0, SignedDuration::from_secs(0)).normalized();
 
         assert_eq!(quota.limit, 1);
         assert_eq!(quota.cells, 1);
-        assert_eq!(quota.period, Duration::seconds(1));
+        assert_eq!(quota.period, SignedDuration::from_secs(1));
 
-        let quota = CelledQuota::new(10, 10, Duration::nanoseconds(1)).normalized();
+        let quota = CelledQuota::new(10, 10, SignedDuration::from_nanos(1)).normalized();
         assert_eq!(quota.cells, 1);
     }
 }

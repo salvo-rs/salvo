@@ -53,7 +53,7 @@
 //! use salvo::jwt_auth::{ConstDecoder, HeaderFinder, install_crypto_provider};
 //! use salvo::prelude::*;
 //! use serde::{Deserialize, Serialize};
-//! use time::{Duration, OffsetDateTime};
+//! use jiff::{SignedDuration, Timestamp};
 //!
 //! const SECRET_KEY: &str = "YOUR_SECRET_KEY"; // In production, use a secure key management solution
 //!
@@ -88,10 +88,10 @@
 //!             res.render(Text::Html(LOGIN_HTML));
 //!             return Ok(());
 //!         }
-//!         let exp = OffsetDateTime::now_utc() + Duration::days(14);
+//!         let exp = Timestamp::now() + SignedDuration::from_hours(14 * 24);
 //!         let claim = JwtClaims {
 //!             username,
-//!             exp: exp.unix_timestamp(),
+//!             exp: exp.as_second(),
 //!         };
 //!         let token = jsonwebtoken::encode(
 //!             &jsonwebtoken::Header::default(),
@@ -564,11 +564,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use jiff::{SignedDuration, Timestamp};
     use jsonwebtoken::EncodingKey;
     use salvo_core::prelude::*;
     use salvo_core::test::{ResponseExt, TestClient};
     use serde::{Deserialize, Serialize};
-    use time::{Duration, OffsetDateTime};
 
     use super::*;
 
@@ -586,7 +586,7 @@ mod tests {
     fn create_test_token(secret: &[u8], exp_days: i64) -> String {
         let claim = JwtClaims {
             user: "test_user".into(),
-            exp: (OffsetDateTime::now_utc() + Duration::days(exp_days)).unix_timestamp(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(exp_days * 24)).as_second(),
         };
         encode_test_token(&claim, &EncodingKey::from_secret(secret).unwrap())
     }
@@ -1113,7 +1113,7 @@ mod tests {
 
         let claim = JwtClaims {
             user: "root".into(),
-            exp: (OffsetDateTime::now_utc() + Duration::days(1)).unix_timestamp(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second(),
         };
 
         let token = encode_test_token(&claim, &EncodingKey::from_secret(b"ABCDEF").unwrap());
@@ -1234,7 +1234,7 @@ mod tests {
 
         let claim = JwtClaims {
             user: "admin".into(),
-            exp: (OffsetDateTime::now_utc() + Duration::days(1)).unix_timestamp(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second(),
         };
         let token = encode_test_token(&claim, &EncodingKey::from_secret(b"SECRET").unwrap());
 
@@ -1267,7 +1267,7 @@ mod tests {
 
         let claim = JwtClaims {
             user: "proxy_user".into(),
-            exp: (OffsetDateTime::now_utc() + Duration::days(1)).unix_timestamp(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second(),
         };
         let token = encode_test_token(&claim, &EncodingKey::from_secret(b"SECRET").unwrap());
 
@@ -1344,7 +1344,7 @@ mod tests {
 
         let claim = JwtClaims {
             user: "test".into(),
-            exp: (OffsetDateTime::now_utc() + Duration::days(1)).unix_timestamp(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second(),
         };
         let token = encode_test_token(&claim, &EncodingKey::from_secret(b"SECRET").unwrap());
 
