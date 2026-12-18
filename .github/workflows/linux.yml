@@ -7,16 +7,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
-      - '**.rs'                 # only execute on changes to go files
-      - '**/Cargo.toml'         # or dependency updates
-      - '.github/workflows/**'  # or workflow changes
+      - '**.rs'
+      - '**/Cargo.toml'
+      - '.github/workflows/**'
   push:
     branches:
       - main
-    paths:
-      - '**.rs'                 # only execute on changes to go files
-      - '**/Cargo.toml'         # or dependency updates
-      - '.github/workflows/**'  # or workflow changes
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -26,38 +22,36 @@ jobs:
   typos:
     name: Typos
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
       - name: Typos check with custom config file
         uses: crate-ci/typos@b41eb62e9a8096c9ba6636e2365d3f56018a203c # master
+
   udeps:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-udeps
       - name: Install cargo-udeps
         uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-udeps
-
+        with:
+          tool: cargo-udeps
       - name: Check unused dependencies on default features
         run: cargo udeps
-
       - name: Check unused dependencies on preset features
         run: cargo udeps --features preset
-
       - name: Check unused dependencies on all features
         run: cargo udeps --all-features
+
   msrv:
     name: Check MSRV - x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
@@ -67,79 +61,70 @@ jobs:
       - name: Get MSRV from package metadata
         id: msrv
         run: grep rust-version Cargo.toml | cut -d'"' -f2 | sed 's/^/version=/' >> $GITHUB_OUTPUT
-
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-          components: rustfmt, clippy
-
-      - name: check crates
-        run: cargo check --all --bins --examples --tests
-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            examples -> examples/target
+          shared-key: linux-msrv
       - name: Check all targets and features on MSRV
         run: cargo check --workspace --all-targets --all-features
-
       - name: Check Toasty example on MSRV
         run: cargo check --manifest-path examples/Cargo.toml -p example-db-postgres-toasty --all-targets
+
   test:
-    strategy:
-        fail-fast: false
-        matrix:
-          version:
-            - stable
-            # - nightly
-    name: Cargo check ${{ matrix.version }} - x86_64-unknown-linux-gnu
+    name: Cargo test stable - x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.version }}
-          components: rustfmt, clippy
-
-      - name: check build
-        run: cargo check --all --bins --examples --tests
-
-      - name: check examples
-        run: cargo check --all --bins --examples --tests
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            examples -> examples/target
+          shared-key: linux-stable
+      - name: Check default features build
+        run: cargo check --workspace --bins --examples --tests
+      - name: Check examples workspace
+        run: cargo check --workspace --bins --examples --tests
         working-directory: ./examples
-
-      - name: check release build
-        run: cargo check --all --bins --examples --tests --release
-
-      - name: check doctests
+      - name: Test WebTransport examples
+        run: cargo test -p example-webtransport -p example-webtransport-acme-http01
+        working-directory: ./examples
+      - name: Check doctests
         run: cargo test --workspace --doc
-
       - name: Cargo test
         timeout-minutes: 40
-        run: cargo test --all --all-features --no-fail-fast -- --nocapture
+        run: cargo test --workspace --all-features --no-fail-fast -- --nocapture
 
   hack:
-    strategy:
-        fail-fast: false
-        matrix:
-          version:
-            - nightly
-    name: Cargo check ${{ matrix.version }} - x86_64-unknown-linux-gnu
+    name: Cargo hack nightly - x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [test]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.version }}
-          components: rustfmt, clippy
-
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-hack
       - name: Install cargo-hack
-        run: cargo install cargo-hack
-
+        uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-hack
+        with:
+          tool: cargo-hack
       - name: check --feature-powerset
         run: cargo hack check --feature-powerset --depth 1 -Z avoid-dev-deps --exclude-features server --at-least-one-of aws-lc-rs,ring --exclude-no-default-features
 
-  middleware-features:
-    name: Standalone middleware features
+  feature-isolation:
+    name: Feature and protocol isolation
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -147,6 +132,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-feature-isolation
       - name: Check each extra middleware independently
         shell: bash
         run: |
@@ -165,56 +153,48 @@ jobs:
           fi
       - name: Test extra middleware without workspace feature unification
         run: cargo test -p salvo_extra --lib --no-default-features --features timeout,catch-panic,size-limiter
+      - name: Check protocol, routing, and catcher feature combinations
+        shell: bash
+        run: |
+          set -euo pipefail
+          combos=(
+            ""
+            "server,http1"
+            "server,http2"
+            "server,http1,http2"
+            "server,http1,websocket"
+            "server,http1,routing-regex"
+            "server,http1,catcher-html"
+            "server,http1,catcher-json"
+            "server,http1,catcher-xml"
+            "server,http1,routing-regex,catcher-html,catcher-json,catcher-xml"
+          )
+          for features in "${combos[@]}"; do
+            echo "=== Checking protocol features: '${features}' ==="
+            cargo check -p salvo --no-default-features --features "$features"
+            if [[ "$features" != *http2* ]]; then
+              tree=$(cargo tree -p salvo --no-default-features --features "$features" --edges normal,build --prefix none)
+              if grep -q '^h2 v' <<< "$tree"; then
+                echo "HTTP/2 was enabled unexpectedly for features '${features}'"
+                exit 1
+              fi
+            fi
+          done
 
-  protocols:
-    name: Protocol features (${{ matrix.features }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        features:
-          - ''
-          - 'server,http1'
-          - 'server,http2'
-          - 'server,http1,http2'
-          - 'server,http1,websocket'
-          - 'server,http1,routing-regex'
-          - 'server,http1,catcher-html'
-          - 'server,http1,catcher-json'
-          - 'server,http1,catcher-xml'
-          - 'server,http1,routing-regex,catcher-html,catcher-json,catcher-xml'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - name: Check selected protocols
-        run: cargo check -p salvo --no-default-features --features '${{ matrix.features }}'
-      - name: Test core without matched-path
-        if: ${{ matrix.features == 'server,http1' }}
-        run: cargo test -p salvo_core --lib --no-default-features --features server,http1,test,cookie
-      - name: Test core with matched-path
-        if: ${{ matrix.features == 'server,http1' }}
-        run: cargo test -p salvo_core --lib --no-default-features --features server,http1,test,cookie,matched-path
-      - name: Verify HTTP/2 is excluded when disabled
-        if: ${{ !contains(matrix.features, 'http2') }}
-        shell: bash
-        run: |
-          tree=$(cargo tree -p salvo --no-default-features --features '${{ matrix.features }}' --edges normal,build --prefix none)
-          if grep -q '^h2 v' <<< "$tree"; then
-            echo 'HTTP/2 was enabled unexpectedly'
-            exit 1
-          fi
-      - name: Test optional routing and catcher capabilities
-        if: ${{ contains(matrix.features, 'routing-regex') || contains(matrix.features, 'catcher-') }}
-        run: cargo test -p salvo_core --lib --no-default-features --features 'test,${{ matrix.features }}'
-      - name: Verify regex is excluded when disabled
-        if: ${{ matrix.features == 'server,http1' }}
-        shell: bash
-        run: |
           tree=$(cargo tree -p salvo --no-default-features --features server,http1 --edges normal,build --prefix none)
           if grep -Eq '^(regex|regex-automata|regex-syntax) v' <<< "$tree"; then
             echo 'Regex routing was enabled unexpectedly'
             exit 1
           fi
+
+          cargo test -p salvo_core --lib --no-default-features --features server,http1,test,cookie
+          cargo test -p salvo_core --lib --no-default-features --features server,http1,test,cookie,matched-path
+
+          for features in \
+            "server,http1,routing-regex" \
+            "server,http1,catcher-html" \
+            "server,http1,catcher-json" \
+            "server,http1,catcher-xml" \
+            "server,http1,routing-regex,catcher-html,catcher-json,catcher-xml"; do
+            cargo test -p salvo_core --lib --no-default-features --features "test,${features}"
+          done

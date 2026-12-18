@@ -1,0 +1,163 @@
+name: Performance benchmarks
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite to run (all, criterion, static_roots, cache_headers, cache_chunks, guard_state, stream_pressure, runtime_costs)
+        type: string
+        default: all
+      baseline:
+        description: Commit or ref to compare with the selected revision (for runtime_costs)
+        type: string
+        default: HEAD^
+  schedule:
+    - cron: '0 5 * * 0'
+  pull_request:
+    paths: &bench_paths
+      - 'benchmarks/**'
+      - 'crates/*/benches/**'
+      - '.github/workflows/benchmarks.yml'
+      - '.github/scripts/test_performance_paths.py'
+  push:
+    branches: [main]
+    paths: *bench_paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  criterion:
+    if: ${{ !github.event.inputs.suite || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'criterion' }}
+    name: Core routing and dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: bench-criterion
+      - name: Run Criterion benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-artifacts
+          rustc -Vv > benchmark-artifacts/environment.txt
+          lscpu >> benchmark-artifacts/environment.txt
+          cargo generate-lockfile 2>&1 | tee benchmark-artifacts/resolve.log
+          cp Cargo.lock benchmark-artifacts/Cargo.lock
+          cargo bench --locked -p salvo_core --bench router_detect --bench service_dispatch -- \
+            --noplot --sample-size 20 --warm-up-time 1 --measurement-time 2 \
+            2>&1 | tee benchmark-artifacts/criterion.log
+      - name: Upload benchmark results and environment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-criterion-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            benchmark-artifacts/
+            target/criterion/
+          if-no-files-found: warn
+          retention-days: 30
+
+  microbenchmarks:
+    if: ${{ !github.event.inputs.suite || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'static_roots' || github.event.inputs.suite == 'cache_headers' || github.event.inputs.suite == 'cache_chunks' || github.event.inputs.suite == 'guard_state' || github.event.inputs.suite == 'stream_pressure' }}
+    name: Crate microbenchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: bench-micro
+      - name: Run selected crate microbenchmarks
+        env:
+          SUITE: ${{ github.event.inputs.suite || 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          run_bench() {
+            local dir="$1" pkg="$2" bench="$3" samples="$4"
+            mkdir -p "target/${dir}"
+            git rev-parse HEAD > "target/${dir}/commit.txt"
+            rustc -Vv > "target/${dir}/rustc.txt"
+            lscpu > "target/${dir}/cpu.txt"
+            cp Cargo.lock "target/${dir}/Cargo.lock"
+            cargo build --release --locked -p "$pkg" --bench "$bench" --message-format=json > "target/${dir}/build.jsonl"
+            executable=$(python3 -c 'import json,sys; rows=(json.loads(line) for line in open(sys.argv[1])); print(next(r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")==sys.argv[2] and r.get("executable")))' "target/${dir}/build.jsonl" "$bench")
+            SALVO_BENCH_SAMPLES="$samples" /usr/bin/time -v -o "target/${dir}/resources.txt" "$executable" | tee "target/${dir}/samples.csv"
+          }
+          if [[ "$SUITE" == "all" || "$SUITE" == "static_roots" ]]; then
+            run_bench perf-p01 salvo-serve-static static_roots 128
+          fi
+          if [[ "$SUITE" == "all" || "$SUITE" == "cache_headers" ]]; then
+            run_bench perf-p02 salvo-cache cache_headers 128
+          fi
+          if [[ "$SUITE" == "all" || "$SUITE" == "cache_chunks" ]]; then
+            run_bench perf-p03 salvo-cache cache_chunks 128
+          fi
+          if [[ "$SUITE" == "all" || "$SUITE" == "guard_state" ]]; then
+            run_bench perf-p04 salvo-rate-limiter guard_state 128
+          fi
+          if [[ "$SUITE" == "all" || "$SUITE" == "stream_pressure" ]]; then
+            run_bench perf-p05 salvo-compression stream_pressure 16
+            python3 crates/compression/benches/check_stream_pressure_csv.py target/perf-p05/samples.csv crates/compression/benches/results/stream_pressure-windows.csv
+          fi
+      - name: Preserve microbenchmark evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: microbenchmarks-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/perf-p0*/
+          retention-days: 30
+          if-no-files-found: warn
+
+  runtime-costs:
+    if: ${{ !github.event.inputs.suite || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'runtime_costs' }}
+    name: Runtime and feature costs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BENCHMARK_BASELINE: ${{ github.event.inputs.baseline || github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: bench-runtime-costs
+      - name: Record host and profile revisions and features
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/perf-p06
+          lscpu > target/perf-p06/cpu.txt
+          if [[ "$BENCHMARK_BASELINE" =~ ^0+$ ]]; then BENCHMARK_BASELINE=HEAD^; fi
+          python3 benchmarks/measure_runtime_costs.py --baseline "$BENCHMARK_BASELINE" --jobs 2 --samples 128
+          python3 benchmarks/summarize_runtime_costs.py target/perf-p06
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          CARGO_BUILD_TARGET="$host" python3 benchmarks/smoke_configured_artifacts.py
+      - name: Preserve comparison evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: perf-p06-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/perf-p06/
+            !target/perf-p06/revisions/**
+          retention-days: 30
+          if-no-files-found: warn

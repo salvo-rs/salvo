@@ -1,0 +1,40 @@
+name: CI and release contracts
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths: &policy_paths
+      - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
+      - '.github/workflows/**'
+      - '.github/dependabot.yml'
+      - '.github/scripts/*.py'
+      - 'benchmarks/*.py'
+  push:
+    branches: [main]
+    paths: *policy_paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 -m pip install 'PyYAML==6.0.3'
+      - name: Run CI, workflow, release, and benchmark harness policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test_workflow_policy.py
+          python3 .github/scripts/test_release_preflight.py
+          python3 .github/scripts/test_check_published.py
+          python3 .github/scripts/test_audit_policy.py
+          python3 .github/scripts/test_run_coverage.py
+          python3 .github/scripts/test_performance_paths.py
+          python3 -m unittest discover -s benchmarks -p 'test_*.py'

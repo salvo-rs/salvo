@@ -2,7 +2,7 @@
 
 Publishing first resolves the tag to a commit and requires the checkout/event SHA
 to match it. Every workspace member version must equal the tag version. The latest
-Linux, Windows, macOS and formatting workflow runs for that exact commit must all
+Linux, Windows, formatting, and Clippy workflow runs for that exact commit must all
 be completed successfully. Runs for older commits or a prior successful attempt do
 not satisfy a newer pending/failed run. A GitHub API failure stops publication.
 

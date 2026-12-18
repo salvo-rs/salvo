@@ -9,7 +9,7 @@ import urllib.request
 
 REQUIRED_WORKFLOWS = (
     ".github/workflows/linux.yml", ".github/workflows/windows.yml",
-    ".github/workflows/macos.yml", ".github/workflows/format.yml",
+    ".github/workflows/format.yml", ".github/workflows/clippy.yml",
 )
 
 

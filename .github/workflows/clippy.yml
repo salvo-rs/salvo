@@ -1,13 +1,15 @@
 name: Clippy correctness
+
 permissions:
   contents: read
+
 on:
   workflow_dispatch:
   pull_request:
     paths: ['**.rs', '**/Cargo.toml', '.github/workflows/clippy.yml', '.github/CLIPPY.md']
   push:
     branches: [main]
-    paths: ['**.rs', '**/Cargo.toml', '.github/workflows/clippy.yml', '.github/CLIPPY.md']
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
@@ -22,6 +24,9 @@ jobs:
         with:
           toolchain: '1.99.1'
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: clippy
       - name: Record environment and resolve dependencies
         run: |
           mkdir -p clippy-artifacts

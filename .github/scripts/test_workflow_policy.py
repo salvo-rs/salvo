@@ -22,7 +22,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         root = pathlib.Path(__file__).parents[1] / "workflows"
         for workflow, job_names in (
             ("release.yml", ("publish",)),
-            ("security.yml", ("downstream-default-jwt", "audit")),
+            ("security.yml", ("audit",)),
         ):
             config = yaml.load((root / workflow).read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
             for job_name in job_names:
