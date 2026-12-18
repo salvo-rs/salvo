@@ -492,14 +492,14 @@ dependencies = [
 
 [[package]]
 name = "salvo"
-version = "2.0.0-rc.2"
+version = "2.0.0-rc.3"
 dependencies = [
  "salvo_core",
 ]
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.2"
+version = "2.0.0-rc.3"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.2"
+version = "2.0.0-rc.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.2"
+version = "2.0.0-rc.3"
 dependencies = [
  "proc-macro2",
  "quote",
