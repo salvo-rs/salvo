@@ -18,7 +18,7 @@ authors = [
 
 [features]
 default = ["fs", "multipart"]
-full = [
+preset = [
     "fs",
     "multipart",
     "swagger-ui",

@@ -64,6 +64,8 @@ Multiple OpenAPI documentation UIs are available:
 
 # Crate Features
 
+- **`preset`** - Recommended batteries-included feature bundle (all UIs, YAML, `rfc9457`, `anyhow`, `jiff`, `uuid`, `ulid`, `url`, `decimal`, `smallvec`, `indexmap`, `compact_str`, `non-strict-integers`)
+
 ## Serialization
 
 - **`yaml`** - Enable YAML serialization of OpenAPI objects
