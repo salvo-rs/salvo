@@ -41,6 +41,7 @@ quinn = ["salvo_core/quinn", "dep:futures-util", "dep:quinn"]
 [dependencies]
 certon = { workspace = true, default-features = false, features = ["zerossl", "dns-01"] }
 futures-util = { workspace = true, features = ["io"], optional = true }
+jiff = { workspace = true, features = ["std"] }
 quinn = { workspace = true, optional = true, default-features = false, features = [
     "runtime-tokio",
 ] }
