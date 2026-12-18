@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.3] - 2026-12-18
+
+### Migration from rc.2
+
+- `salvo-rate-limiter` now uses `jiff` v1 (`jiff::SignedDuration` and
+  `jiff::Timestamp`) instead of `time`.
+- `salvo-acme` and `salvo-session` now depend on `certon` `0.7` and `saysion`
+  `0.7` (both migrated from `time` to `jiff` v1, with `saysion`'s optional
+  `redis` backend upgraded to `1.x`).
+- Opinionated convenience feature bundles that exclude mutually exclusive
+  backends or behavioral switches have been renamed from `full` to `preset` in
+  `salvo`, `salvo_core`, `salvo-acme`, `salvo-jwt-auth`, `salvo-proxy`, and
+  `salvo-oapi` (with the `salvo` facade alias renamed from `oapi-full` to
+  `oapi-preset`, and `time` / `chrono` removed from `salvo-oapi`'s `preset` in
+  favor of `jiff`). (#2100, #2101)
+
+### Added
+
+- Added an opt-in `jiff` feature to `salvo-oapi` and `salvo-oapi-macros` for
+  OpenAPI schema generation of `jiff::Timestamp`, `jiff::ZonedDateTime`,
+  `jiff::civil::Date`, `jiff::civil::Time`, `jiff::civil::DateTime`,
+  `jiff::Span`, and `jiff::SignedDuration`. (#2100)
+
+### Changed
+
+- Migrated internal date/time handling in `salvo-rate-limiter`,
+  `salvo-serve-static`, crate tests/doctests, and `examples` from `time` to
+  minimal-feature `jiff` v1 (`default-features = false`). (#2100)
+- Updated workspace dependencies (`certon` `0.7`, `saysion` `0.7`, `http` `1.6`,
+  `bcrypt` `0.19.3`, `tracing-test` `0.2.6`, `xxhash-rust` `0.8.21`). (#2100)
+
 ## [2.0.0-rc.2] - 2026-12-14
 
 ### Changed
