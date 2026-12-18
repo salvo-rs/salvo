@@ -25,7 +25,6 @@ full = [
     "scalar",
     "rapidoc",
     "redoc",
-    "chrono",
     "decimal",
     "anyhow",              # Ignore eyre, no one uses anyhow and eyre at the same time.
     "url",
