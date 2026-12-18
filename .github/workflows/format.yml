@@ -1,3 +1,8 @@
+name: "Format Code"
+
+permissions:
+  contents: read
+
 on:
   pull_request:
     paths:
@@ -7,11 +12,7 @@ on:
       - '.github/workflows/format.yml'
   push:
     branches:
-      - '*'
-
-name: "Format Code"
-permissions:
-  contents: read
+      - main
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -20,12 +21,12 @@ concurrency:
 jobs:
   format:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
-          components: rustfmt, clippy
+          components: rustfmt
       - name: Check formatting
         run: cargo +nightly fmt --all -- --check

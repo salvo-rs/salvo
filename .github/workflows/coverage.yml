@@ -4,6 +4,7 @@ permissions:
   contents: read
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/coverage.yml'
@@ -14,9 +15,10 @@ on:
     branches:
       - main
     paths:
-      - '**.rs'                 # only execute on changes to go files
-      - '**/Cargo.toml'         # or dependency updates
-      - '.github/workflows/**'  # or workflow changes
+      - '**.rs'
+      - '**/Cargo.toml'
+      - '.github/workflows/coverage.yml'
+      - '.github/scripts/run_coverage.sh'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -27,30 +29,24 @@ jobs:
     timeout-minutes: 45
     env:
       RUST_BACKTRACE: 1
-    strategy:
-      fail-fast: false
-      matrix:
-        version:
-          - '1.99.1'
-
-    name: Coverage ${{ matrix.version }} - x86_64-unknown-linux-gnu
+    name: Coverage 1.99.1 - x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.version }}
-          components: rustfmt, clippy
-
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-coverage
       - name: Verify failure diagnostics
         run: python3 .github/scripts/test_run_coverage.py
-
       - name: Install coverage tool
-        run: cargo install cargo-tarpaulin --version 0.37.6 --locked
-
+        uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-tarpaulin
+        with:
+          tool: cargo-tarpaulin@0.37.6
       - name: Generate coverage file
         run: bash .github/scripts/run_coverage.sh
-
       - name: Preserve coverage diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -59,7 +55,6 @@ jobs:
           path: coverage-artifacts/
           if-no-files-found: warn
           retention-days: 14
-
       - name: Upload to codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         env:
