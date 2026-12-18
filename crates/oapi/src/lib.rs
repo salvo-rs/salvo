@@ -438,7 +438,7 @@ impl_to_schema_primitive!(
 #[cfg(feature = "jiff")]
 impl_to_schema_primitive!(
     jiff::Timestamp,
-    jiff::Zoned,
+    jiff::ZonedDateTime,
     jiff::Span,
     jiff::SignedDuration,
     jiff::civil::Date,
@@ -1609,7 +1609,7 @@ mod tests {
                 json!({"type": "string", "format": "date-time"}),
             ),
             (
-                jiff::Zoned::to_schema(&mut components),
+                jiff::ZonedDateTime::to_schema(&mut components),
                 json!({"type": "string", "format": "date-time"}),
             ),
             (

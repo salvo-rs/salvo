@@ -12,7 +12,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 toasty = { workspace = true, default-features = false, features = ["postgresql", "jiff", "serde"] }
-jiff = { workspace = true, features = ["std", "serde"] }
+# Matches toasty 0.8's jiff integration until the vendored toasty driver is bumped to 0.12.
+jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 thiserror.workspace = true
 chrono = { workspace = true, features = ["clock", "std", "serde"] }
 serde = { workspace = true, features = ["derive"] }

@@ -52,7 +52,10 @@ pub(crate) fn is_known_type_path(path: &Path) -> bool {
             "time",
             "Date" | "PrimitiveDateTime" | "OffsetDateTime" | "Duration",
         ]
-        | ["jiff", "Timestamp" | "Zoned" | "Span" | "SignedDuration"]
+        | [
+            "jiff",
+            "Timestamp" | "ZonedDateTime" | "Span" | "SignedDuration",
+        ]
         | ["jiff", "civil", "Date" | "Time" | "DateTime"]
         | ["rust_decimal", "Decimal"]
         | ["url", "Url"]
@@ -205,7 +208,7 @@ impl SchemaType<'_> {
                 primitive = matches!(
                     name,
                     "Timestamp"
-                        | "Zoned"
+                        | "ZonedDateTime"
                         | "Span"
                         | "SignedDuration"
                         | "Date"
@@ -364,7 +367,7 @@ impl TryToTokens for SchemaType<'_> {
             #[cfg(any(feature = "chrono", feature = "time"))]
             "Duration" => schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable),
             #[cfg(feature = "jiff")]
-            "Timestamp" | "Zoned" | "Time" | "Span" | "SignedDuration" => {
+            "Timestamp" | "ZonedDateTime" | "Time" | "Span" | "SignedDuration" => {
                 schema_type_tokens(tokens, &oapi, SchemaTypeInner::String, self.nullable)
             }
             #[cfg(feature = "compact_str")]
@@ -515,7 +518,7 @@ impl Type<'_> {
                 known_format = matches!(
                     name,
                     "Timestamp"
-                        | "Zoned"
+                        | "ZonedDateTime"
                         | "Span"
                         | "SignedDuration"
                         | "Date"
@@ -616,7 +619,7 @@ impl TryToTokens for Type<'_> {
             #[cfg(feature = "jiff")]
             "Time" => tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::Time) }),
             #[cfg(feature = "jiff")]
-            "Timestamp" | "Zoned" => {
+            "Timestamp" | "ZonedDateTime" => {
                 tokens.extend(quote! { #oapi::oapi::SchemaFormat::KnownFormat(#oapi::oapi::KnownFormat::DateTime) })
             }
             #[cfg(feature = "jiff")]

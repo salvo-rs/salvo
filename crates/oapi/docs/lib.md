@@ -76,7 +76,7 @@ Multiple OpenAPI documentation UIs are available:
 
 - **`time`** - Support for `time` crate types (`OffsetDateTime`, `PrimitiveDateTime`, `Date`, `Duration`)
 
-- **`jiff`** - Support for `jiff` crate types (`Timestamp`, `Zoned`, `civil::Date`, `civil::Time`, `civil::DateTime`, `Span`, `SignedDuration`)
+- **`jiff`** - Support for `jiff` crate types (`Timestamp`, `ZonedDateTime`, `civil::Date`, `civil::Time`, `civil::DateTime`, `Span`, `SignedDuration`)
 
 - **`decimal`** - Support for `rust_decimal::Decimal` as String (default)
 

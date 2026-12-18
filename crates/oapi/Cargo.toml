@@ -86,7 +86,7 @@ http = { workspace = true }
 
 # Feature optional dependencies
 chrono = { workspace = true, optional = true }
-jiff = { workspace = true, optional = true, features = ["alloc"] }
+jiff = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 serde_norway = { workspace = true, optional = true }
@@ -116,7 +116,7 @@ serde = { workspace = true }
 smallvec = { workspace = true, features = ["serde"] }
 rust_decimal = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["alloc", "serde"] }
+jiff = { workspace = true, features = ["serde"] }
 time = { workspace = true, features = ["serde-human-readable"] }
 compact_str = { workspace = true, features = ["serde"] }
 

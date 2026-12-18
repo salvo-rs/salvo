@@ -46,7 +46,7 @@ salvo = { path = "../salvo", features = ["oapi-full", "test"], default-features 
 serde_json = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["alloc", "serde"] }
+jiff = { workspace = true, features = ["serde"] }
 assert-json-diff = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
 serde_with = { workspace = true }

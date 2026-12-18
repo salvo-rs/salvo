@@ -79,7 +79,7 @@ salvo-oapi = { path = "../crates/oapi" }
 rand_core = "0.9.3"
 
 toasty = { version = "0.8.0", default-features = false }
-jiff = { version = "0.2.23", default-features = false }
+jiff = { version = "1", default-features = false }
 
 [patch.crates-io]
 # Upstream rbdc still requires unsound lru and unmaintained PEM dependencies.

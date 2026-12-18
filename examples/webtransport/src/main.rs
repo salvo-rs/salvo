@@ -35,8 +35,8 @@ fn certificate_params(now: Timestamp) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
     // WebTransport permits certificate hashes only for short-lived certificates. Backdating by
     // one minute tolerates small clock differences while keeping the total lifetime under 14 days.
-    params.not_before = SystemTime::from(now - SignedDuration::from_mins(1)).into();
-    params.not_after = SystemTime::from(now + SignedDuration::from_hours(13 * 24)).into();
+    params.not_before = SystemTime::try_from(now - SignedDuration::from_mins(1))?.into();
+    params.not_after = SystemTime::try_from(now + SignedDuration::from_hours(13 * 24))?.into();
     Ok(params)
 }
 
