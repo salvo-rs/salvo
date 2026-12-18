@@ -31,7 +31,6 @@ full = [
     "url",
     "ulid",
     "uuid",
-    "time",
     "jiff",
     "smallvec",
     "indexmap",
