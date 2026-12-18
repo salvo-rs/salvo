@@ -1,9 +1,9 @@
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{self, EncodingKey};
 use salvo::http::{Method, StatusError};
 use salvo::jwt_auth::{ConstDecoder, QueryFinder};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
-use time::{Duration, OffsetDateTime};
 
 const SECRET_KEY: &str = "YOUR SECRET_KEY";
 
@@ -17,14 +17,15 @@ pub struct JwtClaims {
 async fn main() {
     tracing_subscriber::fmt().init();
 
-    let auth_handler: JwtAuth<JwtClaims, _> =
-        JwtAuth::new(ConstDecoder::from_secret(SECRET_KEY.as_bytes()).expect("JWT secret must not be empty"))
-            .finders(vec![
-                // Box::new(HeaderFinder::new()),
-                Box::new(QueryFinder::new("jwt_token")),
-                // Box::new(CookieFinder::new("jwt_token")),
-            ])
-            .force_passed(true);
+    let auth_handler: JwtAuth<JwtClaims, _> = JwtAuth::new(
+        ConstDecoder::from_secret(SECRET_KEY.as_bytes()).expect("JWT secret must not be empty"),
+    )
+    .finders(vec![
+        // Box::new(HeaderFinder::new()),
+        Box::new(QueryFinder::new("jwt_token")),
+        // Box::new(CookieFinder::new("jwt_token")),
+    ])
+    .force_passed(true);
 
     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
     Server::new(acceptor)
@@ -42,10 +43,10 @@ async fn index(req: &mut Request, depot: &mut Depot, res: &mut Response) -> anyh
             res.render(Text::Html(LOGIN_HTML));
             return Ok(());
         }
-        let exp = OffsetDateTime::now_utc() + Duration::days(14);
+        let exp = Timestamp::now() + SignedDuration::from_hours(14 * 24);
         let claim = JwtClaims {
             username,
-            exp: exp.unix_timestamp(),
+            exp: exp.as_second(),
         };
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),

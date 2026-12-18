@@ -1015,19 +1015,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
+    use jiff::Timestamp;
     use salvo_core::http::HeaderMap;
     use salvo_core::prelude::*;
     use salvo_core::test::{ResponseExt, TestClient};
-    use time::OffsetDateTime;
 
     use super::*;
 
     #[handler]
     async fn cached() -> String {
-        format!(
-            "Hello World, my birth time is {}",
-            OffsetDateTime::now_utc()
-        )
+        format!("Hello World, my birth time is {}", Timestamp::now())
     }
 
     #[derive(Debug)]
@@ -1088,7 +1085,7 @@ mod tests {
     #[handler]
     async fn server_error(res: &mut Response) {
         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(format!("error at {}", OffsetDateTime::now_utc()));
+        res.render(format!("error at {}", Timestamp::now()));
     }
 
     #[tokio::test]

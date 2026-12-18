@@ -68,7 +68,6 @@ url = "2.5.7"
 chrono = "0.4"
 sqlx = "0.9"
 rust-embed = "8.9.0"
-time = "0.3.44"
 uuid = "1.19.0"
 
 juniper = { version = "0.17.0" }
@@ -80,7 +79,7 @@ salvo-oapi = { path = "../crates/oapi" }
 rand_core = "0.9.3"
 
 toasty = { version = "0.8.0", default-features = false }
-jiff = "0.2.23"
+jiff = { version = "0.2.23", default-features = false }
 
 [patch.crates-io]
 # Upstream rbdc still requires unsound lru and unmaintained PEM dependencies.

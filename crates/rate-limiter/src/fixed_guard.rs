@@ -1,12 +1,12 @@
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 
 use super::{BasicQuota, RateGuard};
 
 /// Fixed-window rate limiter implementation.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct FixedGuard {
-    reset: OffsetDateTime,
+    reset: Timestamp,
     count: usize,
     quota: Option<BasicQuota>,
 }
@@ -22,7 +22,7 @@ impl FixedGuard {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            reset: OffsetDateTime::now_utc(),
+            reset: Timestamp::now(),
             count: 0,
             quota: None,
         }
@@ -32,14 +32,14 @@ impl FixedGuard {
 impl RateGuard for FixedGuard {
     type Quota = BasicQuota;
     async fn verify(&mut self, quota: &Self::Quota) -> bool {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let quota = quota.normalized();
         if self.quota.as_ref() != Some(&quota)
             || now > self.reset
-            || self.reset - now > quota.period
+            || self.reset.duration_since(now) > quota.period
         {
             self.quota = Some(quota.clone());
-            self.reset = now + quota.period;
+            self.reset = now.checked_add(quota.period).unwrap_or(Timestamp::MAX);
             self.count = 1;
             true
         } else if self.count < quota.limit {
@@ -56,7 +56,7 @@ impl RateGuard for FixedGuard {
     }
 
     async fn reset(&self, _: &Self::Quota) -> i64 {
-        self.reset.unix_timestamp()
+        self.reset.as_second()
     }
 
     async fn limit(&self, quota: &Self::Quota) -> usize {
@@ -67,8 +67,9 @@ impl RateGuard for FixedGuard {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
-    use time::Duration;
 
     #[test]
     fn test_fixed_guard_new() {
@@ -135,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn test_fixed_guard_verify_reset_after_period() {
         let mut guard = FixedGuard::new();
-        let quota = BasicQuota::new(2, Duration::milliseconds(100));
+        let quota = BasicQuota::new(2, SignedDuration::from_millis(100));
 
         assert!(guard.verify(&quota).await);
         assert!(guard.verify(&quota).await);
@@ -179,7 +180,10 @@ mod tests {
         assert!(guard.verify(&quota).await);
         assert!(guard.verify(&quota).await);
         assert!(!guard.verify(&quota).await);
-        assert_eq!(guard.quota.as_ref().unwrap().period, Duration::seconds(1));
+        assert_eq!(
+            guard.quota.as_ref().unwrap().period,
+            SignedDuration::from_secs(1)
+        );
     }
 
     #[tokio::test]
@@ -192,7 +196,7 @@ mod tests {
 
         // Simulate NTP stepping the system clock backward by an hour, leaving
         // `guard.reset` far further in the future than `quota.period`.
-        guard.reset = OffsetDateTime::now_utc() + Duration::hours(1);
+        guard.reset = Timestamp::now() + SignedDuration::from_hours(1);
         assert!(guard.verify(&quota).await);
         assert_eq!(guard.count, 1);
     }
@@ -213,7 +217,7 @@ mod tests {
         guard.verify(&quota).await;
 
         let reset_time = guard.reset(&quota).await;
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = Timestamp::now().as_second();
 
         // Reset time should be approximately 1 second from now
         assert!(reset_time > now);
@@ -234,5 +238,4 @@ mod tests {
         assert!(guard.verify(&quota2).await);
         assert_eq!(guard.count, 1);
     }
-
 }

@@ -99,7 +99,6 @@ xxhash-rust = { workspace = true, features = ["xxh3"], optional = true }
 [dev-dependencies]
 bytes = { workspace = true }
 salvo_core = { workspace = true, features = ["http1", "server", "test", "rustls", "ring"] }
-time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-stream = { workspace = true }
 tower = { workspace = true, features = ["limit"] }

@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use jiff::{SignedDuration, Timestamp};
 use rcgen::{CertificateParams, KeyPair};
 use salvo::conn::rustls::{Keycert, RustlsConfig};
 use salvo::prelude::*;
@@ -9,7 +10,6 @@ use salvo::proto::webtransport;
 use salvo_http3::ConnectionState;
 use salvo_http3::error::{Code, StreamError};
 use sha2::{Digest, Sha256};
-use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::pin;
 
@@ -31,17 +31,17 @@ impl CertificateHash {
     }
 }
 
-fn certificate_params(now: OffsetDateTime) -> Result<CertificateParams> {
+fn certificate_params(now: Timestamp) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
     // WebTransport permits certificate hashes only for short-lived certificates. Backdating by
     // one minute tolerates small clock differences while keeping the total lifetime under 14 days.
-    params.not_before = now - TimeDuration::minutes(1);
-    params.not_after = now + TimeDuration::days(13);
+    params.not_before = SystemTime::from(now - SignedDuration::from_mins(1)).into();
+    params.not_after = SystemTime::from(now + SignedDuration::from_hours(13 * 24)).into();
     Ok(params)
 }
 
 fn generate_certificate() -> Result<(RustlsConfig, CertificateHash)> {
-    let params = certificate_params(OffsetDateTime::now_utc())?;
+    let params = certificate_params(Timestamp::now())?;
     let signing_key = KeyPair::generate()?;
     let certificate = params.self_signed(&signing_key)?;
     let certificate_hash = Sha256::digest(certificate.der().as_ref()).into();
@@ -210,12 +210,14 @@ mod tests {
 
     #[test]
     fn certificate_parameters_meet_webtransport_requirements() {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let params = certificate_params(now).unwrap();
+        let not_before = Timestamp::try_from(SystemTime::from(params.not_before)).unwrap();
+        let not_after = Timestamp::try_from(SystemTime::from(params.not_after)).unwrap();
 
-        assert!(params.not_before <= now);
-        assert!(params.not_after >= now);
-        assert!(params.not_after - params.not_before < TimeDuration::days(14));
+        assert!(not_before <= now);
+        assert!(not_after >= now);
+        assert!(not_after.duration_since(not_before) < SignedDuration::from_hours(14 * 24));
     }
 
     #[test]

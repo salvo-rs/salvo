@@ -32,6 +32,7 @@ full = [
     "ulid",
     "uuid",
     "time",
+    "jiff",
     "smallvec",
     "indexmap",
     "yaml",
@@ -53,6 +54,7 @@ url = ["salvo-oapi-macros/url", "dep:url"]
 ulid = ["salvo-oapi-macros/ulid", "dep:ulid"]
 uuid = ["salvo-oapi-macros/uuid", "dep:uuid"]
 time = ["salvo-oapi-macros/time", "dep:time"]
+jiff = ["salvo-oapi-macros/jiff", "dep:jiff"]
 smallvec = ["salvo-oapi-macros/smallvec", "dep:smallvec"]
 indexmap = ["salvo-oapi-macros/indexmap"]
 yaml = ["dep:serde_norway"]
@@ -84,6 +86,7 @@ http = { workspace = true }
 
 # Feature optional dependencies
 chrono = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true, features = ["alloc"] }
 rust_decimal = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 serde_norway = { workspace = true, optional = true }
@@ -113,6 +116,7 @@ serde = { workspace = true }
 smallvec = { workspace = true, features = ["serde"] }
 rust_decimal = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["alloc", "serde"] }
 time = { workspace = true, features = ["serde-human-readable"] }
 compact_str = { workspace = true, features = ["serde"] }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
-use time::{Duration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 
 use super::{CelledQuota, RateGuard};
 
@@ -122,8 +122,8 @@ impl RateGuard for SlidingGuard {
     async fn reset(&self, quota: &Self::Quota) -> i64 {
         let quota = quota.normalized();
         let elapsed = Instant::now().saturating_duration_since(self.cell_start);
-        let elapsed = Duration::try_from(elapsed).unwrap_or(quota.period);
-        (OffsetDateTime::now_utc() - elapsed + quota.period).unix_timestamp()
+        let elapsed = SignedDuration::try_from(elapsed).unwrap_or(quota.period);
+        (Timestamp::now() - elapsed + quota.period).as_second()
     }
 
     async fn limit(&self, quota: &Self::Quota) -> usize {
@@ -220,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_verify_zero_cells() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(5, 0, Duration::seconds(1));
+        let quota = CelledQuota::new(5, 0, SignedDuration::from_secs(1));
 
         // Zero cells should be treated as 1
         assert!(guard.verify(&quota).await);
@@ -241,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_normalizes_tiny_cell_span() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(10, 10, Duration::nanoseconds(1));
+        let quota = CelledQuota::new(10, 10, SignedDuration::from_nanos(1));
 
         assert!(guard.verify(&quota).await);
         assert_eq!(guard.counts.len(), 1);
@@ -251,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_verify_cells_greater_than_limit() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(3, 10, Duration::seconds(1));
+        let quota = CelledQuota::new(3, 10, SignedDuration::from_secs(1));
 
         // Cells should be clamped to limit
         assert!(guard.verify(&quota).await);
@@ -261,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_clamped_cells_keep_counting() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(3, 10, Duration::seconds(1));
+        let quota = CelledQuota::new(3, 10, SignedDuration::from_secs(1));
 
         assert!(guard.verify(&quota).await);
         assert!(guard.verify(&quota).await);
@@ -274,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_verify_reset_after_period() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(2, 2, Duration::milliseconds(100));
+        let quota = CelledQuota::new(2, 2, SignedDuration::from_millis(100));
 
         assert!(guard.verify(&quota).await);
         assert!(guard.verify(&quota).await);
@@ -333,7 +333,7 @@ mod tests {
         guard.verify(&quota).await;
 
         let reset_time = guard.reset(&quota).await;
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = Timestamp::now().as_second();
 
         // Reset time should be approximately 1 second from now
         assert!(reset_time > now);
@@ -363,7 +363,7 @@ mod tests {
         // around and evicts a request that is still inside the window. The ring
         // must always cover at least the full period.
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(9, 3, Duration::seconds(1)); // 1s / 3 is not exact
+        let quota = CelledQuota::new(9, 3, SignedDuration::from_secs(1)); // 1s / 3 is not exact
         assert!(guard.verify(&quota).await);
 
         let normalized = quota.normalized();
@@ -388,7 +388,7 @@ mod tests {
         // period (cell_span = 200ms) so the head provably advances at least once
         // but cannot wrap all the way back to 0 within the test, even if the
         // wall-clock sleeps overshoot substantially on a loaded CI worker.
-        let quota = CelledQuota::new(100, 10, Duration::milliseconds(2000));
+        let quota = CelledQuota::new(100, 10, SignedDuration::from_millis(2000));
         let cells = quota.normalized().cells;
 
         assert!(guard.verify(&quota).await);
@@ -409,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_multiple_cells() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(10, 5, Duration::seconds(1));
+        let quota = CelledQuota::new(10, 5, SignedDuration::from_secs(1));
 
         guard.verify(&quota).await;
 
@@ -419,7 +419,7 @@ mod tests {
     #[tokio::test]
     async fn test_sliding_guard_fixed_interval_should_not_reject() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(4, 4, Duration::seconds(10));
+        let quota = CelledQuota::new(4, 4, SignedDuration::from_secs(10));
         let mut now = Instant::now();
 
         assert!(guard.verify_at(&quota, now));
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn rejected_retries_do_not_extend_lockout() {
         let mut guard = SlidingGuard::new();
-        let quota = CelledQuota::new(2, 2, Duration::seconds(10));
+        let quota = CelledQuota::new(2, 2, SignedDuration::from_secs(10));
         let start = Instant::now();
 
         // Fill the quota of 2 requests in cell 0 (t = 0s).

@@ -25,15 +25,15 @@ harness = false
 [features]
 default = ["moka-store", "fixed-guard", "sliding-guard"]
 full = ["moka-store", "fixed-guard", "sliding-guard"]
-moka-store = ["dep:moka"]
-fixed-guard = []
-sliding-guard = []
+moka-store = ["dep:moka", "jiff/std"]
+fixed-guard = ["jiff/std"]
+sliding-guard = ["jiff/std"]
 
 [dependencies]
+jiff = { workspace = true, features = ["serde"] }
 moka = { workspace = true, optional = true, features = ["future"] }
 salvo_core = { workspace = true, default-features = false }
 serde = { workspace = true }
-time = { workspace = true, features = ["serde"] }
 tracing = { workspace = true }
 tokio = { workspace = true }
 

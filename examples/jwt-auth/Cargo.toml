@@ -10,7 +10,7 @@ anyhow = "1"
 jsonwebtoken = { workspace = true }
 salvo = { workspace = true, features = ["anyhow", "jwt-auth"] }
 serde = { workspace = true }
-time = { workspace = true }
+jiff = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -435,6 +435,16 @@ impl_to_schema_primitive!(
     time::OffsetDateTime,
     time::Duration
 );
+#[cfg(feature = "jiff")]
+impl_to_schema_primitive!(
+    jiff::Timestamp,
+    jiff::Zoned,
+    jiff::Span,
+    jiff::SignedDuration,
+    jiff::civil::Date,
+    jiff::civil::Time,
+    jiff::civil::DateTime
+);
 #[cfg(feature = "smallvec")]
 impl<A: smallvec::Array> ToSchema for smallvec::SmallVec<A>
 where
@@ -1584,6 +1594,45 @@ mod tests {
                 "{name}: {json}",
                 json = serde_json::to_string(&schema).unwrap()
             );
+            let schema = serde_json::to_value(schema).unwrap();
+            assert_json_eq!(schema, value);
+        }
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn test_jiff_types_to_schema() {
+        let mut components = Components::new();
+        for (schema, value) in [
+            (
+                jiff::Timestamp::to_schema(&mut components),
+                json!({"type": "string", "format": "date-time"}),
+            ),
+            (
+                jiff::Zoned::to_schema(&mut components),
+                json!({"type": "string", "format": "date-time"}),
+            ),
+            (
+                jiff::civil::Date::to_schema(&mut components),
+                json!({"type": "string", "format": "date"}),
+            ),
+            (
+                jiff::civil::Time::to_schema(&mut components),
+                json!({"type": "string", "format": "time"}),
+            ),
+            (
+                jiff::civil::DateTime::to_schema(&mut components),
+                json!({"type": "string", "format": "date-time"}),
+            ),
+            (
+                jiff::Span::to_schema(&mut components),
+                json!({"type": "string", "format": "duration"}),
+            ),
+            (
+                jiff::SignedDuration::to_schema(&mut components),
+                json!({"type": "string", "format": "duration"}),
+            ),
+        ] {
             let schema = serde_json::to_value(schema).unwrap();
             assert_json_eq!(schema, value);
         }

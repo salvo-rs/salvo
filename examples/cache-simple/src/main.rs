@@ -1,9 +1,9 @@
 use std::time::Duration;
 
+use jiff::Timestamp;
 use salvo::cache::{Cache, MokaStore, RequestIssuer};
 use salvo::prelude::*;
 use salvo::writing::Text;
-use time::OffsetDateTime;
 
 // Handler for serving the home page with HTML content
 #[handler]
@@ -14,19 +14,13 @@ async fn home() -> Text<&'static str> {
 // Handler for short-lived cached response (5 seconds)
 #[handler]
 async fn short() -> String {
-    format!(
-        "Hello World, my birth time is {}",
-        OffsetDateTime::now_utc()
-    )
+    format!("Hello World, my birth time is {}", Timestamp::now())
 }
 
 // Handler for long-lived cached response (1 minute)
 #[handler]
 async fn long() -> String {
-    format!(
-        "Hello World, my birth time is {}",
-        OffsetDateTime::now_utc()
-    )
+    format!("Hello World, my birth time is {}", Timestamp::now())
 }
 
 #[tokio::main]

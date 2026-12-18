@@ -75,7 +75,7 @@ salvo = { path = "../salvo", default-features = false, features = [
     "_jwt-auth",
     "anyhow",
 ] }
-time.workspace = true
+jiff = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true
