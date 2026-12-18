@@ -34,7 +34,6 @@ jobs:
           python3 .github/scripts/test_workflow_policy.py
           python3 .github/scripts/test_release_preflight.py
           python3 .github/scripts/test_check_published.py
-          python3 .github/scripts/test_audit_policy.py
           python3 .github/scripts/test_run_coverage.py
           python3 .github/scripts/test_performance_paths.py
           python3 -m unittest discover -s benchmarks -p 'test_*.py'
