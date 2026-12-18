@@ -34,7 +34,7 @@ default = [
     "matched-path",
     "unix",
 ]
-full = [
+preset = [
     "routing-regex",
     "catcher-html",
     "catcher-json",

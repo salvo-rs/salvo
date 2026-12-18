@@ -34,8 +34,8 @@ pub struct HyperClient<C> {
 /// provider explicitly keeps rustls from panicking when feature unification makes both backends
 /// available at once.
 ///
-/// `ring` wins when both features are on. `aws-lc-rs` is what `default` and `full` select, and
-/// the `salvo` crate always pulls this one in through `salvo-proxy/full`, so `ring` can only be
+/// `ring` wins when both features are on. `aws-lc-rs` is what `default` and `preset` select, and
+/// the `salvo` crate pulls this one in by default, so `ring` can only be
 /// there because it was asked for. It also keeps this in step with `ReqwestClient::default`,
 /// which still has to install ring as the process default for `reqwest`'s sake: were the two to
 /// disagree, which provider this function returns would depend on whether a `ReqwestClient` had

@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["aws-lc-rs"]
-full = ["quinn", "aws-lc-rs"]
+preset = ["quinn", "aws-lc-rs"]
 aws-lc-rs = [
     "certon/aws-lc-rsa-keys",
     "rcgen/aws_lc_rs",
