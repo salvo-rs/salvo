@@ -8,6 +8,7 @@
 //! | Feature | Description | Default? |
 //! | --- | --- | :---: |
 //! | `cookie` | Support for Cookie | ✔️ |
+//! | `preset` | Recommended batteries-included feature bundle (`aws-lc-rs`, `anyhow`, protocols, and middlewares) | ❌ |
 //! | `server` | Built-in Server implementation | ✔️ |
 //! | `server-handle` | Expose a [`ServerHandle`](salvo_core::server::ServerHandle) for graceful/forced shutdown | ✔️ |
 //! | `http1` | Support for HTTP 1.1 protocol | ✔️ |
@@ -77,7 +78,7 @@
 //! salvo = { version = "1", default-features = false, features = ["server", "http1"] }
 //! ```
 //!
-//! Add other features as needed. Cargo features are additive: `full`, `http2`,
+//! Add other features as needed. Cargo features are additive: `preset`, `http2`,
 //! `http2-cleartext`, or dependencies that enable Hyper's HTTP/2 support (such as
 //! `proxy`, `acme`, and the OIDC client in `jwt-auth`) will compile `h2` again.
 //!

@@ -53,8 +53,8 @@ jobs:
       - name: Check unused dependencies on default features
         run: cargo udeps
 
-      - name: Check unused dependencies on full features
-        run: cargo udeps --features full
+      - name: Check unused dependencies on preset features
+        run: cargo udeps --features preset
 
       - name: Check unused dependencies on all features
         run: cargo udeps --all-features

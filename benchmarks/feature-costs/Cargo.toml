@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [features]
-full = ["salvo/full"]
+preset = ["salvo/preset"]
 
 [dependencies]
 salvo = { path = "../../crates/salvo", default-features = false, features = ["server", "http1"] }

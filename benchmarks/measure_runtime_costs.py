@@ -195,7 +195,7 @@ def feature_costs(args, output):
     if target != (manifest.parent / "target").resolve():
         raise RuntimeError("feature profiling only cleans the fixture default target directory")
     records = {}
-    for label, flags in (("minimal", []), ("full", ["--features", "full"])):
+    for label, flags in (("minimal", []), ("preset", ["--features", "preset"])):
         directory = output / f"feature-{label}"
         directory.mkdir(exist_ok=True)
         command(["cargo", "generate-lockfile", "--manifest-path", str(manifest)], ROOT,

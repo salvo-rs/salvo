@@ -41,7 +41,7 @@ default = [
     "aws-lc-rs",
     "matched-path",
 ]
-full = [
+preset = [
     "routing-regex",
     "catcher-html",
     "catcher-json",
