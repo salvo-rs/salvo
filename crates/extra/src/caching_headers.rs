@@ -43,7 +43,7 @@ fn can_revalidate(req: &Request, res: &Response) -> bool {
 ///
 /// Etags can be compared using a strong method or a weak
 /// method. By default, this handler allows weak comparison. To change
-/// this setting, construct your handler with `Etag::new().strong()`.
+/// this setting, construct your handler with `ETag::new().strong()`.
 /// See [`etag::EntityTag`](https://docs.rs/etag/latest/etag/struct.EntityTag.html#comparison)
 /// for further documentation.
 #[derive(Default, Clone, Copy, Debug)]
@@ -59,7 +59,7 @@ impl ETag {
     }
 
     /// Configures this handler to use strong content-based etag comparison only. See
-    /// [`etag::EntityTag`](https://docs.rs/etag/3.0.0/etag/struct.EntityTag.html#comparison)
+    /// [`etag::EntityTag`](https://docs.rs/etag/latest/etag/struct.EntityTag.html#comparison)
     /// for further documentation on the differences between strong
     /// and weak etag comparison.
     #[must_use]
