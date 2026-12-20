@@ -44,7 +44,7 @@ fn can_revalidate(req: &Request, res: &Response) -> bool {
 /// Etags can be compared using a strong method or a weak
 /// method. By default, this handler allows weak comparison. To change
 /// this setting, construct your handler with `Etag::new().strong()`.
-/// See [`etag::EntityTag`](https://docs.rs/etag/3.0.0/etag/struct.EntityTag.html#comparison)
+/// See [`etag::EntityTag`](https://docs.rs/etag/latest/etag/struct.EntityTag.html#comparison)
 /// for further documentation.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ETag {
@@ -95,17 +95,7 @@ impl Handler for ETag {
         let etag = res_etag.or_else(|| {
             let etag = match &res.body {
                 ResBody::Once(bytes) => Some(EntityTag::from_data(bytes)),
-                ResBody::Chunks(bytes) => {
-                    // Match etag 4's from_data format, hashing the original bytes
-                    // without allocating a contiguous copy of the response body.
-                    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-                    let mut len = 0u64;
-                    for chunk in bytes {
-                        hasher.update(chunk);
-                        len += chunk.len() as u64;
-                    }
-                    Some(EntityTag::strong(&format!("{len}-{}", hasher.digest128())))
-                }
+                ResBody::Chunks(bytes) => Some(EntityTag::from_data_chunks(bytes.iter().map(AsRef::as_ref))),
                 ResBody::Stream(_) => {
                     tracing::debug!("etag not supported for streaming body");
                     None
