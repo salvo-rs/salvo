@@ -5,7 +5,7 @@ use salvo_core::http::Method;
 use salvo_core::http::header::{self, HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
-use super::inner::HeaderInner;
+use super::inner::HeaderValueInner;
 use super::{Any, WILDCARD, separated_by_commas};
 
 /// Holds configuration for how to set the [`Access-Control-Allow-Methods`][mdn] header.
@@ -16,7 +16,7 @@ use super::{Any, WILDCARD, separated_by_commas};
 /// [`Cors::allow_methods`]: super::Cors::allow_methods
 #[derive(Clone, Default, Debug)]
 #[must_use]
-pub struct AllowMethods(HeaderInner);
+pub struct AllowMethods(HeaderValueInner);
 
 impl AllowMethods {
     /// Allow any method by sending a wildcard (`*`)
@@ -25,7 +25,7 @@ impl AllowMethods {
     ///
     /// [`Cors::allow_methods`]: super::Cors::allow_methods
     pub fn any() -> Self {
-        Self(HeaderInner::Exact(WILDCARD.clone()))
+        Self(HeaderValueInner::Exact(WILDCARD.clone()))
     }
 
     /// Set a single allowed method
@@ -35,7 +35,7 @@ impl AllowMethods {
     /// [`Cors::allow_methods`]: super::Cors::allow_methods
     pub fn exact(method: &Method) -> Self {
         let value = HeaderValue::from_str(method.as_str()).expect("Invalid method.");
-        Self(HeaderInner::Exact(value))
+        Self(HeaderValueInner::Exact(value))
     }
 
     /// Set multiple allowed methods
@@ -51,8 +51,8 @@ impl AllowMethods {
             .into_iter()
             .map(|m| HeaderValue::from_str(m.as_str()).expect("Invalid method."));
         match separated_by_commas(methods) {
-            None => Self(HeaderInner::None),
-            Some(v) => Self(HeaderInner::Exact(v)),
+            None => Self(HeaderValueInner::None),
+            Some(v) => Self(HeaderValueInner::Exact(v)),
         }
     }
 
@@ -68,7 +68,7 @@ impl AllowMethods {
             + Sync
             + 'static,
     {
-        Self(HeaderInner::Dynamic(Arc::new(c)))
+        Self(HeaderValueInner::Dynamic(Arc::new(c)))
     }
 
     /// Set allowed methods by an async closure.
@@ -81,7 +81,7 @@ impl AllowMethods {
         C: Fn(Option<&HeaderValue>, &Request, &Depot) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<HeaderValue>> + Send + 'static,
     {
-        Self(HeaderInner::DynamicAsync(Arc::new(
+        Self(HeaderValueInner::DynamicAsync(Arc::new(
             move |header, req, depot| Box::pin(c(header, req, depot)),
         )))
     }
@@ -95,11 +95,13 @@ impl AllowMethods {
     ///
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Request-Method
     pub fn mirror_request() -> Self {
-        Self(HeaderInner::MirrorRequest)
+        Self(HeaderValueInner::MirrorRequest(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+        ))
     }
 
     pub(super) fn is_wildcard(&self) -> bool {
-        matches!(&self.0, HeaderInner::Exact(v) if v == WILDCARD)
+        matches!(&self.0, HeaderValueInner::Exact(v) if v == WILDCARD)
     }
 
     pub(super) async fn to_header(
@@ -108,11 +110,7 @@ impl AllowMethods {
         req: &Request,
         depot: &Depot,
     ) -> Option<(HeaderName, HeaderValue)> {
-        let mirror = req
-            .headers()
-            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
-            .cloned();
-        let value = self.0.resolve(origin, req, depot, mirror).await?;
+        let value = self.0.resolve(origin, req, depot).await?;
         Some((header::ACCESS_CONTROL_ALLOW_METHODS, value))
     }
 }
@@ -148,18 +146,18 @@ mod tests {
     use salvo_core::{Depot, Request};
 
     use super::{AllowMethods, Any};
-    use crate::inner::HeaderInner;
+    use crate::inner::HeaderValueInner;
 
     #[test]
     fn test_from_any() {
         let methods: AllowMethods = Any.into();
-        assert!(matches!(methods.0, HeaderInner::Exact(ref v) if v == "*"));
+        assert!(matches!(methods.0, HeaderValueInner::Exact(ref v) if v == "*"));
     }
 
     #[test]
     fn test_from_list() {
         let methods: AllowMethods = vec![Method::GET, Method::POST].into();
-        assert!(matches!(methods.0, HeaderInner::Exact(ref v) if v == "GET,POST"));
+        assert!(matches!(methods.0, HeaderValueInner::Exact(ref v) if v == "GET,POST"));
     }
 
     #[tokio::test]

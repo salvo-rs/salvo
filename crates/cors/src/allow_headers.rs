@@ -5,7 +5,7 @@ use std::sync::Arc;
 use salvo_core::http::header::{self, HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
-use super::inner::HeaderInner;
+use super::inner::HeaderValueInner;
 use super::{Any, WILDCARD, separated_by_commas};
 
 /// Holds configuration for how to set the [`Access-Control-Allow-Headers`][mdn] header.
@@ -16,7 +16,7 @@ use super::{Any, WILDCARD, separated_by_commas};
 /// [`Cors::allow_headers`]: super::Cors::allow_headers
 #[derive(Clone, Default, Debug)]
 #[must_use]
-pub struct AllowHeaders(HeaderInner);
+pub struct AllowHeaders(HeaderValueInner);
 
 impl AllowHeaders {
     /// Allow any headers by sending a wildcard (`*`)
@@ -25,7 +25,7 @@ impl AllowHeaders {
     ///
     /// [`Cors::allow_headers`]: super::Cors::allow_headers
     pub fn any() -> Self {
-        Self(HeaderInner::Exact(WILDCARD.clone()))
+        Self(HeaderValueInner::Exact(WILDCARD.clone()))
     }
 
     /// Set multiple allowed headers
@@ -39,8 +39,8 @@ impl AllowHeaders {
     {
         let headers = headers.into_iter().map(Into::into);
         match separated_by_commas(headers) {
-            None => Self(HeaderInner::None),
-            Some(v) => Self(HeaderInner::Exact(v)),
+            None => Self(HeaderValueInner::None),
+            Some(v) => Self(HeaderValueInner::Exact(v)),
         }
     }
 
@@ -56,7 +56,7 @@ impl AllowHeaders {
             + Sync
             + 'static,
     {
-        Self(HeaderInner::Dynamic(Arc::new(c)))
+        Self(HeaderValueInner::Dynamic(Arc::new(c)))
     }
 
     /// Set allowed headers by an async closure.
@@ -69,7 +69,7 @@ impl AllowHeaders {
         C: Fn(Option<&HeaderValue>, &Request, &Depot) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<HeaderValue>> + Send + 'static,
     {
-        Self(HeaderInner::DynamicAsync(Arc::new(
+        Self(HeaderValueInner::DynamicAsync(Arc::new(
             move |header, req, depot| Box::pin(c(header, req, depot)),
         )))
     }
@@ -83,11 +83,13 @@ impl AllowHeaders {
     ///
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Request-Headers
     pub fn mirror_request() -> Self {
-        Self(HeaderInner::MirrorRequest)
+        Self(HeaderValueInner::MirrorRequest(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+        ))
     }
 
     pub(super) fn is_wildcard(&self) -> bool {
-        matches!(&self.0, HeaderInner::Exact(v) if v == WILDCARD)
+        matches!(&self.0, HeaderValueInner::Exact(v) if v == WILDCARD)
     }
 
     pub(super) async fn to_header(
@@ -96,11 +98,7 @@ impl AllowHeaders {
         req: &Request,
         depot: &Depot,
     ) -> Option<(HeaderName, HeaderValue)> {
-        let mirror = req
-            .headers()
-            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
-            .cloned();
-        let value = self.0.resolve(origin, req, depot, mirror).await?;
+        let value = self.0.resolve(origin, req, depot).await?;
         Some((header::ACCESS_CONTROL_ALLOW_HEADERS, value))
     }
 }
@@ -159,19 +157,19 @@ mod tests {
     use salvo_core::http::header::{self, HeaderValue};
     use salvo_core::{Depot, Request};
 
-    use super::super::inner::HeaderInner;
+    use super::super::inner::HeaderValueInner;
     use super::{AllowHeaders, Any};
 
     #[test]
     fn test_from_any() {
         let headers: AllowHeaders = Any.into();
-        assert!(matches!(headers.0, HeaderInner::Exact(ref v) if v == "*"));
+        assert!(matches!(headers.0, HeaderValueInner::Exact(ref v) if v == "*"));
     }
 
     #[test]
     fn test_from_list() {
         let headers: AllowHeaders = vec![header::CONTENT_TYPE, header::ACCEPT].into();
-        assert!(matches!(headers.0, HeaderInner::Exact(ref v) if v == "content-type,accept"));
+        assert!(matches!(headers.0, HeaderValueInner::Exact(ref v) if v == "content-type,accept"));
     }
 
     #[tokio::test]
