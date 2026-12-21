@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use salvo_core::http::header::HeaderValue;
+use salvo_core::http::header::{HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
 type DynFnBool = dyn Fn(Option<&HeaderValue>, &Request, &Depot) -> bool + Send + Sync;
@@ -58,50 +58,11 @@ impl Debug for BoolInner {
 }
 
 #[derive(Clone, Default)]
-pub(crate) enum HeaderInner {
-    #[default]
-    None,
-    Exact(HeaderValue),
-    MirrorRequest,
-    Dynamic(Arc<DynFnOptHeaderValue>),
-    DynamicAsync(Arc<DynFnOptHeaderValueAsync>),
-}
-
-impl HeaderInner {
-    pub(crate) async fn resolve(
-        &self,
-        origin: Option<&HeaderValue>,
-        req: &Request,
-        depot: &Depot,
-        mirror: Option<HeaderValue>,
-    ) -> Option<HeaderValue> {
-        match self {
-            Self::None => None,
-            Self::Exact(v) => Some(v.clone()),
-            Self::MirrorRequest => mirror,
-            Self::Dynamic(f) => f(origin, req, depot),
-            Self::DynamicAsync(f) => f(origin, req, depot).await,
-        }
-    }
-}
-
-impl Debug for HeaderInner {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match &self {
-            Self::None => f.debug_tuple("None").finish(),
-            Self::Exact(inner) => f.debug_tuple("Exact").field(inner).finish(),
-            Self::MirrorRequest => f.debug_tuple("MirrorRequest").finish(),
-            Self::Dynamic(_) => f.debug_tuple("Dynamic").finish(),
-            Self::DynamicAsync(_) => f.debug_tuple("DynamicAsync").finish(),
-        }
-    }
-}
-
-#[derive(Clone, Default)]
 pub(crate) enum HeaderValueInner {
     #[default]
     None,
     Exact(HeaderValue),
+    MirrorRequest(HeaderName),
     Dynamic(Arc<DynFnOptHeaderValue>),
     DynamicAsync(Arc<DynFnOptHeaderValueAsync>),
 }
@@ -116,6 +77,7 @@ impl HeaderValueInner {
         match self {
             Self::None => None,
             Self::Exact(v) => Some(v.clone()),
+            Self::MirrorRequest(name) => req.headers().get(name).cloned(),
             Self::Dynamic(f) => f(origin, req, depot),
             Self::DynamicAsync(f) => f(origin, req, depot).await,
         }
@@ -127,6 +89,7 @@ impl Debug for HeaderValueInner {
         match &self {
             Self::None => f.debug_tuple("None").finish(),
             Self::Exact(inner) => f.debug_tuple("Exact").field(inner).finish(),
+            Self::MirrorRequest(_) => f.debug_tuple("MirrorRequest").finish(),
             Self::Dynamic(_) => f.debug_tuple("Dynamic").finish(),
             Self::DynamicAsync(_) => f.debug_tuple("DynamicAsync").finish(),
         }

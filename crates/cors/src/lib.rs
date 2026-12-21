@@ -1146,6 +1146,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn preflight_mirrors_only_the_requested_method_and_headers() {
+        let cors = Cors::new()
+            .allow_origin("https://app.example.com")
+            .allow_methods(AllowMethods::mirror_request())
+            .allow_headers(AllowHeaders::mirror_request())
+            .into_handler();
+        let service = Service::new(Router::new()).hoop(cors);
+        let preflight = || {
+            TestClient::options("http://localhost/")
+                .add_header(ORIGIN, "https://app.example.com", true)
+                .add_header(ACCESS_CONTROL_REQUEST_METHOD, "PUT", true)
+        };
+
+        let res = preflight()
+            .add_header(ACCESS_CONTROL_REQUEST_HEADERS, "x-one, x-two", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_METHODS], "PUT");
+        assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_HEADERS], "x-one, x-two");
+
+        let res = preflight().send(&service).await;
+        assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_METHODS], "PUT");
+        assert!(!res.headers().contains_key(ACCESS_CONTROL_ALLOW_HEADERS));
+    }
+
     #[test]
     fn test_separated_by_commas_empty_iter_returns_none() {
         let result = super::separated_by_commas(std::iter::empty::<HeaderValue>());
