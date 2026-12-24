@@ -413,13 +413,159 @@ impl HyperHandler {
         let mut depot = Depot::new();
 
         async move {
-            let path = req.raw_uri().path().to_owned();
-            let mut path_state = PathState::from_borrowed_path(&path);
             let mut allowed = Vec::new();
             let mut method_not_allowed = false;
-            if !path_state.is_valid_path()
-                || (state.reject_dot_segments && path_has_dot_segments(&path))
-            {
+            let invalid_path = 'routing: {
+                if let Some(compiled) = &state.compiled_router {
+                    let matched = {
+                        let (matched, mut params) = {
+                            let path = req.raw_uri().path();
+                            let mut path_state = PathState::from_borrowed_path(path);
+                            if !path_state.is_valid_path()
+                                || (state.reject_dot_segments && path_has_dot_segments(path))
+                            {
+                                break 'routing true;
+                            }
+                            // Keep only the trie match and owned captures before mutating req.
+                            let matched = compiled.match_for_service(req.method(), &mut path_state);
+                            (matched, path_state.params)
+                        };
+                        // Params are only exposed for a match or when service middleware runs.
+                        if matches!(matched, CompiledServiceMatch::Matched(_))
+                            || !state.hoops.is_empty()
+                        {
+                            params.seal();
+                            req.params = params;
+                        }
+                        matched
+                    };
+                    match matched {
+                        CompiledServiceMatch::Matched(leaf) => {
+                            let chain = leaf.service_chain.clone();
+                            #[cfg(feature = "matched-path")]
+                            {
+                                req.matched_path = if leaf.matched_path.is_empty() {
+                                    MatchedPath::Empty
+                                } else {
+                                    MatchedPath::Shared(leaf.matched_path.clone())
+                                };
+                            }
+                            let mut ctrl = FlowCtrl::with_chain(chain, conn_ctrl.clone());
+                            ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                            if res.status_code.is_none() {
+                                res.status_code = Some(StatusCode::OK);
+                            }
+                        }
+                        CompiledServiceMatch::MethodNotAllowed(methods) => {
+                            allowed = methods;
+                            method_not_allowed = true;
+                            if !state.hoops.is_empty() {
+                                res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                                let mut ctrl = FlowCtrl::with_baseline_chain(
+                                    state.hoops.clone(),
+                                    conn_ctrl.clone(),
+                                    StatusCode::METHOD_NOT_ALLOWED,
+                                );
+                                ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                                if res.status_code.is_none() {
+                                    res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                                }
+                            } else {
+                                res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                            }
+                        }
+                        CompiledServiceMatch::NotFound => {
+                            if !state.hoops.is_empty() {
+                                res.status_code = Some(StatusCode::NOT_FOUND);
+                                let mut ctrl = FlowCtrl::with_baseline_chain(
+                                    state.hoops.clone(),
+                                    conn_ctrl.clone(),
+                                    StatusCode::NOT_FOUND,
+                                );
+                                ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                                if res.status_code.is_none() {
+                                    res.status_code = Some(StatusCode::NOT_FOUND);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Dynamic filters can rewrite the request URI. HEAD fallback and method
+                    // discovery must continue matching the original request path.
+                    let path = req.raw_uri().path().to_owned();
+                    let mut path_state = PathState::from_borrowed_path(&path);
+                    if !path_state.is_valid_path()
+                        || (state.reject_dot_segments && path_has_dot_segments(&path))
+                    {
+                        break 'routing true;
+                    }
+                    let mut matched = state.router.detect(&mut req, &mut path_state).await;
+                    if matched.is_none() && req.method() == Method::HEAD {
+                        path_state = PathState::from_borrowed_path(&path);
+                        matched = state
+                            .router
+                            .detect_head_fallback(&mut req, &mut path_state)
+                            .await;
+                    }
+                    allowed = if matched.is_none() {
+                        state.router.allowed_methods(&mut req, &path).await
+                    } else {
+                        Vec::new()
+                    };
+                    method_not_allowed = !allowed.is_empty();
+                    if let Some(dm) = matched {
+                        path_state.params.seal();
+                        req.params = path_state.params;
+                        #[cfg(feature = "matched-path")]
+                        {
+                            req.matched_path = if path_state.matched_parts.is_empty() {
+                                MatchedPath::Empty
+                            } else {
+                                MatchedPath::Owned(path_state.matched_parts.join("/"))
+                            };
+                        }
+                        // Set default status code before service hoops executed.
+                        // We hope all hoops in service can get the correct status code.
+                        let mut handlers =
+                            Vec::with_capacity(state.hoops.len() + dm.hoops.len() + 2);
+                        handlers.extend(state.hoops.iter().cloned());
+                        handlers.extend(dm.hoops);
+                        handlers.push(DEFAULT_STATUS_OK_HANDLER.clone());
+                        handlers.push(dm.goal);
+                        let mut ctrl = FlowCtrl::with_conn(handlers, conn_ctrl.clone());
+                        ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                        // Set it to default status code again if any hoop set status code to None.
+                        if res.status_code.is_none() {
+                            res.status_code = Some(StatusCode::OK);
+                        }
+                    } else if !state.hoops.is_empty() {
+                        path_state.params.seal();
+                        req.params = path_state.params;
+                        // Set default status code before service hoops executed.
+                        // We hope all hoops in service can get the correct status code.
+                        let fallback_status = if method_not_allowed {
+                            StatusCode::METHOD_NOT_ALLOWED
+                        } else {
+                            StatusCode::NOT_FOUND
+                        };
+                        res.status_code = Some(fallback_status);
+                        let mut ctrl = FlowCtrl::with_baseline_chain(
+                            state.hoops.clone(),
+                            conn_ctrl.clone(),
+                            fallback_status,
+                        );
+                        ctrl.call_next(&mut req, &mut depot, &mut res).await;
+                        // Set it to default status code again if any hoop set status code to None.
+                        if res.status_code.is_none() {
+                            res.status_code = Some(fallback_status);
+                        }
+                    } else if method_not_allowed {
+                        res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
+                    }
+                }
+                false
+            };
+            if invalid_path {
                 res.status_code = Some(StatusCode::BAD_REQUEST);
                 if !state.hoops.is_empty() {
                     let mut ctrl = FlowCtrl::with_baseline_chain(
@@ -434,126 +580,6 @@ impl HyperHandler {
                 }
                 if res.status_code == Some(StatusCode::BAD_REQUEST) && res.body.is_none() {
                     res.render(StatusError::bad_request().brief("invalid request path"));
-                }
-            } else if let Some(compiled) = &state.compiled_router {
-                match compiled.match_for_service(req.method(), &mut path_state) {
-                    CompiledServiceMatch::Matched(leaf) => {
-                        let chain = leaf.service_chain.clone();
-                        #[cfg(feature = "matched-path")]
-                        {
-                            req.matched_path = if leaf.matched_path.is_empty() {
-                                MatchedPath::Empty
-                            } else {
-                                MatchedPath::Shared(leaf.matched_path.clone())
-                            };
-                        }
-                        path_state.params.seal();
-                        req.params = path_state.params;
-                        let mut ctrl = FlowCtrl::with_chain(chain, conn_ctrl.clone());
-                        ctrl.call_next(&mut req, &mut depot, &mut res).await;
-                        if res.status_code.is_none() {
-                            res.status_code = Some(StatusCode::OK);
-                        }
-                    }
-                    CompiledServiceMatch::MethodNotAllowed(methods) => {
-                        allowed = methods;
-                        method_not_allowed = true;
-                        if !state.hoops.is_empty() {
-                            path_state.params.seal();
-                            req.params = path_state.params;
-                            res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
-                            let mut ctrl = FlowCtrl::with_baseline_chain(
-                                state.hoops.clone(),
-                                conn_ctrl.clone(),
-                                StatusCode::METHOD_NOT_ALLOWED,
-                            );
-                            ctrl.call_next(&mut req, &mut depot, &mut res).await;
-                            if res.status_code.is_none() {
-                                res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
-                            }
-                        } else {
-                            res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
-                        }
-                    }
-                    CompiledServiceMatch::NotFound => {
-                        if !state.hoops.is_empty() {
-                            path_state.params.seal();
-                            req.params = path_state.params;
-                            res.status_code = Some(StatusCode::NOT_FOUND);
-                            let mut ctrl = FlowCtrl::with_baseline_chain(
-                                state.hoops.clone(),
-                                conn_ctrl.clone(),
-                                StatusCode::NOT_FOUND,
-                            );
-                            ctrl.call_next(&mut req, &mut depot, &mut res).await;
-                            if res.status_code.is_none() {
-                                res.status_code = Some(StatusCode::NOT_FOUND);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let mut matched = state.router.detect(&mut req, &mut path_state).await;
-                if matched.is_none() && req.method() == Method::HEAD {
-                    path_state = PathState::from_borrowed_path(&path);
-                    matched = state
-                        .router
-                        .detect_head_fallback(&mut req, &mut path_state)
-                        .await;
-                }
-                allowed = if matched.is_none() {
-                    state.router.allowed_methods(&mut req, &path).await
-                } else {
-                    Vec::new()
-                };
-                method_not_allowed = !allowed.is_empty();
-                if let Some(dm) = matched {
-                    path_state.params.seal();
-                    req.params = path_state.params;
-                    #[cfg(feature = "matched-path")]
-                    {
-                        req.matched_path = if path_state.matched_parts.is_empty() {
-                            MatchedPath::Empty
-                        } else {
-                            MatchedPath::Owned(path_state.matched_parts.join("/"))
-                        };
-                    }
-                    // Set default status code before service hoops executed.
-                    // We hope all hoops in service can get the correct status code.
-                    let mut handlers = Vec::with_capacity(state.hoops.len() + dm.hoops.len() + 2);
-                    handlers.extend(state.hoops.iter().cloned());
-                    handlers.extend(dm.hoops);
-                    handlers.push(DEFAULT_STATUS_OK_HANDLER.clone());
-                    handlers.push(dm.goal);
-                    let mut ctrl = FlowCtrl::with_conn(handlers, conn_ctrl.clone());
-                    ctrl.call_next(&mut req, &mut depot, &mut res).await;
-                    // Set it to default status code again if any hoop set status code to None.
-                    if res.status_code.is_none() {
-                        res.status_code = Some(StatusCode::OK);
-                    }
-                } else if !state.hoops.is_empty() {
-                    path_state.params.seal();
-                    req.params = path_state.params;
-                    // Set default status code before service hoops executed.
-                    // We hope all hoops in service can get the correct status code.
-                    let fallback_status = if method_not_allowed {
-                        StatusCode::METHOD_NOT_ALLOWED
-                    } else {
-                        StatusCode::NOT_FOUND
-                    };
-                    res.status_code = Some(fallback_status);
-                    let mut ctrl = FlowCtrl::with_baseline_chain(
-                        state.hoops.clone(),
-                        conn_ctrl.clone(),
-                        fallback_status,
-                    );
-                    ctrl.call_next(&mut req, &mut depot, &mut res).await;
-                    // Set it to default status code again if any hoop set status code to None.
-                    if res.status_code.is_none() {
-                        res.status_code = Some(fallback_status);
-                    }
-                } else if method_not_allowed {
-                    res.status_code = Some(StatusCode::METHOD_NOT_ALLOWED);
                 }
             }
 
@@ -953,6 +979,101 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn path_captures_survive_uri_rewrite_in_compiled_and_dynamic_dispatch() {
+        #[handler]
+        async fn inspect(req: &mut Request) -> String {
+            req.set_uri("/rewritten".parse().unwrap());
+            let id = req.param::<String>("id").unwrap_or_default();
+            let tail = req
+                .params()
+                .tail_segments()
+                .map(|parts| parts.collect::<Vec<_>>().join("|"))
+                .unwrap_or_default();
+            let raw_tail = req
+                .params()
+                .tail_raw_segments()
+                .map(|parts| parts.collect::<Vec<_>>().join("|"))
+                .unwrap_or_default();
+            format!("{id};{tail};{raw_tail}")
+        }
+
+        #[handler]
+        async fn observe_invalid(req: &mut Request, res: &mut Response) {
+            if res.status_code == Some(StatusCode::BAD_REQUEST) {
+                assert_eq!(req.param::<String>("prior").as_deref(), Some("untouched"));
+                res.headers_mut()
+                    .insert("x-invalid-path", http::HeaderValue::from_static("seen"));
+            }
+        }
+
+        for dynamic in [false, true] {
+            let mut router = Router::new()
+                .push(Router::with_path("static").get(inspect))
+                .push(Router::with_path("param/{id}").get(inspect))
+                .push(Router::with_path("tail/{**rest}").get(inspect));
+            if dynamic {
+                router = router.push(Router::new().filter_fn(|_, _| false));
+            }
+            let service = Service::new(router)
+                .hoop(observe_invalid)
+                .reject_dot_segments(true);
+            assert_eq!(service.shared_state().compiled_router.is_some(), !dynamic);
+
+            for (path, expected) in [
+                ("/static", ";;"),
+                ("/param/%E4%BD%A0%E5%A5%BD", "你好;;"),
+                ("/tail/a%2Fb/c/", ";a/b|c|;a%2Fb|c|"),
+            ] {
+                let mut response = TestClient::get(format!("http://localhost{path}"))
+                    .send(&service)
+                    .await;
+                assert_eq!(response.status_code, Some(StatusCode::OK));
+                assert_eq!(response.take_string().await.unwrap(), expected);
+            }
+
+            for path in ["/param/%FF", "/public/../static", "/public/%2e%2e/static"] {
+                let mut req = TestClient::get("http://localhost/").build();
+                req.set_uri(format!("http://localhost{path}").parse().unwrap());
+                req.params_mut().insert("prior", "untouched".to_owned());
+                let response = service.handle(req).await;
+                assert_eq!(
+                    response.status_code,
+                    Some(StatusCode::BAD_REQUEST),
+                    "{path}"
+                );
+                assert_eq!(response.headers().get("x-invalid-path").unwrap(), "seen");
+                assert!(!response.headers().contains_key("allow"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn head_fallback_keeps_the_original_path_after_a_filter_rewrites_the_uri() {
+        #[handler]
+        async fn inspect(req: &mut Request, res: &mut Response) {
+            assert_eq!(req.method(), http::Method::HEAD);
+            assert_eq!(req.uri().path(), "/rewritten");
+            res.headers_mut()
+                .insert("x-id", req.param::<String>("id").unwrap().parse().unwrap());
+            res.render("body");
+        }
+        let router = Router::new()
+            .push(Router::new().filter_fn(|req, _| {
+                req.set_uri("/rewritten".parse().unwrap());
+                false
+            }))
+            .push(Router::with_path("items/{id}").get(inspect));
+        let service = Service::new(router);
+        assert!(service.shared_state().compiled_router.is_none());
+        let response = TestClient::head("http://localhost/items/42")
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.headers().get("x-id").unwrap(), "42");
+        assert!(response.body.is_none());
     }
 
     #[tokio::test]
