@@ -307,7 +307,7 @@ impl ToTokens for AnyValue {
             }),
             Self::String(string) => string.to_tokens(tokens),
             Self::DefaultTrait { field_ident } => tokens.extend(quote! {
-                #oapi::oapi::__private::serde_json::to_value(Self::default().#field_ident).unwrap()
+                #oapi::oapi::__private::serde_json::to_value(Self::default().#field_ident).ok()
             }),
         }
     }

@@ -666,8 +666,8 @@ impl TryToTokens for NamedStructSchema<'_> {
 
                 if is_flatten(field_rule.as_ref()) {
                     let insert_tokens = quote! {
-                        if let #oapi::oapi::__private::serde_json::Value::Object(__flattened) =
-                            #oapi::oapi::__private::serde_json::to_value((#default_constructor).#field_ident).unwrap()
+                        if let ::std::result::Result::Ok(#oapi::oapi::__private::serde_json::Value::Object(__flattened)) =
+                            #oapi::oapi::__private::serde_json::to_value((#default_constructor).#field_ident)
                         {
                             __default.extend(__flattened);
                         }
@@ -698,10 +698,11 @@ impl TryToTokens for NamedStructSchema<'_> {
                         .unwrap_or(Cow::Borrowed(field_name.as_str()))
                         .into_owned();
                     let insert_tokens = quote! {
-                        __default.insert(
-                            #name.to_owned(),
-                            #oapi::oapi::__private::serde_json::to_value((#default_constructor).#field_ident).unwrap(),
-                        );
+                        if let ::std::result::Result::Ok(__value) =
+                            #oapi::oapi::__private::serde_json::to_value((#default_constructor).#field_ident)
+                        {
+                            __default.insert(#name.to_owned(), __value);
+                        }
                     };
                     if let Some(guard_tokens) = maybe_guard {
                         default_value_tokens.extend(quote! {

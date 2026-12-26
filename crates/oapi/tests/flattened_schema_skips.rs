@@ -76,3 +76,31 @@ fn skipped_flattened_maps_do_not_conflict_with_visible_maps() {
     let value = schema::<Model>();
     assert_eq!(value["additionalProperties"]["type"], "integer");
 }
+
+#[test]
+fn unserializable_defaults_are_omitted_without_losing_other_fields() {
+    #[derive(Default, ToSchema)]
+    struct Fails {
+        value: u32,
+    }
+
+    impl serde::Serialize for Fails {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no default representation"))
+        }
+    }
+
+    #[derive(Default, serde::Serialize, ToSchema)]
+    #[salvo(schema(default))]
+    struct Model {
+        id: u32,
+        #[salvo(schema(default))]
+        bad: Fails,
+        #[serde(flatten)]
+        flattened: Fails,
+    }
+
+    let value = schema::<Model>();
+    assert_eq!(value["default"], json!({"id": 0}));
+    assert!(value.pointer("/properties/bad/default").is_none());
+}
