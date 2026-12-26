@@ -125,8 +125,12 @@ impl<B> EncodeStream<B> {
         let offload_chunk = self.always_offload || chunk.len() >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE;
         self.offload_finish |= offload_chunk;
         if offload_chunk {
+            let final_chunk = self.input_finished;
             self.encoding = Some(spawn_bounded_encoding(self.capacity.clone(), move || {
                 encoder.write(&chunk)?;
+                if final_chunk {
+                    return Ok((None, encoder.finish()?));
+                }
                 // Flushing may perform most of the compression work (especially
                 // for Brotli), so keep it in the blocking task with write().
                 let chunk = encoder.take()?;
@@ -191,6 +195,9 @@ impl EncodeStream<ResBody> {
 }
 impl EncodeStream<Option<Bytes>> {
     fn poll_chunk(&mut self, _cx: &mut Context<'_>) -> Poll<Option<IoResult<BytesFrame>>> {
+        // A buffered response has no further frames or trailers. Finish in
+        // the same blocking job without a separate intermediate flush.
+        self.input_finished = true;
         Poll::Ready(self.body.take().map(|chunk| Ok(BytesFrame::data(chunk))))
     }
 }
@@ -242,7 +249,9 @@ macro_rules! impl_stream {
                                 // Combine only frames already ready in this poll.
                                 // Flush immediately on Pending to retain SSE latency;
                                 // bound both lookahead and allocation for backpressure.
-                                if chunk.len() < MAX_CHUNK_SIZE_ENCODE_IN_PLACE {
+                                if !this.input_finished
+                                    && chunk.len() < MAX_CHUNK_SIZE_ENCODE_IN_PLACE
+                                {
                                     let mut pieces = smallvec::SmallVec::<[Bytes; 16]>::new();
                                     let mut length = chunk.len();
                                     pieces.push(chunk);
@@ -438,6 +447,19 @@ mod tests {
             }
         }
         decoded
+    }
+
+    #[tokio::test]
+    async fn one_large_buffer_finishes_in_the_first_job() {
+        for algo in algorithms() {
+            let input = Bytes::from(vec![b'a'; MAX_CHUNK_SIZE_ENCODE_IN_PLACE]);
+            let mut stream =
+                EncodeStream::new(algo, CompressionLevel::Default, Some(input.clone()));
+            let frame = stream.next().await.unwrap().unwrap().into_data().unwrap();
+            assert!(stream.eof);
+            assert_eq!(decode(algo, &frame), input);
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[tokio::test]
