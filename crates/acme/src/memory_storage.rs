@@ -12,8 +12,37 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[derive(Default)]
 pub(crate) struct MemoryStorage {
     values: Mutex<HashMap<String, (Vec<u8>, KeyInfo)>>,
-    locks: Mutex<HashMap<String, Arc<Semaphore>>>,
+    locks: Mutex<LockTable>,
     held: Mutex<HashMap<String, (LockToken, OwnedSemaphorePermit)>>,
+}
+
+#[derive(Default)]
+struct LockTable {
+    entries: HashMap<String, Arc<Semaphore>>,
+    cleanup_at: usize,
+}
+
+impl LockTable {
+    fn semaphore(&mut self, name: &str) -> Arc<Semaphore> {
+        if let Some(existing) = self.entries.get(name) {
+            return existing.clone();
+        }
+
+        // The table mutex serializes lookups with reclamation. Both pending
+        // acquisitions and owned permits keep a strong reference to the lock.
+        if self.entries.len() >= self.cleanup_at.max(64) {
+            self.entries
+                .retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+            // Space scans by growth in the live set, as in the TUS memory locker.
+            self.cleanup_at = self.entries.len().saturating_mul(2).max(64);
+            if self.entries.capacity() > self.cleanup_at.saturating_mul(2) {
+                self.entries.shrink_to(self.cleanup_at);
+            }
+        }
+        let semaphore = Arc::new(Semaphore::new(1));
+        self.entries.insert(name.to_owned(), semaphore.clone());
+        semaphore
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -107,10 +136,7 @@ impl Storage for MemoryStorage {
     }
 
     async fn lock(&self, name: &str) -> certon::Result<LockToken> {
-        let semaphore = lock(&self.locks)
-            .entry(name.into())
-            .or_insert_with(|| Arc::new(Semaphore::new(1)))
-            .clone();
+        let semaphore = lock(&self.locks).semaphore(name);
         let permit = semaphore
             .acquire_owned()
             .await
@@ -151,6 +177,59 @@ mod tests {
         storage.delete("certs/a").await.unwrap();
         assert!(!storage.exists("certs/a").await.unwrap());
         assert!(storage.exists("certs/ab/key").await.unwrap());
+    }
+
+    async fn churn(storage: &MemoryStorage) {
+        for i in 0..512 {
+            let name = format!("temporary-{i}");
+            let token = storage.lock(&name).await.unwrap();
+            storage.unlock(&name, &token).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_locks_are_reclaimed_after_waiter_cancellation() {
+        let storage = MemoryStorage::default();
+        let first = storage.lock("one").await.unwrap();
+        {
+            let mut waiter = storage.lock("one");
+            tokio::select! {
+                biased;
+                _ = &mut waiter => panic!("lock was already held"),
+                () = std::future::ready(()) => {}
+            }
+            storage.unlock("one", &first).await.unwrap();
+            // Cancel the queued acquisition after it has been woken.
+        }
+        churn(&storage).await;
+        let locks = lock(&storage.locks);
+        assert!(!locks.entries.contains_key("one"));
+        assert!(locks.entries.len() <= 64);
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_held_and_queued_locks() {
+        let storage = MemoryStorage::default();
+        let first = storage.lock("one").await.unwrap();
+        churn(&storage).await;
+        let mut waiter = storage.lock("one");
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("lost the held lock"),
+            () = std::future::ready(()) => {}
+        }
+        storage.unlock("one", &first).await.unwrap();
+        churn(&storage).await;
+        let second = waiter.await.unwrap();
+        storage.unlock("one", &first).await.unwrap();
+        assert!(
+            storage
+                .try_lock("one", std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.unlock("one", &second).await.unwrap();
     }
 
     #[tokio::test]
