@@ -825,6 +825,12 @@ where
     ) {
         match self.build_proxied_request(req, depot).await {
             Ok(proxied_request) => {
+                if proxied_request.headers().contains_key(UPGRADE)
+                    && req.extensions().get::<OnUpgrade>().is_none()
+                {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    return;
+                }
                 match self
                     .client
                     .execute(proxied_request, req.extensions_mut().remove())
@@ -1448,6 +1454,17 @@ mod tests {
             proxied.headers().get(HeaderName::from_static("x-keep")),
             Some(&HeaderValue::from_static("ok"))
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_without_downstream_transport_is_rejected_locally() {
+        let proxy = Proxy::new("http://127.0.0.1:0", HyperClient::default());
+        let mut request = Request::new();
+        request.headers_mut().insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        request.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
+        let mut res = Response::new();
+        proxy.handle(&mut request, &mut Depot::new(), &mut res, &mut FlowCtrl::new(vec![])).await;
+        assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
     }
 
     #[tokio::test]
