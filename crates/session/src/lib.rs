@@ -360,6 +360,8 @@ where
     /// application. The default value is `"salvo.session.id"`.
     #[inline]
     #[must_use]
+    /// Names starting with `__Secure-` or `__Host-` always require Secure.
+    /// For `__Host-`, building fails unless the path is `/` and no domain is set.
     pub fn cookie_name(mut self, cookie_name: impl Into<String>) -> Self {
         self.cookie_name = cookie_name.into();
         self
@@ -437,6 +439,13 @@ where
 
     /// Build `SessionHandler`
     pub fn build(self) -> Result<SessionHandler<S>, Error> {
+        if self.cookie_name.starts_with("__Host-")
+            && (self.cookie_path != "/" || self.cookie_domain.is_some())
+        {
+            return Err(Error::Other(
+                "__Host- cookies require Path=/ and no Domain".into(),
+            ));
+        }
         let Self {
             store,
             save_unchanged,
@@ -450,6 +459,13 @@ where
             key,
             fallback_keys,
         } = self;
+        let secure_cookie_policy = if cookie_name.starts_with("__Host-")
+            || cookie_name.starts_with("__Secure-")
+        {
+            SecureCookiePolicy::Always
+        } else {
+            secure_cookie_policy
+        };
         let signing = match key {
             Some(key) => {
                 let hmac = primed_cookie_hmac(key.signing(), &cookie_name)?;
@@ -1154,6 +1170,17 @@ mod tests {
         )
         .session_ttl(None);
         assert!(builder.session_ttl.is_none());
+    }
+
+    #[test]
+    fn prefixed_cookies_enforce_scope_and_secure() {
+        let builder = || HandlerBuilder::new(MemoryStore::new(), &[42; 64]).cookie_name("__Host-id");
+        assert!(builder().cookie_domain("example.com").build().is_err());
+        assert!(builder().cookie_path("/app").build().is_err());
+        for name in ["__Host-id", "__Secure-id"] {
+            let handler = builder().cookie_name(name).secure_cookie(false).build().unwrap();
+            assert_eq!(handler.secure_cookie_policy, SecureCookiePolicy::Always);
+        }
     }
 
     #[test]
