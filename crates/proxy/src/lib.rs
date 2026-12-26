@@ -619,7 +619,8 @@ where
 
     /// Enable x-forwarded-for header forwarding.
     ///
-    /// When enabled, the proxy overwrites any inbound `X-Forwarded-For` value with the direct
+    /// In both modes, inbound `Forwarded`, `X-Real-IP` and `X-Forwarded-*`
+    /// fields are stripped. Enabling this setting generates `X-Forwarded-For` from the direct
     /// client IP from the connection instead of trusting a client-supplied forwarding chain.
     /// If the peer has no IP address (for example, a Unix socket), the header is omitted.
     #[inline]
@@ -729,7 +730,9 @@ where
             if key == HOST
                 || key == CONTENT_LENGTH
                 || is_hop_by_hop_header(key, &connection_headers)
-                || (self.client_ip_forwarding_enabled && key == X_FORWARDED_FOR_HEADER_NAME)
+                || key == "forwarded"
+                || key == "x-real-ip"
+                || key.as_str().starts_with("x-forwarded-")
             {
                 continue;
             }
@@ -1773,15 +1776,41 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let mut request = Request::new();
         let depot = Depot::new();
 
-        // Test functionality not broken
+        let forwarded = [
+            "forwarded",
+            "x-real-ip",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-port",
+        ];
+        for name in forwarded {
+            request
+                .headers_mut()
+                .append(name, HeaderValue::from_static("untrusted"));
+        }
         let proxy_without_forwarding =
             Proxy::new(vec!["http://example.com"], HyperClient::default());
 
         assert!(!proxy_without_forwarding.client_ip_forwarding_enabled);
+        let outgoing = proxy_without_forwarding
+            .build_proxied_request(&mut request, &depot)
+            .await
+            .unwrap();
+        for name in forwarded {
+            assert!(!outgoing.headers().contains_key(name));
+        }
 
         let proxy_with_forwarding = proxy_without_forwarding.client_ip_forwarding(true);
 
         assert!(proxy_with_forwarding.client_ip_forwarding_enabled);
+        let outgoing = proxy_with_forwarding
+            .build_proxied_request(&mut request, &depot)
+            .await
+            .unwrap();
+        for name in forwarded {
+            assert!(!outgoing.headers().contains_key(name));
+        }
 
         let proxy =
             Proxy::with_client_ip_forwarding(vec!["http://example.com"], HyperClient::default());
