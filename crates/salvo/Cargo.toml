@@ -177,6 +177,7 @@ session = [
 serve-static = ["dep:salvo-serve-static", "fs"]
 serve-static-embed = ["serve-static", "salvo-serve-static/embed"]
 otel = ["dep:salvo-otel"]
+oapi-repr = ["oapi", "salvo-oapi/repr"]
 oapi = [
     "dep:salvo-oapi",
     "salvo-oapi/swagger-ui",
