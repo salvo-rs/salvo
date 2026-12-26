@@ -2249,6 +2249,49 @@ mod tests {
 
     #[cfg(feature = "cookie")]
     #[test]
+    fn cookie_cache_tracks_all_header_lines_and_preserves_unrelated_jar_edits() {
+        let mut req = Request::new();
+        assert!(req.cookies().iter().next().is_none());
+        req.add_header("cookie", "original=old", true).unwrap();
+        assert_eq!(req.cookie("original").unwrap().value(), "old");
+        req.add_header("cookie", "second=added", false).unwrap();
+        assert_eq!(req.cookie("second").unwrap().value(), "added");
+
+        req.cookies_mut().remove(Cookie::from("original"));
+        req.cookies_mut().add(Cookie::new("second", "edited"));
+        req.headers_mut().insert("x-other", "yes".parse().unwrap());
+        req.add_header("x-another", "value", true).unwrap();
+        assert!(req.cookie("original").is_none());
+        assert_eq!(req.cookie("second").unwrap().value(), "edited");
+        let response = Response::with_request_cookies(&req);
+        assert!(response.cookie("original").is_none());
+        assert_eq!(response.cookie("second").unwrap().value(), "edited");
+
+        req.headers_mut()
+            .insert("cookie", "new=fresh".parse().unwrap());
+        assert!(
+            Response::with_request_cookies(&req)
+                .cookie("second")
+                .is_none()
+        );
+        assert_eq!(req.cookies_mut().get("new").unwrap().value(), "fresh");
+        req.headers_mut().remove("cookie");
+        assert!(req.cookies().iter().next().is_none());
+    }
+
+    #[cfg(feature = "cookie")]
+    #[test]
+    fn restoring_a_cookie_header_does_not_resurrect_old_jar_edits() {
+        let mut req = Request::new();
+        req.add_header("cookie", "name=original", true).unwrap();
+        req.cookies_mut().add(Cookie::new("name", "edited"));
+        req.headers_mut().remove("cookie");
+        req.add_header("cookie", "name=original", true).unwrap();
+        assert_eq!(req.cookie("name").unwrap().value(), "original");
+    }
+
+    #[cfg(feature = "cookie")]
+    #[test]
     fn merge_hyper_refreshes_changed_cookie_headers() {
         let mut req = TestClient::get("http://localhost/")
             .add_header("cookie", "original=old; removed=old", true)

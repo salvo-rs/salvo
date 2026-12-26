@@ -32,6 +32,61 @@ fn pair(response: &Response) -> String {
 }
 
 #[tokio::test]
+async fn signed_session_tracks_cookie_header_edits_after_a_read() {
+    #[handler]
+    async fn edit(req: &mut Request) {
+        if req.headers().contains_key("x-read-first") {
+            let _ = req.cookies();
+        }
+        if let Some(replacement) = req.headers().get("x-replacement").cloned() {
+            req.add_header(COOKIE, replacement, true).unwrap();
+        } else {
+            req.headers_mut().remove(COOKIE);
+        }
+    }
+
+    let sessions = SessionHandler::builder(MemoryStore::new(), &[42; 64])
+        .build()
+        .unwrap();
+    let service = Service::new(
+        Router::new()
+            .hoop(edit)
+            .hoop(sessions)
+            .post(login)
+            .get(whoami),
+    );
+    let alice = pair(
+        &TestClient::post("https://localhost/?user=alice")
+            .send(&service)
+            .await,
+    );
+    let bob = pair(
+        &TestClient::post("https://localhost/?user=bob")
+            .send(&service)
+            .await,
+    );
+    for read_first in [false, true] {
+        for (replacement, expected) in [(None, ""), (Some(bob.as_str()), "bob")] {
+            let mut request =
+                TestClient::get("https://localhost/").add_header(COOKIE, &alice, true);
+            if read_first {
+                request = request.add_header("x-read-first", "yes", true);
+            }
+            if let Some(value) = replacement {
+                request = request.add_header("x-replacement", value, true);
+            }
+            let mut response = request.send(&service).await;
+            assert_eq!(response.status_code, Some(StatusCode::OK));
+            assert_eq!(
+                response.take_string().await.unwrap(),
+                expected,
+                "read_first={read_first}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn encoded_alias_cannot_select_another_valid_session() {
     let sessions = SessionHandler::builder(MemoryStore::new(), &[42; 64])
         .cookie_name("__Host-session")
