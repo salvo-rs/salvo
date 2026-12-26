@@ -213,7 +213,8 @@ mod tests {
         assert!(decoder.validation.validate_nbf);
         let mut custom = Validation::default();
         custom.validate_nbf = false;
-        let decoder = ConstDecoder::with_validation(DecodingKey::from_secret(b"secret").unwrap(), custom);
+        let decoder =
+            ConstDecoder::with_validation(DecodingKey::from_secret(b"secret").unwrap(), custom);
         assert!(!decoder.validation.validate_nbf);
     }
 

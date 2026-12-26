@@ -1475,10 +1475,21 @@ mod tests {
     async fn upgrade_without_downstream_transport_is_rejected_locally() {
         let proxy = Proxy::new("http://127.0.0.1:0", HyperClient::default());
         let mut request = Request::new();
-        request.headers_mut().insert(CONNECTION, HeaderValue::from_static("upgrade"));
-        request.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
+        request
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        request
+            .headers_mut()
+            .insert(UPGRADE, HeaderValue::from_static("websocket"));
         let mut res = Response::new();
-        proxy.handle(&mut request, &mut Depot::new(), &mut res, &mut FlowCtrl::new(vec![])).await;
+        proxy
+            .handle(
+                &mut request,
+                &mut Depot::new(),
+                &mut res,
+                &mut FlowCtrl::new(vec![]),
+            )
+            .await;
         assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
     }
 
@@ -2107,15 +2118,23 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             "http://backend.example/api?x=1&y=2"
         );
 
-        let fixed = Proxy::new("http://backend.example/api?key=a%2Fb", HyperClient::default())
-            .url_path_prefix("/items");
+        let fixed = Proxy::new(
+            "http://backend.example/api?key=a%2Fb",
+            HyperClient::default(),
+        )
+        .url_path_prefix("/items");
         for (suffix, expected) in [
             ("/42", "/api/42?key=a%2Fb"),
             ("/42?x=1", "/api/42?key=a%2Fb&x=1"),
             ("?x=1", "/api?key=a%2Fb&x=1"),
         ] {
-            let mut request = salvo_core::test::TestClient::get(format!("http://local.example/items{suffix}")).build();
-            let outgoing = fixed.build_proxied_request(&mut request, &depot).await.unwrap();
+            let mut request =
+                salvo_core::test::TestClient::get(format!("http://local.example/items{suffix}"))
+                    .build();
+            let outgoing = fixed
+                .build_proxied_request(&mut request, &depot)
+                .await
+                .unwrap();
             assert_eq!(outgoing.uri().path_and_query().unwrap().as_str(), expected);
         }
 

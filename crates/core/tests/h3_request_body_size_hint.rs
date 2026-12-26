@@ -12,6 +12,7 @@ use rustls::pki_types::pem::PemObject;
 use salvo_core::conn::quinn::QuinnAcceptor;
 use salvo_core::conn::rustls::{Keycert, RustlsConfig, default_crypto_provider};
 use salvo_core::prelude::*;
+use salvo_http3::error::{Code, StreamError};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -48,8 +49,11 @@ async fn inspect_body(req: &mut Request, res: &mut Response) {
     })));
 }
 
-/// Sends the chunks as separate DATA frames and returns what the handler observed.
-async fn observe(content_lengths: &[&str], chunks: &'static [&'static str]) -> Value {
+/// Sends separate DATA frames and returns the handler's observations or a stream error.
+async fn observe(
+    content_lengths: &[&str],
+    chunks: &'static [&'static str],
+) -> Result<Value, StreamError> {
     let server_config = RustlsConfig::new(
         Keycert::new()
             .cert(include_bytes!("../certs/cert.pem").as_slice())
@@ -99,26 +103,20 @@ async fn observe(content_lengths: &[&str], chunks: &'static [&'static str]) -> V
         for content_length in content_lengths {
             request = request.header("content-length", *content_length);
         }
-        let mut stream = sender
-            .send_request(request.body(()).unwrap())
-            .await
-            .unwrap();
+        let mut stream = sender.send_request(request.body(()).unwrap()).await?;
         for chunk in chunks {
             stream
                 .send_data(Bytes::from_static(chunk.as_bytes()))
-                .await
-                .unwrap();
+                .await?;
         }
-        stream.finish().await.unwrap();
-        let response = stream.recv_response().await.unwrap();
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        assert_eq!(response.status(), StatusCode::OK);
         let mut body = Vec::new();
-        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        while let Some(mut chunk) = stream.recv_data().await? {
             body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
         }
-        (
-            response.status(),
-            serde_json::from_slice::<Value>(&body).unwrap(),
-        )
+        Ok(serde_json::from_slice::<Value>(&body).unwrap())
     })
     .await;
 
@@ -130,14 +128,12 @@ async fn observe(content_lengths: &[&str], chunks: &'static [&'static str]) -> V
         .unwrap();
     connection.close(0u32.into(), b"test complete");
     driver_task.abort();
-    let (status, observation) = observation.expect("the request must finish");
-    assert_eq!(status, StatusCode::OK);
-    observation
+    observation.expect("the request must finish")
 }
 
 #[tokio::test]
 async fn announced_length_is_reported_and_counts_down() {
-    let observed = observe(&["7"], &["payload"]).await;
+    let observed = observe(&["7"], &["payload"]).await.unwrap();
     assert_eq!(observed["body"], "payload");
     assert_eq!(observed["before"], 7);
     assert_eq!(observed["after"], 0);
@@ -150,26 +146,41 @@ async fn announced_length_is_reported_and_counts_down() {
 
 #[tokio::test]
 async fn announced_empty_body_has_an_exact_length_of_zero() {
-    let observed = observe(&["0"], &[]).await;
+    let observed = observe(&["0"], &[]).await.unwrap();
     assert_eq!(observed["before"], 0);
     assert_eq!(observed["after"], 0);
 }
 
 #[tokio::test]
-async fn length_stays_unknown_without_a_usable_content_length() {
-    for content_lengths in [&[][..], &["7", "7"][..], &["seven"][..], &["+7"][..]] {
-        let observed = observe(content_lengths, &["payload"]).await;
-        assert_eq!(observed["body"], "payload", "{content_lengths:?}");
-        assert_eq!(observed["before"], Value::Null, "{content_lengths:?}");
-        assert_eq!(observed["after"], Value::Null, "{content_lengths:?}");
-        assert_eq!(observed["error"], Value::Null, "{content_lengths:?}");
+async fn length_stays_unknown_without_content_length() {
+    let observed = observe(&[], &["payload"]).await.unwrap();
+    assert_eq!(observed["body"], "payload");
+    assert_eq!(observed["before"], Value::Null);
+    assert_eq!(observed["after"], Value::Null);
+    assert_eq!(observed["error"], Value::Null);
+}
+
+#[tokio::test]
+async fn repeated_or_invalid_content_length_resets_the_stream() {
+    for lengths in [&["7", "7"][..], &["7", "8"], &["seven"], &["+7"]] {
+        let error = observe(lengths, &["payload"]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StreamError::RemoteTerminate {
+                    code: Code::H3_MESSAGE_ERROR,
+                    ..
+                }
+            ),
+            "{lengths:?}: {error:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn content_that_does_not_match_the_announced_length_is_an_error() {
     // The reported length is only exact if it is enforced.
-    let longer = observe(&["3"], &["payload"]).await;
+    let longer = observe(&["3"], &["payload"]).await.unwrap();
     assert_eq!(longer["before"], 3);
     assert_eq!(longer["body"], "");
     assert_eq!(
@@ -177,7 +188,7 @@ async fn content_that_does_not_match_the_announced_length_is_an_error() {
         "request content is longer than its content-length"
     );
 
-    let shorter = observe(&["9"], &["payload"]).await;
+    let shorter = observe(&["9"], &["payload"]).await.unwrap();
     assert_eq!(shorter["before"], 9);
     assert_eq!(shorter["body"], "payload");
     assert_eq!(

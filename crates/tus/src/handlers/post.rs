@@ -85,13 +85,14 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
     // Retrieve and parse metadata
     let metadata = upload_metadata.map(|first| {
-        let mut value = std::borrow::Cow::Borrowed(
-            first.to_str().map_err(|_| ProtocolError::InvalidMetadata)?,
-        );
+        let mut value =
+            std::borrow::Cow::Borrowed(first.to_str().map_err(|_| ProtocolError::InvalidMetadata)?);
         // Treat repeated list fields as one value so duplicate-key checks
         // and the naming callback see every entry.
         for field in metadata_fields {
-            if value.len().saturating_add(field.as_bytes().len()) >= super::MAX_UPLOAD_METADATA_HEADER_LEN {
+            if value.len().saturating_add(field.as_bytes().len())
+                >= super::MAX_UPLOAD_METADATA_HEADER_LEN
+            {
                 return Err(ProtocolError::InvalidMetadata);
             }
             let joined = value.to_mut();

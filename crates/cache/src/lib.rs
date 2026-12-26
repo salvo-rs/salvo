@@ -942,16 +942,9 @@ where
                 }
                 FlightPermit::Bypass => None,
             };
-            let cached_data = call_next_and_cache(
-                &self.store,
-                key,
-                self.cache_private,
-                req,
-                depot,
-                res,
-                ctrl,
-            )
-            .await;
+            let cached_data =
+                call_next_and_cache(&self.store, key, self.cache_private, req, depot, res, ctrl)
+                    .await;
             if let Some(guard) = guard {
                 guard.finish(cached_data);
             }
