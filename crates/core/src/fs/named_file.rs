@@ -828,6 +828,51 @@ impl NamedFile {
             self.flags.remove(Flag::LastModified);
         }
     }
+    fn set_representation_headers(&mut self, res: &mut Response) {
+        // A caller may have already chosen the response's Content-Type. Default
+        // the disposition from the type the client will actually receive, not
+        // necessarily the type detected for the file on disk. Treat an invalid
+        // pre-existing value conservatively as opaque binary data.
+        let effective_content_type = if res.headers().contains_key(CONTENT_TYPE) {
+            res.content_type().unwrap_or(mime::APPLICATION_OCTET_STREAM)
+        } else {
+            self.content_type.clone()
+        };
+
+        if self.flags.contains(Flag::ContentDisposition) {
+            if let Some(content_disposition) = self.content_disposition.take() {
+                res.headers_mut()
+                    .insert(CONTENT_DISPOSITION, content_disposition);
+            } else if !res.headers().contains_key(CONTENT_DISPOSITION) {
+                // skip to set CONTENT_DISPOSITION header if it is already set.
+                match build_content_disposition(
+                    disposition_name_source(self.disposition_name.as_deref(), &self.path),
+                    &effective_content_type,
+                    None,
+                    None,
+                ) {
+                    Ok(content_disposition) => {
+                        res.headers_mut()
+                            .insert(CONTENT_DISPOSITION, content_disposition);
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "build file's content disposition failed");
+                    }
+                }
+            }
+        }
+        if !res.headers().contains_key(CONTENT_TYPE) {
+            res.headers_mut()
+                .typed_insert(ContentType::from(self.content_type.clone()));
+        }
+        if self.flags.contains(Flag::ContentTypeOptions)
+            && !res.headers().contains_key(X_CONTENT_TYPE_OPTIONS)
+        {
+            res.headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        }
+    }
+
     /// Consume self and send content to [`Response`] with GET semantics.
     ///
     /// Use [`Self::send_with_method`] when the actual request method is available.
@@ -911,48 +956,6 @@ impl NamedFile {
                         .is_some_and(|mtime| if_range == IfRange::date(mtime))
             });
 
-        // A caller may have already chosen the response's Content-Type. Default
-        // the disposition from the type the client will actually receive, not
-        // necessarily the type detected for the file on disk. Treat an invalid
-        // pre-existing value conservatively as opaque binary data.
-        let effective_content_type = if res.headers().contains_key(CONTENT_TYPE) {
-            res.content_type().unwrap_or(mime::APPLICATION_OCTET_STREAM)
-        } else {
-            self.content_type.clone()
-        };
-
-        if self.flags.contains(Flag::ContentDisposition) {
-            if let Some(content_disposition) = self.content_disposition.take() {
-                res.headers_mut()
-                    .insert(CONTENT_DISPOSITION, content_disposition);
-            } else if !res.headers().contains_key(CONTENT_DISPOSITION) {
-                // skip to set CONTENT_DISPOSITION header if it is already set.
-                match build_content_disposition(
-                    disposition_name_source(self.disposition_name.as_deref(), &self.path),
-                    &effective_content_type,
-                    None,
-                    None,
-                ) {
-                    Ok(content_disposition) => {
-                        res.headers_mut()
-                            .insert(CONTENT_DISPOSITION, content_disposition);
-                    }
-                    Err(e) => {
-                        tracing::error!(error = ?e, "build file's content disposition failed");
-                    }
-                }
-            }
-        }
-        if !res.headers().contains_key(CONTENT_TYPE) {
-            res.headers_mut()
-                .typed_insert(ContentType::from(self.content_type.clone()));
-        }
-        if self.flags.contains(Flag::ContentTypeOptions)
-            && !res.headers().contains_key(X_CONTENT_TYPE_OPTIONS)
-        {
-            res.headers_mut()
-                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        }
         if let Some(lm) = last_modified.filter(http_date_encodable) {
             res.headers_mut().typed_insert(LastModified::from(lm));
         }
@@ -970,6 +973,7 @@ impl NamedFile {
             return;
         } else if not_modified {
             if retrieval {
+                self.set_representation_headers(res);
                 res.take_body();
             }
             if retrieval && let Some(content_encoding) = &self.content_encoding {
@@ -987,6 +991,7 @@ impl NamedFile {
         // Range only applies to GET. HEAD describes the entire representation,
         // even if the requested range is malformed or unsatisfiable.
         if !send_body {
+            self.set_representation_headers(res);
             if let Some(content_encoding) = &self.content_encoding {
                 res.headers_mut()
                     .insert(CONTENT_ENCODING, content_encoding.clone());
@@ -1035,6 +1040,7 @@ impl NamedFile {
             }
         }
 
+        self.set_representation_headers(res);
         // Only label responses that describe or carry this file representation.
         // Error bodies may be generated by the catcher or supplied by the application.
         if let Some(content_encoding) = &self.content_encoding {
@@ -1313,6 +1319,27 @@ mod tests {
                     assert!(body.is_empty());
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_errors_do_not_label_the_catcher_as_a_download() {
+        for (name, value, status) in [
+            (IF_MATCH, "\"stale\"", StatusCode::PRECONDITION_FAILED),
+            (RANGE, "bytes=999999999-", StatusCode::RANGE_NOT_SATISFIABLE),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static(value));
+            let mut res = Response::new();
+            let file = NamedFile::builder("Cargo.toml")
+                .attached_name("download.txt")
+                .build()
+                .await
+                .unwrap();
+            file.send(&headers, &mut res).await;
+            assert_eq!(res.status_code, Some(status));
+            assert!(!res.headers().contains_key(CONTENT_DISPOSITION));
+            assert!(!res.headers().contains_key(CONTENT_TYPE));
         }
     }
 
