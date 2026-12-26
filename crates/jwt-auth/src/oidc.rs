@@ -588,6 +588,7 @@ fn default_oidc_validation() -> Validation {
     // jsonwebtoken's HS256-only default. An explicitly supplied Validation keeps
     // its own (possibly empty) allowlist.
     Validation {
+        validate_nbf: true,
         algorithms: vec![
             Algorithm::HS256,
             Algorithm::HS384,
@@ -1398,6 +1399,7 @@ mod tests {
 
     #[test]
     fn test_oidc_validation_requires_audience() {
+        assert!(default_oidc_validation().validate_nbf);
         let result =
             configure_oidc_validation(Validation::default(), "https://issuer.example", None);
 
