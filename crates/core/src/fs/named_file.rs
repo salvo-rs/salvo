@@ -772,13 +772,24 @@ impl NamedFile {
                     return None;
                 }
             };
-            let etag_str = format!(
+            let mut etag_str = format!(
                 "\"{:x}-{:x}-{:x}-{:x}\"",
                 ino,
                 self.length,
                 dur.as_secs(),
                 dur.subsec_nanos()
             );
+            // Different codings of the same bytes are different representations.
+            // Hex keeps custom header values safe inside an opaque tag.
+            if let Some(encoding) = &self.content_encoding {
+                use std::fmt::Write as _;
+                etag_str.pop();
+                etag_str.push('-');
+                for byte in encoding.as_bytes() {
+                    write!(etag_str, "{byte:02x}").ok()?;
+                }
+                etag_str.push('"');
+            }
             match etag_str.parse::<ETag>() {
                 Ok(etag) => Some(etag),
                 Err(e) => {
@@ -1821,6 +1832,17 @@ mod tests {
             .unwrap();
         assert_eq!(named.length, 0);
         assert_eq!(named.content_type().type_(), mime::TEXT);
+    }
+
+    #[tokio::test]
+    async fn etag_distinguishes_content_codings() {
+        let mut file = NamedFile::open("Cargo.toml").await.unwrap();
+        let identity = file.etag().unwrap();
+        file.set_content_encoding(HeaderValue::from_static("gzip"));
+        let gzip = file.etag().unwrap();
+        file.set_content_encoding(HeaderValue::from_static("br"));
+        assert_ne!(identity, gzip);
+        assert_ne!(gzip, file.etag().unwrap());
     }
 
     #[tokio::test]
