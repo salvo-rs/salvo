@@ -97,6 +97,20 @@ impl<T: Display> Display for HeaderParam<T, true> {
     }
 }
 
+// Distinguish a missing field from a present field that deserializes to an
+// empty collection. Inspect and deserialize the same header lookup.
+fn header_value<'de, T: Deserialize<'de>>(
+    req: &'de Request,
+    name: &str,
+) -> Option<Result<T, crate::serde::ValError>> {
+    let mut values = req.headers().get_all(name).iter();
+    let first = values.next()?;
+    let text = std::iter::once(first)
+        .chain(values)
+        .filter_map(|value| value.to_str().ok());
+    Some(crate::serde::from_header_multi_val(text))
+}
+
 impl<'ex, T> Extractible<'ex> for HeaderParam<T, true>
 where
     T: Deserialize<'ex>,
@@ -117,12 +131,9 @@ where
         _depot: &'ex mut Depot,
         arg: &str,
     ) -> Result<Self, ParseError> {
-        if !req.headers().contains_key(arg) {
-            return Err(ParseError::other(format!(
-                "header parameter {arg} not found"
-            )));
-        }
-        let value = req.header::<T>(arg).ok_or_else(|| {
+        let value = header_value::<T>(req, arg)
+            .ok_or_else(|| ParseError::other(format!("header parameter {arg} not found")))?;
+        let value = value.map_err(|_| {
             ParseError::other(format!(
                 "header parameter {arg} not found or convert to type failed"
             ))
@@ -151,11 +162,7 @@ where
         _depot: &'ex mut Depot,
         arg: &str,
     ) -> Result<Self, ParseError> {
-        Ok(Self(if req.headers().contains_key(arg) {
-            req.header(arg)
-        } else {
-            None
-        }))
+        Ok(Self(header_value(req, arg).and_then(Result::ok)))
     }
 }
 
@@ -259,6 +266,25 @@ mod tests {
         let result =
             HeaderParam::<String, true>::extract_with_arg(&mut req, &mut depot, "param").await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_header_values_are_distinct_from_a_missing_collection() {
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let missing =
+            HeaderParam::<Vec<String>, false>::extract_with_arg(&mut req, &mut depot, "x-label")
+                .await
+                .unwrap();
+        assert!(missing.0.is_none());
+        for value in ["one", "two"] {
+            req.headers_mut()
+                .append("x-label", HeaderValue::from_static(value));
+        }
+        let labels = HeaderParam::<Vec<&str>>::extract_with_arg(&mut req, &mut depot, "x-label")
+            .await
+            .unwrap();
+        assert_eq!(labels.into_inner(), ["one", "two"]);
     }
 
     #[test]
