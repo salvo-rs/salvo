@@ -15,7 +15,7 @@ fn effective_method(req: &Request) -> Result<Method, ()> {
     let Some(value) = values.next() else {
         return Ok(req.method().clone());
     };
-    if values.next().is_some() {
+    if req.method() != Method::POST || values.next().is_some() {
         return Err(());
     }
     Method::from_bytes(value.as_bytes()).map_err(|_| ())

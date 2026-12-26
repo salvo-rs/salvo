@@ -119,6 +119,15 @@ async fn malformed_unknown_and_non_tus_overrides_are_isolated() {
             // the method subsequently seen by this sibling application route.
             .push(Router::with_path("uploads/{id}/other").post(echo_method)),
     );
+    let url = "http://localhost/uploads/upload";
+    for request in [TestClient::get(url), TestClient::head(url)] {
+        let response = request
+            .add_header("X-HTTP-Method-Override", "DELETE", true)
+            .add_header("Tus-Resumable", "1.0.0", true)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
+    }
     for value in ["", "PATCH DELETE", "PATCH,DELETE"] {
         let response = TestClient::post("http://localhost/uploads/upload")
             .add_header("X-HTTP-Method-Override", value, true)

@@ -454,7 +454,8 @@ impl Tus {
 
     /// Builds the Salvo router that serves the configured tus endpoints.
     ///
-    /// `X-HTTP-Method-Override` is resolved when a tus endpoint is selected,
+    /// Only POST requests may carry `X-HTTP-Method-Override`. Other methods
+    /// with that header are rejected. Overrides are resolved at endpoint selection,
     /// before any service or router hoops run. Those hoops and lifecycle hooks
     /// see the effective method. Filters outside this router still see the
     /// original wire method; use hoops for access control by effective method.
