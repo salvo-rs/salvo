@@ -134,6 +134,25 @@ impl SchemaType<'_> {
             return false;
         };
         let name = &*last_segment.ident.to_string();
+        // Bare Jiff names also occur in domain models. Resolve them through
+        // ToSchema, including Date and DateTime when other time features are on.
+        // chrono::DateTime<T> has a type argument and keeps its existing mapping.
+        #[cfg(feature = "jiff")]
+        if path.segments.len() == 1
+            && last_segment.arguments.is_empty()
+            && matches!(
+                name,
+                "Timestamp"
+                    | "ZonedDateTime"
+                    | "Span"
+                    | "SignedDuration"
+                    | "Date"
+                    | "Time"
+                    | "DateTime"
+            )
+        {
+            return false;
+        }
         // Bare Duration can denote chrono's tuple representation. Dispatch through
         // the real type's trait implementation instead of guessing its origin.
         if name == "Duration" {
