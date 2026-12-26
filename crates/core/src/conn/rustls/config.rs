@@ -18,7 +18,7 @@ pub use tokio_rustls::rustls::server::ServerConfig;
 
 use crate::{IntoVecString, conn::IntoConfigStream};
 
-use super::{default_crypto_provider, read_trust_anchor};
+use super::{read_trust_anchor, try_crypto_provider};
 
 /// Private key and certificate
 #[derive(Clone, Debug)]
@@ -271,7 +271,7 @@ impl RustlsConfig {
 
     /// ServerConfig
     pub(crate) fn build_server_config(mut self) -> IoResult<ServerConfig> {
-        let provider = default_crypto_provider();
+        let provider = try_crypto_provider()?;
         let fallback = self
             .fallback
             .as_mut()

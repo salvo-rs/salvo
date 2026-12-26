@@ -50,7 +50,7 @@ where
 /// the choice ambiguous and rustls panics with *"Could not automatically determine the
 /// process-level `CryptoProvider` from Rustls crate features"*.
 ///
-/// To stay panic free, Salvo never relies on that automatic selection:
+/// Salvo does not rely on automatic selection:
 ///
 /// - If the application already installed a process level provider through
 ///   [`CryptoProvider::install_default`] (a FIPS or HSM backed one, for instance), it is reused
@@ -64,19 +64,35 @@ where
 ///
 /// This is also the provider to pass to other rustls based libraries used alongside Salvo, so
 /// that the whole application agrees on a single backend.
+///
+/// # Panics
+///
+/// When neither backend feature is enabled, install a process provider before
+/// calling this convenience function. Server configuration returns an I/O
+/// error if no provider is available.
 #[must_use]
 pub fn default_crypto_provider() -> Arc<CryptoProvider> {
+    try_crypto_provider().expect("a rustls crypto provider is required")
+}
+
+fn try_crypto_provider() -> IoResult<Arc<CryptoProvider>> {
     if let Some(provider) = CryptoProvider::get_default() {
-        return Arc::clone(provider);
+        return Ok(Arc::clone(provider));
     }
 
-    #[cfg(any(feature = "aws-lc-rs", not(feature = "ring")))]
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
     {
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        Err(IoError::other(
+            "install a rustls CryptoProvider or enable aws-lc-rs or ring",
+        ))
+    }
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
     }
     #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
     {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Ok(Arc::new(rustls::crypto::ring::default_provider()))
     }
 }
 
