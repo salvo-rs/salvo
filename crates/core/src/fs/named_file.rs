@@ -346,13 +346,12 @@ impl NamedFileBuilder {
 
     /// Build a new `NamedFile` and send it.
     pub async fn send(self, req_headers: &HeaderMap, res: &mut Response) {
-        if self.file.is_none() && !self.path.exists() {
-            res.render(StatusError::not_found());
-        } else {
-            match self.build().await {
-                Ok(file) => file.send(req_headers, res).await,
-                Err(_) => res.render(StatusError::internal_server_error()),
+        match self.build().await {
+            Ok(file) => file.send(req_headers, res).await,
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                res.render(StatusError::not_found())
             }
+            Err(_) => res.render(StatusError::internal_server_error()),
         }
     }
 
@@ -1153,6 +1152,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn builder_send_missing_file_returns_not_found() {
+        let mut res = Response::new();
+        NamedFile::builder("missing-file-for-salvo-test")
+            .send(&HeaderMap::new(), &mut res)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+    }
 
     #[tokio::test]
     async fn supplied_file_uses_handle_bytes_and_logical_name() {
