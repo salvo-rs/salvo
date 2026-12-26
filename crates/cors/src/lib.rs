@@ -418,7 +418,6 @@ impl Cors {
 
     /// Returns a new `CorsHandler` using current cors settings.
     pub fn into_handler(self) -> CorsHandler {
-        self.ensure_usable_cors_rules();
         CorsHandler::new(self, CallNext::default())
     }
 
@@ -480,6 +479,7 @@ pub struct CorsHandler {
 impl CorsHandler {
     /// Create a new `CorsHandler`.
     pub fn new(cors: Cors, call_next: CallNext) -> Self {
+        cors.ensure_usable_cors_rules();
         Self { cors, call_next }
     }
 }
@@ -679,6 +679,15 @@ mod tests {
     use salvo_core::test::{ResponseExt, TestClient};
 
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "Invalid CORS configuration")]
+    fn direct_construction_validates_static_credentials_rules() {
+        let cors = Cors::new()
+            .allow_origin(AllowOrigin::any())
+            .allow_credentials(true);
+        let _ = CorsHandler::new(cors, CallNext::After);
+    }
 
     #[tokio::test]
     async fn test_cors_preserves_downstream_vary() {
