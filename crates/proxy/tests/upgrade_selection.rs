@@ -9,6 +9,57 @@ use salvo_core::prelude::{Router, Server, TcpListener};
 use salvo_proxy::{Client, HyperClient, Proxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// Read the default client's TLS offer from a local socket. No certificate
+// or completed handshake is needed to check protocol selection.
+async fn offers_h2(client: &impl Client, upgrade: bool) -> bool {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut request =
+        hyper::Request::builder().uri(format!("https://{}/", listener.local_addr().unwrap()));
+    if upgrade {
+        request = request
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket");
+    }
+    let request = request.body(salvo_core::http::ReqBody::None).unwrap();
+    let read_offer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        let mut buffer = [0; 4096];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0);
+            let mut input = &buffer[..read];
+            while !input.is_empty() {
+                assert_ne!(acceptor.read_tls(&mut input).unwrap(), 0);
+                if let Some(accepted) = acceptor.accept().unwrap() {
+                    return accepted
+                        .client_hello()
+                        .alpn()
+                        .is_some_and(|mut protocols| protocols.any(|p| p == b"h2"));
+                }
+            }
+        }
+    };
+    tokio::select! {
+        offer = read_offer => offer,
+        _ = client.execute(request, None) => panic!("client stopped before sending its TLS offer"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("missing TLS offer"),
+    }
+}
+
+#[tokio::test]
+async fn default_clients_only_offer_h2_for_ordinary_requests() {
+    let hyper = HyperClient::default();
+    assert!(offers_h2(&hyper, false).await);
+    assert!(!offers_h2(&hyper, true).await);
+    #[cfg(feature = "reqwest-client")]
+    {
+        let reqwest = salvo_proxy::ReqwestClient::default();
+        assert!(offers_h2(&reqwest, false).await);
+        assert!(!offers_h2(&reqwest, true).await);
+    }
+}
+
 struct Task(tokio::task::JoinHandle<()>);
 impl Drop for Task {
     fn drop(&mut self) {
