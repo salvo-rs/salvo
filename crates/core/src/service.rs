@@ -588,6 +588,22 @@ impl HyperHandler {
             res.run_after_response_hooks(&req);
 
             let status = res.status_code.unwrap_or(StatusCode::NOT_FOUND);
+            // Hyper normally infers this length while writing the body. HEAD
+            // discards it here, and HTTP/3 sends the headers separately.
+            if (req.method() == Method::HEAD || req.version() == http::Version::HTTP_3)
+                && status != StatusCode::NOT_MODIFIED
+                && !(req.method() == Method::CONNECT && status.is_success())
+                && !res.headers().contains_key(http::header::CONTENT_LENGTH)
+                && !res.headers().contains_key(http::header::TRANSFER_ENCODING)
+                && matches!(
+                    res.body,
+                    crate::http::ResBody::Once(_) | crate::http::ResBody::Chunks(_)
+                )
+                && let Some(length) = res.body.size()
+            {
+                res.headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, HeaderValue::from(length));
+            }
             if req.method() == Method::HEAD
                 || status.is_informational()
                 || matches!(
@@ -595,6 +611,11 @@ impl HyperHandler {
                     StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
                 )
             {
+                if status.is_informational()
+                    || matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)
+                {
+                    res.headers_mut().remove(http::header::TRANSFER_ENCODING);
+                }
                 // Apply the same final semantics before every transport, including H3.
                 res.take_body();
                 if status.is_informational() || status == StatusCode::NO_CONTENT {
@@ -814,7 +835,14 @@ mod tests {
         );
         assert!(response.body.is_none());
         assert!(!response.headers().contains_key("content-encoding"));
-        assert!(!response.headers().contains_key("content-length"));
+        // HEAD describes the catcher's replacement, never the rejected body.
+        let get = TestClient::get("http://localhost/body")
+            .send(&service)
+            .await;
+        assert_eq!(
+            response.headers()["content-length"],
+            get.body.size().unwrap().to_string()
+        );
     }
 
     #[tokio::test]
