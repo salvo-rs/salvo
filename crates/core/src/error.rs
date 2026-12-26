@@ -315,6 +315,7 @@ impl Scribe for Error {
     fn render(self, res: &mut Response) {
         let status_error = match self {
             Self::HttpStatus(e) => e,
+            Self::HttpParse(e) => e.into_status_error(),
             _ => StatusError::internal_server_error().cause(self),
         };
         res.render(status_error);
@@ -348,6 +349,18 @@ mod tests {
     use super::*;
     use crate::http::*;
     use crate::{Depot, Writer};
+
+    #[test]
+    fn wrapped_parse_errors_keep_their_http_status() {
+        for (error, status) in [
+            (ParseError::ParseFromStr, StatusCode::BAD_REQUEST),
+            (ParseError::PayloadTooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut res = Response::new();
+            res.render(Error::from(error));
+            assert_eq!(res.status_code, Some(status));
+        }
+    }
 
     #[tokio::test]
     #[cfg(feature = "anyhow")]
