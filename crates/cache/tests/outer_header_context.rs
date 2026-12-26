@@ -246,3 +246,48 @@ async fn check_follower(overwrite: bool) {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn ceased_responses_are_neither_stored_nor_shared_with_followers() {
+    #[handler]
+    async fn stop(req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
+        tokio::task::yield_now().await;
+        res.add_header("x-origin", req.headers()["x-input"].clone(), true)
+            .unwrap();
+        res.render("ok");
+        if req.headers().contains_key("x-cease") {
+            ctrl.cease();
+        } else {
+            ctrl.skip_rest();
+        }
+    }
+
+    let store = Store::default();
+    let service = Service::new(Router::new().hoop(Cache::new(store.clone(), key)).get(stop));
+    let request = |label: &'static str| {
+        TestClient::get("http://localhost/").add_header("x-input", label, true)
+    };
+    let leader = request("leader")
+        .add_header("x-cease", "1", true)
+        .send(&service);
+    let follower = request("follower")
+        .add_header("x-cease", "1", true)
+        .send(&service);
+    tokio::pin!(leader, follower);
+    // Poll up to the handler's yield, then park the follower on the same key.
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    let first = leader.await;
+    let second = tokio::time::timeout(Duration::from_secs(3), follower)
+        .await
+        .unwrap();
+    assert_eq!(first.headers()["x-origin"], "leader");
+    assert_eq!(second.headers()["x-origin"], "follower");
+    assert_eq!(store.0.saves.load(Ordering::SeqCst), 0);
+
+    // skip_rest() still allows outer middleware to finish its work.
+    let _ = request("cacheable").send(&service).await;
+    let hit = request("hit").send(&service).await;
+    assert_eq!(hit.headers()["x-origin"], "cacheable");
+    assert_eq!(store.0.saves.load(Ordering::SeqCst), 1);
+}
