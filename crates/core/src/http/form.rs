@@ -357,22 +357,8 @@ impl FilePart {
         S::Ok: Into<Bytes>,
         S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let name = field.file_name().map(|s| {
-            // Sanitize filename by removing invalid characters
-            s.chars()
-                .filter(|c| {
-                    !matches!(
-                        c,
-                        '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-                    )
-                })
-                .collect::<String>()
-        });
-        let extension = name
-            .as_deref()
-            .and_then(|name| Path::new(name).extension().and_then(OsStr::to_str))
-            .unwrap_or("unknown")
-            .to_owned();
+        let name = field.file_name().map(sanitize_upload_name);
+        let extension = upload_extension(name.as_deref()).to_owned();
         let mut writer = tokio::task::spawn_blocking(move || -> std::io::Result<UploadWriter> {
             let directory = create_directory()?;
             let path = directory
@@ -428,6 +414,32 @@ impl FilePart {
             storage,
         })
     }
+}
+
+fn sanitize_upload_name(raw: &str) -> String {
+    let name: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let name = name.trim_end_matches([' ', '.']);
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    if name.is_empty() {
+        "upload".to_owned()
+    } else if reserved {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn upload_extension(name: Option<&str>) -> &str {
+    name.and_then(|name| Path::new(name).extension().and_then(OsStr::to_str))
+        // Leave room for the generated nonce and separator in a file component.
+        .filter(|extension| extension.len() <= 200)
+        .unwrap_or("unknown")
 }
 
 fn temporary_directory() -> std::io::Result<tempfile::TempDir> {
@@ -504,6 +516,19 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn upload_names_avoid_reserved_components_and_oversized_suffixes() {
+        for raw in [".", "..", " . ", "?.."] {
+            assert_eq!(sanitize_upload_name(raw), "upload");
+        }
+        assert_eq!(sanitize_upload_name("coN.txt"), "_coN.txt");
+        assert_eq!(sanitize_upload_name("lpt1.log"), "_lpt1.log");
+        assert_eq!(sanitize_upload_name("compact.txt"), "compact.txt");
+        assert_eq!(upload_extension(Some("photo.jpg")), "jpg");
+        let name = format!("x.{}", "字".repeat(100));
+        assert_eq!(upload_extension(Some(&name)), "unknown");
+    }
 
     #[tokio::test]
     async fn multipart_default_counts_reject_many_small_parts() {
