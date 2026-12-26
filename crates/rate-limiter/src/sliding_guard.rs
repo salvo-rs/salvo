@@ -26,6 +26,10 @@ pub struct SlidingGuard {
     counts: Arc<Vec<usize>>,
     active_count: usize,
     head: usize,
+    // Only successful requests move these endpoints. The first bucket to
+    // expire releases quota, but the store must retain the last one too.
+    oldest: usize,
+    newest: usize,
     total: usize,
     quota: Option<CelledQuota>,
 }
@@ -45,6 +49,8 @@ impl SlidingGuard {
             cell_span: StdDuration::ZERO,
             counts: Arc::new(Vec::new()),
             head: 0,
+            oldest: 0,
+            newest: 0,
             active_count: 0,
             total: 0,
             quota: None,
@@ -56,6 +62,8 @@ impl SlidingGuard {
         self.cell_span = Self::cell_span(quota);
         self.counts = Arc::new(vec![0; quota.cells]);
         self.head = 0;
+        self.oldest = 0;
+        self.newest = 0;
         self.active_count = 1;
         self.total = 1;
     }
@@ -103,15 +111,44 @@ impl SlidingGuard {
             if evicted != 0 {
                 self.total = self.total.saturating_sub(evicted);
                 Arc::make_mut(&mut self.counts)[self.head] = 0;
+                if self.total > 0 {
+                    while self.counts[self.oldest] == 0 {
+                        self.oldest = (self.oldest + 1) % self.counts.len();
+                    }
+                }
             }
         }
         self.cell_start = now - delta;
         if self.total >= quota.limit {
             return false;
         }
+        if self.total == 0 {
+            self.oldest = self.head;
+        }
+        self.newest = self.head;
         self.active_count += 1;
         self.total += 1;
         true
+    }
+
+    fn time_to_expiry(&self, index: usize, quota: &CelledQuota, now: Instant) -> SignedDuration {
+        let age = if index <= self.head {
+            self.head - index
+        } else {
+            self.counts.len() - (index - self.head)
+        };
+        let elapsed = now.saturating_duration_since(self.cell_start)
+            .saturating_add(self.cell_span.saturating_mul(age as u32));
+        quota.period - SignedDuration::try_from(elapsed).unwrap_or(quota.period)
+    }
+
+    fn expires_at(&self, index: usize, quota: &CelledQuota) -> i64 {
+        let remaining = self.time_to_expiry(index, &quota.normalized(), Instant::now());
+        Timestamp::now().checked_add(remaining).unwrap_or(if remaining.is_negative() {
+            Timestamp::MIN
+        } else {
+            Timestamp::MAX
+        }).as_second()
     }
 }
 
@@ -127,20 +164,11 @@ impl RateGuard for SlidingGuard {
     }
 
     async fn reset(&self, quota: &Self::Quota) -> i64 {
-        let quota = quota.normalized();
-        let elapsed = Instant::now().saturating_duration_since(self.cell_start);
-        let elapsed = SignedDuration::try_from(elapsed).unwrap_or(quota.period);
-        // Both durations are nonnegative, but the resulting instant can
-        // fall outside the representable timestamp range.
-        let remaining = quota.period - elapsed;
-        Timestamp::now()
-            .checked_add(remaining)
-            .unwrap_or(if remaining.is_negative() {
-                Timestamp::MIN
-            } else {
-                Timestamp::MAX
-            })
-            .as_second()
+        self.expires_at(self.oldest, quota)
+    }
+
+    async fn retain_until(&self, quota: &Self::Quota) -> i64 {
+        self.expires_at(self.newest, quota)
     }
 
     async fn limit(&self, quota: &Self::Quota) -> usize {
@@ -152,6 +180,27 @@ impl RateGuard for SlidingGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_retries_do_not_extend_either_deadline() {
+        let mut guard = SlidingGuard::new();
+        let quota = CelledQuota::set_seconds(4, 4, 40);
+        let start = Instant::now();
+        let at = |seconds| start + StdDuration::from_secs(seconds);
+        for second in [0, 0, 20, 21] {
+            assert!(guard.verify_at(&quota, at(second)));
+        }
+        for second in [22, 30, 39] {
+            assert!(!guard.verify_at(&quota, at(second)));
+            let remaining = |index| guard.time_to_expiry(index, &quota, at(second)).as_secs();
+            assert_eq!(remaining(guard.oldest), 40 - second as i64);
+            assert_eq!(remaining(guard.newest), 60 - second as i64);
+        }
+        assert!(guard.verify_at(&quota, at(40)));
+        assert_eq!(guard.total, 3);
+        assert_eq!(guard.time_to_expiry(guard.oldest, &quota, at(40)).as_secs(), 20);
+        assert_eq!(guard.time_to_expiry(guard.newest, &quota, at(40)).as_secs(), 40);
+    }
 
     #[test]
     fn test_sliding_guard_new() {
