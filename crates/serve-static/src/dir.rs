@@ -18,7 +18,7 @@ use salvo_core::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
 use salvo_core::http::{
     self, HeaderValue, Method, Request, Response, StatusCode, StatusError, append_vary_header, mime,
 };
-use salvo_core::routing::{decode_url_path, encode_url_path, redirect_to_dir_url};
+use salvo_core::routing::{decode_url_path, redirect_to_dir_url};
 use salvo_core::writing::Text;
 use salvo_core::{Depot, FlowCtrl, IntoVecString, async_trait};
 use serde::{Deserialize, Serialize};
@@ -1194,6 +1194,19 @@ fn list_json(current: &CurrentInfo, limit: usize) -> Option<String> {
     serde_json::to_writer(&mut out, current).ok()?;
     out.finish()
 }
+fn listing_segment(name: &str) -> String {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+    // Listing names are decoded filesystem components. Escape literal percent
+    // signs as well as query and fragment delimiters exactly once.
+    const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    utf8_percent_encode(name, SEGMENT).to_string()
+}
+
 fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
     let mut xml = ListingOutput::new(limit);
     xml.push_str("<list>");
@@ -1209,7 +1222,7 @@ fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
                 "<dir><name>{}</name><modified>{}</modified><link>{}</link></dir>",
                 xml_escape(&dir.name),
                 dir.modified.strftime("%Y-%m-%d %H:%M:%S"),
-                encode_url_path(&dir.name),
+                listing_segment(&dir.name),
             );
         }
         for file in &current.files {
@@ -1222,7 +1235,7 @@ fn list_xml(current: &CurrentInfo, limit: usize) -> Option<String> {
                 xml_escape(&file.name),
                 file.modified.strftime("%Y-%m-%d %H:%M:%S"),
                 file.size,
-                encode_url_path(&file.name),
+                listing_segment(&file.name),
             );
         }
     }
@@ -1286,7 +1299,7 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
             // encoding is a URL escaper, not an HTML one, and it also renders
             // non-ASCII names as unreadable `%xx` runs.
             link.push('/');
-            link.push_str(&encode_url_path(seg));
+            link.push_str(&listing_segment(seg));
             let _ = write!(out, r#"/<a href="{link}">{}</a>"#, xml_escape(seg));
         }
     }
@@ -1322,7 +1335,7 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
                 html,
                 r#"<tr><td>{}</td><td><a href="./{}/">{}</a></td><td>{}</td><td></td></tr>"#,
                 DIR_ICON,
-                encode_url_path(&dir.name),
+                listing_segment(&dir.name),
                 xml_escape(&dir.name),
                 dir.modified.strftime("%Y-%m-%d %H:%M:%S"),
             );
@@ -1335,7 +1348,7 @@ fn list_html(current: &CurrentInfo, limit: usize) -> Option<String> {
                 html,
                 r#"<tr><td>{}</td><td><a href="./{}">{}</a></td><td>{}</td><td>{}</td></tr>"#,
                 FILE_ICON,
-                encode_url_path(&file.name),
+                listing_segment(&file.name),
                 xml_escape(&file.name),
                 file.modified.strftime("%Y-%m-%d %H:%M:%S"),
                 human_size(file.size)
@@ -1638,7 +1651,10 @@ mod tests {
         std::fs::write(&file, b"x").expect("write file");
         let metadata = std::fs::metadata(&file).expect("metadata");
 
-        let files = vec![FileInfo::new("a&b'<c>.txt".to_owned(), &metadata)];
+        let files = vec![
+            FileInfo::new("a&b'<c>.txt".to_owned(), &metadata),
+            FileInfo::new("a?b#c%20.txt".to_owned(), &metadata),
+        ];
         let dirs = vec![DirInfo::new(r#"d"ir&"#.to_owned(), &metadata)];
         let html = list_html(
             &CurrentInfo::new("pa&th".to_owned(), files, dirs),
@@ -1646,6 +1662,8 @@ mod tests {
         )
         .unwrap();
 
+        assert!(html.contains(r#"href="./a%3Fb%23c%2520.txt""#));
+        assert!(html.contains("a?b#c%20.txt"));
         // Visible text is entity-escaped...
         assert!(html.contains("a&amp;b&apos;&lt;c&gt;.txt"));
         assert!(html.contains("d&quot;ir&amp;"));
