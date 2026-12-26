@@ -37,7 +37,6 @@ pub(crate) fn generate(input: Item) -> syn::Result<TokenStream> {
             item_impl.items.extend(helpers);
             Ok(item_impl.into_token_stream())
         }
-        Item::Fn(_) => Ok(input.into_token_stream()),
         _ => Err(syn::Error::new_spanned(
             input,
             "#[craft] must be applied to an `impl` block",
@@ -523,6 +522,15 @@ mod tests {
             panic!("expected duplicate craft attribute error");
         };
         assert!(err.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn rejects_free_functions() {
+        let error = super::generate(syn::parse_quote!(
+            fn outside() {}
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("impl"));
     }
 
     #[test]

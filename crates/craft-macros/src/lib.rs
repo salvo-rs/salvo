@@ -78,8 +78,24 @@ use syn::{Item, parse_macro_input};
 /// options.
 ///
 /// When using `&self` as the method receiver, the containing type must implement the `Clone` trait.
+///
+/// This attribute takes no top-level arguments.
+///
+/// ```compile_fail
+/// struct Service;
+/// #[salvo_craft_macros::craft(unexpected)]
+/// impl Service {}
+/// ```
 #[proc_macro_attribute]
-pub fn craft(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn craft(args: TokenStream, input: TokenStream) -> TokenStream {
+    if !args.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(args),
+            "#[craft] does not accept arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     let item = parse_macro_input!(input as Item);
     match craft::generate(item) {
         Ok(stream) => stream.into(),
