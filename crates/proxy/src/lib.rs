@@ -691,6 +691,10 @@ where
         }
         let path = encode_url_path(&normalize_url_path(&path));
         let query = (self.url_query_getter)(req, depot);
+        // Join paths before appending any configured upstream query.
+        let (upstream, fixed_query) = upstream
+            .split_once('?')
+            .map_or((upstream, None), |(base, query)| (base, Some(query)));
         let path_and_query = if let Some(query) = query {
             if let Some(stripped) = query.strip_prefix('?') {
                 format!("{path}?{}", utf8_percent_encode(stripped, QUERY_ENCODE_SET))
@@ -717,6 +721,14 @@ where
             }
         } else {
             format!("{upstream}/{path_and_query}")
+        };
+        let forward_url = match fixed_query {
+            Some(fixed) if !fixed.is_empty() => match forward_url.split_once('?') {
+                Some((base, "")) => format!("{base}?{fixed}"),
+                Some((base, query)) => format!("{base}?{fixed}&{query}"),
+                None => format!("{forward_url}?{fixed}"),
+            },
+            _ => forward_url,
         };
         let forward_url: Uri = TryFrom::try_from(forward_url).map_err(Error::other)?;
         let mut request_builder = hyper::Request::builder()
@@ -2048,6 +2060,18 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             proxied.uri().to_string(),
             "http://backend.example/api?x=1&y=2"
         );
+
+        let fixed = Proxy::new("http://backend.example/api?key=a%2Fb", HyperClient::default())
+            .url_path_prefix("/items");
+        for (suffix, expected) in [
+            ("/42", "/api/42?key=a%2Fb"),
+            ("/42?x=1", "/api/42?key=a%2Fb&x=1"),
+            ("?x=1", "/api?key=a%2Fb&x=1"),
+        ] {
+            let mut request = salvo_core::test::TestClient::get(format!("http://local.example/items{suffix}")).build();
+            let outgoing = fixed.build_proxied_request(&mut request, &depot).await.unwrap();
+            assert_eq!(outgoing.uri().path_and_query().unwrap().as_str(), expected);
+        }
 
         let bare_proxy = Proxy::new("http://backend.example", HyperClient::default());
         let bare_proxied = bare_proxy
