@@ -1531,6 +1531,48 @@ mod tests {
     }
 
     #[test]
+    fn decoded_wildcard_encodes_each_segment_once() {
+        let filter = PathFilter::try_new("/files/{**rest}").unwrap();
+        let params = filter.capture_decoded("/files/%2F/a b/猫/").unwrap();
+        assert_eq!(
+            params.tail_segments().unwrap().collect::<Vec<_>>(),
+            ["%2F", "a b", "猫", ""]
+        );
+        assert_eq!(
+            params.tail_raw_segments().unwrap().collect::<Vec<_>>(),
+            ["%252F", "a%20b", "%E7%8C%AB", ""]
+        );
+
+        let empty = filter.capture_decoded("/files").unwrap();
+        assert_eq!(empty.tail(), Some(""));
+        assert_eq!(empty.tail_segments().unwrap().len(), 0);
+        assert_eq!(empty.tail_raw_segments().unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn decoded_wildcard_uses_decoded_prefix_length() {
+        let filter = PathFilter::try_new("/first{id}world{**rest}").unwrap();
+        for suffix in ["report", "x", "猫"] {
+            let path = format!("/first%20world{suffix}");
+            let params = filter.capture_decoded(&path).unwrap();
+            assert_eq!(params["id"], "%20");
+            assert_eq!(params.tail(), Some(suffix));
+            let raw = params.tail_raw_segments().unwrap().next().unwrap();
+            assert_eq!(crate::routing::decode_url_path(raw), suffix);
+        }
+
+        // URI input must retain the original spelling of percent escapes.
+        let mut state = PathState::from_borrowed_path("/first%20worlda%2fb");
+        assert!(filter.detect(&mut state));
+        assert_eq!(state.params.tail(), Some("a/b"));
+        assert_eq!(
+            state.params.tail_raw_segments().unwrap().next(),
+            Some("a%2fb")
+        );
+    }
+
+    #[test]
     fn independent_registries_can_share_a_rule_name() {
         use super::{CharsWispBuilder, WispRegistry};
         let mut decimal = WispRegistry::default();
