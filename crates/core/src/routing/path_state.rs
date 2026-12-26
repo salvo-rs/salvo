@@ -143,17 +143,21 @@ impl<'a> PathState<'a> {
     #[inline]
     #[must_use]
     pub fn from_cow_path(path: Cow<'a, str>) -> Self {
-        Self::parse(path, false)
+        Self::parse::<true>(path, false)
     }
 
     pub(crate) fn for_service(path: &'a str, reject_dot_segments: bool) -> Option<Self> {
-        let state = Self::parse(Cow::Borrowed(path), reject_dot_segments);
+        let state = Self::parse::<true>(Cow::Borrowed(path), reject_dot_segments);
         state.is_valid_path().then_some(state)
     }
 
-    fn parse(path: Cow<'a, str>, reject_dot_segments: bool) -> Self {
+    pub(crate) fn from_decoded_path(path: &'a str) -> Self {
+        Self::parse::<false>(Cow::Borrowed(path), false)
+    }
+
+    fn parse<const DECODE: bool>(path: Cow<'a, str>, reject_dot_segments: bool) -> Self {
         let end_slash = path.ends_with('/');
-        let (parts, valid_path) = parse_path_parts(&path, reject_dot_segments);
+        let (parts, valid_path) = parse_path_parts::<DECODE>(&path, reject_dot_segments);
         Self {
             path,
             parts,
@@ -343,7 +347,10 @@ impl<'a> PathState<'a> {
     }
 }
 
-fn parse_path_parts(path: &str, reject_dot_segments: bool) -> (PathParts, bool) {
+fn parse_path_parts<const DECODE: bool>(
+    path: &str,
+    reject_dot_segments: bool,
+) -> (PathParts, bool) {
     let mut parts = PathParts::new();
     let mut valid_path = true;
     let end = path.trim_end_matches('/').len();
@@ -360,7 +367,7 @@ fn parse_path_parts(path: &str, reject_dot_segments: bool) -> (PathParts, bool) 
             continue;
         }
         let raw = &path[start..cursor];
-        let decoded = if raw.as_bytes().contains(&b'%') {
+        let decoded = if DECODE && raw.as_bytes().contains(&b'%') {
             let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
                 return (parts, false);
             };
@@ -409,7 +416,7 @@ pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(path));
     }
 
-    let (parts, valid_path) = parse_path_parts(path, false);
+    let (parts, valid_path) = parse_path_parts::<true>(path, false);
     if !valid_path {
         return None;
     }

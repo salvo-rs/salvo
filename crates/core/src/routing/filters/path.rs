@@ -936,15 +936,9 @@ impl PathParser {
             .ok_or_else(|| "current position is out of index when scan part".to_owned())?;
         let mut wisps: Vec<WispKind> = vec![];
         while ch != '/' {
-            if ch == '{' {
-                if self.peek(false) == Some('{') {
-                    let part = self.scan_const().unwrap_or_default();
-                    if part.is_empty() {
-                        return Err("const part is empty string".to_owned());
-                    }
-                    wisps.push(ConstWisp(part).into());
-                    continue;
-                }
+            // An escaped opening brace starts a literal. Always advance
+            // through the shared cursor update after scanning the segment.
+            if ch == '{' && self.peek(false) != Some('{') {
                 let start = self.offset;
                 self.next(true)
                     .ok_or_else(|| "char is needed after <".to_owned())?;
@@ -1195,19 +1189,63 @@ impl PathParser {
     }
 }
 
+/// The structural role of a segment, without exposing the parser's internal wisps.
+/// Useful when ordering or validating a set of routes before building a router.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathSegment<'a> {
+    /// A fixed decoded segment.
+    Literal(&'a str),
+    /// A single unconstrained capture.
+    Parameter,
+    /// A character rule, regular expression or mixed segment.
+    Constrained,
+    /// Any remaining path, including an empty tail.
+    Tail,
+    /// At least one remaining segment.
+    NonEmptyTail,
+    /// Zero or one remaining segment.
+    Optional,
+}
+
 /// Filter requests by their path information.
 ///
 /// With `routing-regex` disabled, literal segments, whole-segment parameters,
 /// `num`/`hex` constraints and whole-segment wildcards remain available. Regex
 /// patterns and mixed segments such as `file-{id}.txt` require `routing-regex`.
+#[derive(Clone)]
 pub struct PathFilter {
     template: Option<Box<str>>,
     raw_value: String,
-    path_wisps: Vec<WispKind>,
+    path_wisps: Arc<[WispKind]>,
     valid: bool,
 }
 
 impl PathFilter {
+    /// Inspect the parsed segments without parsing names and constraints again.
+    /// Regex and mixed segments are reported as [`PathSegment::Constrained`].
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = PathSegment<'_>> {
+        self.path_wisps.iter().map(|wisp| match wisp {
+            WispKind::Const(lit) => PathSegment::Literal(&lit.0),
+            WispKind::Named(name) => match crate::routing::split_wild_name(&name.0).0 {
+                "*+" => PathSegment::NonEmptyTail,
+                "*?" => PathSegment::Optional,
+                "*" | "**" => PathSegment::Tail,
+                _ => PathSegment::Parameter,
+            },
+            _ => PathSegment::Constrained,
+        })
+    }
+
+    /// Match a complete, already decoded path, returning the original captures.
+    /// Literal percent signs in the input must not cause a second decoding pass.
+    /// A slash is always a segment boundary in this representation.
+    #[must_use]
+    pub fn capture_decoded(&self, path: &str) -> Option<crate::routing::PathParams> {
+        let mut state = PathState::from_decoded_path(path);
+        (state.is_valid_path() && self.detect(&mut state) && state.is_ended())
+            .then_some(state.params)
+    }
+
     /// Only unconditional, whole literal segments before any dynamic wisp.
     pub(crate) fn literal_prefix(&self) -> impl Iterator<Item = &str> {
         self.path_wisps.iter().map_while(|wisp| match wisp {
@@ -1223,7 +1261,7 @@ impl PathFilter {
             return None;
         }
         let mut out = Vec::with_capacity(self.path_wisps.len());
-        for wisp in &self.path_wisps {
+        for wisp in self.path_wisps.iter() {
             match wisp {
                 WispKind::Const(ConstWisp(lit)) => {
                     out.push(CompiledSegment::Literal(lit.as_str().into()));
@@ -1356,7 +1394,7 @@ impl PathFilter {
         Ok(Self {
             template,
             raw_value,
-            path_wisps,
+            path_wisps: path_wisps.into(),
             valid: true,
         })
     }
@@ -1366,7 +1404,7 @@ impl PathFilter {
         Self {
             template: None,
             raw_value,
-            path_wisps: vec![],
+            path_wisps: Arc::default(),
             valid: false,
         }
     }
@@ -1423,7 +1461,7 @@ impl PathFilter {
             return false;
         }
         let checkpoint = state.checkpoint();
-        for ps in &self.path_wisps {
+        for ps in self.path_wisps.iter() {
             let row = state.cursor.0;
             if ps.detect(state) {
                 if row == state.cursor.0 && row != state.parts_len() {
@@ -1443,6 +1481,54 @@ impl PathFilter {
 mod tests {
     use super::PathParser;
     use crate::routing::{PathFilter, PathState};
+
+    #[test]
+    fn escaped_opening_brace_at_segment_start() {
+        for path in ["/{{literal}}", "/{{literal}}/{id}"] {
+            let filter = PathFilter::try_new(path).unwrap();
+            assert_eq!(
+                filter.segments().next(),
+                Some(super::PathSegment::Literal("{literal}"))
+            );
+            let decoded = if path.ends_with("/{id}") {
+                "/{literal}/42"
+            } else {
+                "/{literal}"
+            };
+            assert!(filter.capture_decoded(decoded).is_some());
+        }
+    }
+
+    #[test]
+    fn compiled_pattern_inspection_and_decoded_captures() {
+        use super::PathSegment::{Constrained, Literal, NonEmptyTail, Optional, Parameter, Tail};
+        let filter = PathFilter::try_new("/api/{id:num}/{name}/{*+tail}").unwrap();
+        assert_eq!(
+            filter.segments().collect::<Vec<_>>(),
+            [Literal("api"), Constrained, Parameter, NonEmptyTail]
+        );
+        let cloned = filter.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &filter.path_wisps,
+            &cloned.path_wisps
+        ));
+        let params = cloned.capture_decoded("/api/42/%2F/a/b").unwrap();
+        assert_eq!(params["name"], "%2F");
+        assert_eq!(params["tail"], "a/b");
+        assert!(filter.capture_decoded("/api/42/x").is_none());
+        assert!(filter.capture_decoded("/api/no/x/y").is_none());
+        let single = PathFilter::try_new("/{x}").unwrap();
+        assert!(single.capture_decoded("/x/y").is_none());
+        assert_eq!(single.capture_decoded("/%2e").unwrap()["x"], "%2e");
+        assert!(single.capture_decoded("/a\0b").is_none());
+        assert!(single.capture_decoded("/a\\b").is_none());
+        for (pattern, segment) in [("/{*r}", Tail), ("/{**r}", Tail), ("/{*?r}", Optional)] {
+            assert_eq!(
+                PathFilter::try_new(pattern).unwrap().segments().next(),
+                Some(segment)
+            );
+        }
+    }
 
     #[test]
     fn independent_registries_can_share_a_rule_name() {

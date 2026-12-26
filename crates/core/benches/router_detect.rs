@@ -120,7 +120,30 @@ fn sibling_param_backtrack(c: &mut Criterion) {
     );
 }
 
+fn decoded_captures(c: &mut Criterion) {
+    for (name, template, path) in [
+        ("segment", "/files/{name}", "/files/README"),
+        ("percent", "/files/{name}", "/files/%2F"),
+        ("descendants", "/files/{*+path}", "/files/css/site/main.css"),
+        ("optional", "/files/{*?path}", "/files"),
+        ("numeric", "/files/{id:num}", "/files/42"),
+    ] {
+        let filter =
+            salvo_core::routing::PathFilter::try_new(template).expect("valid route template");
+        c.bench_function(&format!("decoded/{name}"), |b| {
+            b.iter(|| {
+                black_box(
+                    filter
+                        .capture_decoded(black_box(path))
+                        .expect("route must match"),
+                )
+            });
+        });
+    }
+}
+
 fn benches(c: &mut Criterion) {
+    decoded_captures(c);
     static_shallow(c);
     dynamic_params(c);
     deep_tree(c);
