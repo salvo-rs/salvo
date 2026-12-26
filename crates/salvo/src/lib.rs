@@ -57,6 +57,7 @@
 //! | `flash` | Flash messages middleware | ❌ |
 //! | `jwt-auth` | JWT authentication middleware using the AWS-LC provider | ❌ |
 //! | `jwt-auth-ring` | JWT authentication middleware using the RustCrypto provider | ❌ |
+//! | `oapi-repr` | Use numeric representations for OpenAPI enums with an integer repr | ❌ |
 //! | `oapi` | OpenAPI 3 generation and Swagger/RapiDoc/ReDoc/Scalar UIs | ❌ |
 //! | `otel` | OpenTelemetry integration | ❌ |
 //! | `proxy` | Reverse-proxy middleware | ❌ |
