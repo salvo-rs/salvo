@@ -77,7 +77,8 @@ impl Handler for CatchPanic {
             if ctrl.is_catching() {
                 salvo_core::catcher::write_error_default(req, res, None);
             }
-            ctrl.skip_rest();
+            // Outer middleware must not commit partially updated state.
+            ctrl.cease();
         }
     }
 }
@@ -89,6 +90,24 @@ mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+
+    #[tokio::test]
+    async fn interruption_ceases_the_flow_for_outer_middleware() {
+        #[handler]
+        async fn interrupted() {
+            panic!("interrupted");
+        }
+        let mut ctrl = FlowCtrl::new(vec![std::sync::Arc::new(interrupted)]);
+        CatchPanic::new()
+            .handle(
+                &mut Request::default(),
+                &mut Depot::new(),
+                &mut Response::new(),
+                &mut ctrl,
+            )
+            .await;
+        assert!(ctrl.is_ceased());
+    }
 
     #[tokio::test]
     async fn replacement_error_discards_previous_encoding_and_length() {

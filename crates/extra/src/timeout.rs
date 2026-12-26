@@ -145,7 +145,8 @@ impl Handler for Timeout {
                     res.headers_mut().typed_insert(Connection::close());
                 }
                 res.render((self.error)());
-                ctrl.skip_rest();
+                // Outer middleware must not commit partially updated state.
+            ctrl.cease();
             }
         }
     }
@@ -157,6 +158,24 @@ mod tests {
     use salvo_core::test::{ResponseExt, TestClient};
 
     use super::*;
+
+    #[tokio::test]
+    async fn interruption_ceases_the_flow_for_outer_middleware() {
+        #[handler]
+        async fn interrupted() {
+            std::future::pending::<()>().await;
+        }
+        let mut ctrl = FlowCtrl::new(vec![std::sync::Arc::new(interrupted)]);
+        Timeout::new(Duration::from_millis(1))
+            .handle(
+                &mut Request::default(),
+                &mut Depot::new(),
+                &mut Response::new(),
+                &mut ctrl,
+            )
+            .await;
+        assert!(ctrl.is_ceased());
+    }
 
     #[tokio::test]
     async fn replacement_error_discards_previous_encoding_and_length() {
