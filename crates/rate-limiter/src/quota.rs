@@ -55,7 +55,7 @@ impl BasicQuota {
     /// Creates a quota with a custom number of minutes.
     #[must_use]
     pub const fn set_minutes(limit: usize, minutes: i64) -> Self {
-        Self::new(limit, SignedDuration::from_secs(60 * minutes))
+        Self::new(limit, SignedDuration::from_secs(minutes.saturating_mul(60)))
     }
 
     /// Sets the limit of the quota per hour.
@@ -66,7 +66,7 @@ impl BasicQuota {
     /// Creates a quota with a custom number of hours.
     #[must_use]
     pub const fn set_hours(limit: usize, hours: i64) -> Self {
-        Self::new(limit, SignedDuration::from_secs(3600 * hours))
+        Self::new(limit, SignedDuration::from_secs(hours.saturating_mul(3600)))
     }
 
     pub(crate) fn normalized(&self) -> Self {
@@ -120,7 +120,11 @@ impl CelledQuota {
     /// Creates a quota with a custom number of minutes.
     #[must_use]
     pub const fn set_minutes(limit: usize, cells: usize, minutes: i64) -> Self {
-        Self::new(limit, cells, SignedDuration::from_secs(60 * minutes))
+        Self::new(
+            limit,
+            cells,
+            SignedDuration::from_secs(minutes.saturating_mul(60)),
+        )
     }
 
     /// Sets the limit of the quota per hour.
@@ -131,7 +135,11 @@ impl CelledQuota {
     /// Creates a quota with a custom number of hours.
     #[must_use]
     pub const fn set_hours(limit: usize, cells: usize, hours: i64) -> Self {
-        Self::new(limit, cells, SignedDuration::from_secs(3600 * hours))
+        Self::new(
+            limit,
+            cells,
+            SignedDuration::from_secs(hours.saturating_mul(3600)),
+        )
     }
 
     pub(crate) fn normalized(&self) -> Self {
@@ -170,6 +178,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_period_conversions_saturate_before_normalization() {
+        let max = SignedDuration::from_secs(i64::MAX);
+        assert_eq!(BasicQuota::set_minutes(1, i64::MAX).period, max);
+        assert_eq!(BasicQuota::set_hours(1, i64::MAX).period, max);
+        assert_eq!(CelledQuota::set_minutes(1, 1, i64::MAX).period, max);
+        assert_eq!(CelledQuota::set_hours(1, 1, i64::MAX).period, max);
+        let min = SignedDuration::from_secs(1);
+        assert_eq!(
+            BasicQuota::set_minutes(1, i64::MIN).normalized().period,
+            min
+        );
+        assert_eq!(
+            CelledQuota::set_hours(1, 1, i64::MIN).normalized().period,
+            min
+        );
+    }
 
     #[test]
     fn test_basic_quota() {

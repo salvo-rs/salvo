@@ -123,7 +123,17 @@ impl RateGuard for SlidingGuard {
         let quota = quota.normalized();
         let elapsed = Instant::now().saturating_duration_since(self.cell_start);
         let elapsed = SignedDuration::try_from(elapsed).unwrap_or(quota.period);
-        (Timestamp::now() - elapsed + quota.period).as_second()
+        // Both durations are nonnegative, but the resulting instant can
+        // fall outside the representable timestamp range.
+        let remaining = quota.period - elapsed;
+        Timestamp::now()
+            .checked_add(remaining)
+            .unwrap_or(if remaining.is_negative() {
+                Timestamp::MIN
+            } else {
+                Timestamp::MAX
+            })
+            .as_second()
     }
 
     async fn limit(&self, quota: &Self::Quota) -> usize {
@@ -323,6 +333,29 @@ mod tests {
         let quota = CelledQuota::per_second(10, 3);
 
         assert_eq!(guard.limit(&quota).await, 10);
+    }
+
+    #[cfg(feature = "moka-store")]
+    #[tokio::test]
+    async fn extreme_period_keeps_the_default_store_window_active() {
+        use crate::{MokaStore, RateStore};
+
+        let store = MokaStore::<String, SlidingGuard>::default();
+        let quota = CelledQuota::set_seconds(1, 1, i64::MAX);
+        let guard = SlidingGuard::new();
+        let first = store
+            .verify_guard("key".into(), &guard, &quota)
+            .await
+            .unwrap();
+        assert!(first.allowed);
+        assert_eq!(first.guard.reset(&quota).await, Timestamp::MAX.as_second());
+        assert!(
+            !store
+                .verify_guard("key".into(), &guard, &quota)
+                .await
+                .unwrap()
+                .allowed
+        );
     }
 
     #[tokio::test]
