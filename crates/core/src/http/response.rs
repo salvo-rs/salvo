@@ -864,7 +864,7 @@ impl Debug for Response {
         f.debug_struct("Response")
             .field("status_code", &self.status_code)
             .field("version", &self.version)
-            .field("headers", &self.headers)
+            .field("headers", &super::DebugHeaders(&self.headers))
             // omits Extensions because not useful
             .field("body", &self.body)
             .finish()

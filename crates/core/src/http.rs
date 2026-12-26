@@ -209,8 +209,46 @@ fn parse_accept_encoding_impl<Q: Copy + Ord>(
     vec
 }
 
+// Keep diagnostic metadata useful without depending on the transport
+// marking credentials as sensitive.
+struct DebugHeaders<'a>(&'a HeaderMap);
+
+impl std::fmt::Debug for DebugHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            match *name {
+                header::AUTHORIZATION
+                | header::PROXY_AUTHORIZATION
+                | header::COOKIE
+                | header::SET_COOKIE => map.entry(name, &"[redacted]"),
+                _ => map.entry(name, value),
+            };
+        }
+        map.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostics_omit_credentials_and_queries() {
+        let mut req = super::Request::default();
+        *req.uri_mut() = "/resource?token=secret".parse().unwrap();
+        for name in ["authorization", "proxy-authorization", "cookie"] {
+            req.headers_mut().append(name, "secret".parse().unwrap());
+        }
+        let mut res = super::Response::new();
+        res.headers_mut()
+            .append("set-cookie", "secret".parse().unwrap());
+        for output in [format!("{req:#?}"), format!("{res:?}"), format!("{res}")] {
+            assert!(!output.contains("secret"));
+            assert!(output.contains("[redacted]"));
+        }
+        assert!(format!("{req:?}").contains("/resource"));
+        assert_eq!(req.headers()["authorization"], "secret");
+    }
+
     use super::{parse_accept_encoding, parse_accept_encoding_with_quality};
 
     #[test]

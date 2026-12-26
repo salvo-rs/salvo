@@ -296,10 +296,10 @@ impl Debug for Request {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.debug_struct("Request")
             .field("method", self.method())
-            .field("uri", self.uri())
+            .field("path", &self.uri().path())
             .field("version", &self.version())
             .field("scheme", &self.scheme())
-            .field("headers", self.headers())
+            .field("headers", &super::DebugHeaders(self.headers()))
             // omits Extensions because not useful
             .field("body", &self.body())
             .field("local_addr", &self.local_addr)
