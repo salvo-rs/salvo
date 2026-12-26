@@ -226,10 +226,7 @@ where
         let observe = move |res: &Response| {
             let span = final_cx.span();
 
-            let status = res.status_code.unwrap_or_else(|| {
-                tracing::info!("[otel::Tracing] Treat status_code=none as 200(OK)");
-                StatusCode::OK
-            });
+            let status = res.status_code.unwrap_or(StatusCode::OK);
             let event = if status.is_client_error() || status.is_server_error() {
                 "request.failure"
             } else {
