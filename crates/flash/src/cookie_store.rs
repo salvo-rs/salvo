@@ -58,7 +58,8 @@ impl CookieStore {
         }
     }
 
-    /// Sets cookie name.
+    /// Sets cookie name. `__Host-` forces the root path. Both `__Host-`
+    /// and `__Secure-` force Secure on issue and removal.
     #[must_use]
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -138,7 +139,18 @@ impl CookieStore {
     }
 
     fn secure_for_request(&self, req: &Request) -> bool {
-        self.same_site == SameSite::None || self.secure_cookie_policy.is_secure(req)
+        self.name.starts_with("__Host-")
+            || self.name.starts_with("__Secure-")
+            || self.same_site == SameSite::None
+            || self.secure_cookie_policy.is_secure(req)
+    }
+
+    fn cookie_path(&self) -> String {
+        if self.name.starts_with("__Host-") {
+            "/".to_owned()
+        } else {
+            self.path.clone()
+        }
     }
 
     fn clear_cookie(&self, secure: bool) -> Cookie<'static> {
@@ -147,7 +159,7 @@ impl CookieStore {
             .same_site(self.same_site)
             .secure(secure)
             .http_only(self.http_only)
-            .path(self.path.clone())
+            .path(self.cookie_path())
             .build()
     }
 }
@@ -171,11 +183,11 @@ impl FlashStore for CookieStore {
         res: &mut Response,
         flash: Flash,
     ) {
-        let secure = self.same_site == SameSite::None || self.secure_cookie_policy.is_secure(req);
+        let secure = self.secure_for_request(req);
         let value = serde_json::to_string(&flash).unwrap_or_default();
         let cookie = Cookie::build((self.name.clone(), value))
             .max_age(self.max_age)
-            .path(self.path.clone())
+            .path(self.cookie_path())
             .same_site(self.same_site)
             .secure(secure)
             .http_only(self.http_only)
@@ -192,6 +204,16 @@ mod tests {
     use salvo_core::test::TestClient;
 
     use super::*;
+
+    #[test]
+    fn prefixed_cookies_use_secure_scope_for_removal() {
+        for (name, path) in [("__Host-flash", "/"), ("__Secure-flash", "/app")] {
+            let store = CookieStore::new().name(name).path("/app").secure(false);
+            let cookie = store.clear_cookie(store.secure_for_request(&Request::default()));
+            assert_eq!(cookie.secure(), Some(true));
+            assert_eq!(cookie.path(), Some(path));
+        }
+    }
 
     #[test]
     fn test_cookie_store_new() {
