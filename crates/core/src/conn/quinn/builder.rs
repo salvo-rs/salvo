@@ -260,7 +260,13 @@ impl Builder {
                 continue;
             };
             match resolved {
-                Ok((request, stream)) => {
+                Ok((request, mut stream)) => {
+                    let Ok(length) = announced_content_length(request.headers()) else {
+                        let code = salvo_http3::error::Code::H3_MESSAGE_ERROR;
+                        stream.stop_sending(code);
+                        stream.stop_stream(code);
+                        continue;
+                    };
                     let hyper_handler = hyper_handler.clone();
                     tracing::debug!("new request: {:#?}", request);
                     match request.method() {
@@ -291,7 +297,7 @@ impl Builder {
                             let request_conn_ctrl = hyper_handler.conn_ctrl.clone();
                             requests.spawn(async move {
                                 tokio::select! {
-                                    result = process_request(request, stream, hyper_handler) => {
+                                    result = process_request(request, stream, hyper_handler, length) => {
                                         if let Err(error) = result {
                                             tracing::error!(?error, "process request failed");
                                         }
@@ -387,22 +393,24 @@ async fn process_web_transport(
     Ok(Some(conn))
 }
 
-#[allow(clippy::future_not_send)]
-/// The request's `content-length`, when it is given exactly once and is a valid length.
-fn announced_content_length(headers: &http::HeaderMap) -> Option<u64> {
+/// A missing length permits streaming. An invalid length is a message error.
+fn announced_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, ()> {
     let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
-    let value = values.next()?.as_bytes();
-    // `u64::from_str` would also accept a leading `+`.
-    if values.next().is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-        return None;
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let value = value.to_str().map_err(|_| ())?;
+    if values.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
     }
-    std::str::from_utf8(value).ok()?.parse().ok()
+    value.parse().map(Some).map_err(|_| ())
 }
 
 async fn process_request<S>(
     request: hyper::Request<()>,
     stream: RequestStream<S, Bytes>,
     hyper_handler: crate::service::HyperHandler,
+    length: Option<u64>,
 ) -> IoResult<()>
 where
     S: salvo_http3::quic::BidiStream<Bytes> + Send + Unpin + 'static,
@@ -411,7 +419,7 @@ where
 {
     let (mut tx, rx) = stream.split();
     let (parts, _body) = request.into_parts();
-    let body = H3ReqBody::new(rx).content_length(announced_content_length(&parts.headers));
+    let body = H3ReqBody::new(rx).content_length(length);
     let request = hyper::Request::from_parts(parts, ReqBody::from(body));
 
     let response = hyper::service::Service::call(&hyper_handler, request)
@@ -516,6 +524,20 @@ mod tests {
     use futures_util::Stream;
 
     use super::*;
+
+    #[test]
+    fn content_length_distinguishes_missing_from_invalid() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(announced_content_length(&headers), Ok(None));
+        for bad in ["", "+3", "3, 4", "3x", "18446744073709551616"] {
+            headers.insert("content-length", bad.parse().unwrap());
+            assert!(announced_content_length(&headers).is_err());
+        }
+        headers.insert("content-length", "0".parse().unwrap());
+        assert_eq!(announced_content_length(&headers), Ok(Some(0)));
+        headers.append("content-length", "5".parse().unwrap());
+        assert!(announced_content_length(&headers).is_err());
+    }
     use crate::http::body::{BytesFrame, Frame};
 
     #[derive(Default)]
