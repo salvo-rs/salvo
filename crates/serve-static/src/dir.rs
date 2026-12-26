@@ -953,57 +953,69 @@ impl Handler for StaticDir {
                     varies_on_accept_encoding = true;
                     let mut new_abs_path = None;
                     if !header.is_empty() && header != "identity" {
-                        'accepted_encoding: for (name, level) in &preferences {
+                        // Preferences are sorted by descending quality. Keep the first
+                        // occurrence of each coding, including aliases and repeated fields.
+                        let mut candidates = Vec::new();
+                        let mut wildcard_seen = false;
+                        for (name, level) in &preferences {
                             if *level == 0 {
                                 continue;
                             }
                             if name == "identity" {
                                 break;
                             }
-                            let candidates: Vec<_> = if name == "*" {
-                                [
-                                    CompressionAlgo::Brotli,
-                                    CompressionAlgo::Zstd,
-                                    CompressionAlgo::Gzip,
-                                    CompressionAlgo::Deflate,
-                                ]
-                                .into_iter()
-                                .filter(|algo| {
-                                    !preferences.iter().any(|(name, _)| {
-                                        name.parse::<CompressionAlgo>().ok().as_ref() == Some(algo)
-                                    })
-                                })
-                                .collect()
-                            } else {
-                                name.parse::<CompressionAlgo>().ok().into_iter().collect()
-                            };
-                            for algo in candidates {
-                                let Some(exts) = self.compressed_variations.get(&algo) else {
+                            if name == "*" {
+                                if wildcard_seen {
                                     continue;
+                                }
+                                wildcard_seen = true;
+                                candidates.extend(
+                                    [
+                                        CompressionAlgo::Brotli,
+                                        CompressionAlgo::Zstd,
+                                        CompressionAlgo::Gzip,
+                                        CompressionAlgo::Deflate,
+                                    ]
+                                    .into_iter()
+                                    .filter(|algo| {
+                                        !preferences.iter().any(|(name, _)| {
+                                            name.parse::<CompressionAlgo>().ok().as_ref()
+                                                == Some(algo)
+                                        })
+                                    }),
+                                );
+                            } else if let Ok(algo) = name.parse::<CompressionAlgo>()
+                                && !candidates.contains(&algo)
+                            {
+                                candidates.push(algo);
+                            }
+                        }
+                        'accepted_encoding: for algo in candidates {
+                            let Some(exts) = self.compressed_variations.get(&algo) else {
+                                continue;
+                            };
+                            for zip_ext in exts {
+                                let mut path = logical_path.clone();
+                                path.as_mut_os_string().push(".");
+                                path.as_mut_os_string().push(zip_ext.as_str());
+                                let Ok(candidate) = self
+                                    .resolve_child_path(&configured_root, &canonical_root, path)
+                                    .await
+                                else {
+                                    res.render(StatusError::not_found());
+                                    return;
                                 };
-                                for zip_ext in exts {
-                                    let mut path = logical_path.clone();
-                                    path.as_mut_os_string().push(".");
-                                    path.as_mut_os_string().push(zip_ext.as_str());
-                                    let Ok(candidate) = self
-                                        .resolve_child_path(&configured_root, &canonical_root, path)
-                                        .await
-                                    else {
+                                if let Some(mut sidecar) = candidate
+                                    && sidecar.metadata.is_file()
+                                {
+                                    if !self.authorize_path(req, depot, &mut sidecar).await {
                                         res.render(StatusError::not_found());
                                         return;
-                                    };
-                                    if let Some(mut sidecar) = candidate
-                                        && sidecar.metadata.is_file()
-                                    {
-                                        if !self.authorize_path(req, depot, &mut sidecar).await {
-                                            res.render(StatusError::not_found());
-                                            return;
-                                        }
-                                        opened_file = sidecar.file;
-                                        new_abs_path = Some(sidecar.logical_path);
-                                        content_encoding = Some(algo.to_string());
-                                        break 'accepted_encoding;
                                     }
+                                    opened_file = sidecar.file;
+                                    new_abs_path = Some(sidecar.logical_path);
+                                    content_encoding = Some(algo.to_string());
+                                    break 'accepted_encoding;
                                 }
                             }
                         }

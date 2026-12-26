@@ -139,3 +139,41 @@ async fn legacy_gzip_alias_selects_a_sidecar_and_overrides_wildcards() {
         .await;
     assert_eq!(response.status_code, Some(StatusCode::NOT_ACCEPTABLE));
 }
+
+#[tokio::test]
+async fn equivalent_preferences_probe_each_missing_sidecar_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file.txt"), "identity").unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = probes.clone();
+    let dir = StaticDir::new(root.path().to_path_buf()).exclude(move |path| {
+        if path.ends_with(".gz") {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    });
+    let service = Service::new(Router::with_path("{**path}").goal(dir));
+    for (first, second, expected) in [
+        ("gzip", "gzip, x-gzip", 1),
+        ("*", "*, *", 1),
+        ("x-gzip;q=0", "*, *", 0),
+        ("gzip;q=0.1", "identity;q=0.5, *", 0),
+        ("gzip;q=0.1", "identity;q=0.5, x-gzip;q=1", 1),
+    ] {
+        let mut response = TestClient::get("http://localhost/file.txt")
+            .add_header("accept-encoding", first, true)
+            .add_header("accept-encoding", second, false)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.take_string().await.unwrap(), "identity");
+        assert_eq!(
+            probes.swap(0, Ordering::Relaxed),
+            expected,
+            "{first}, {second}"
+        );
+    }
+}
