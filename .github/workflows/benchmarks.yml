@@ -139,7 +139,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: bench-runtime-costs
+          # target/perf-p06 contains revision-specific Git worktrees.
+          shared-key: bench-runtime-registry
+          cache-targets: false
       - name: Record host and profile revisions and features
         shell: bash
         run: |

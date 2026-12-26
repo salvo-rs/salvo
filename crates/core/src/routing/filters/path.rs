@@ -1221,8 +1221,8 @@ pub struct PathFilter {
 }
 
 impl PathFilter {
-    /// Inspect the parsed segments. Names and regex syntax never need to be
-    /// re-parsed by a caller to distinguish parameters from catch-alls.
+    /// Inspect the parsed segments without parsing names and constraints again.
+    /// Regex and mixed segments are reported as [`PathSegment::Constrained`].
     pub fn segments(&self) -> impl ExactSizeIterator<Item = PathSegment<'_>> {
         self.path_wisps.iter().map(|wisp| match wisp {
             WispKind::Const(lit) => PathSegment::Literal(&lit.0),
@@ -1501,13 +1501,18 @@ mod tests {
 
     #[test]
     fn compiled_pattern_inspection_and_decoded_captures() {
-        use super::PathSegment::*;
+        use super::PathSegment::{Constrained, Literal, NonEmptyTail, Optional, Parameter, Tail};
         let filter = PathFilter::try_new("/api/{id:num}/{name}/{*+tail}").unwrap();
         assert_eq!(
             filter.segments().collect::<Vec<_>>(),
             [Literal("api"), Constrained, Parameter, NonEmptyTail]
         );
-        let params = filter.clone().capture_decoded("/api/42/%2F/a/b").unwrap();
+        let cloned = filter.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &filter.path_wisps,
+            &cloned.path_wisps
+        ));
+        let params = cloned.capture_decoded("/api/42/%2F/a/b").unwrap();
         assert_eq!(params["name"], "%2F");
         assert_eq!(params["tail"], "a/b");
         assert!(filter.capture_decoded("/api/42/x").is_none());
