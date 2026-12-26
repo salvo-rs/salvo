@@ -53,6 +53,8 @@ pub struct RequestId {
     /// behind a trusted proxy that sets/sanitizes the header, otherwise a client
     /// can inject arbitrary ids (log forging / trace-correlation confusion).
     pub overwrite: bool,
+    /// Write the response header after downstream handlers return.
+    pub defer_response_header: bool,
     /// The generator used to produce request ids.
     pub generator: Box<dyn IdGenerator + Send + Sync>,
 }
@@ -73,6 +75,7 @@ impl RequestId {
         Self {
             header_name: HeaderName::from_static("x-request-id"),
             overwrite: true,
+            defer_response_header: false,
             generator: Box::new(UlidGenerator::new()),
         }
     }
@@ -94,6 +97,19 @@ impl RequestId {
     #[must_use]
     pub fn overwrite(mut self, overwrite: bool) -> Self {
         self.overwrite = overwrite;
+        self
+    }
+
+    /// Defer writing the response header until downstream handlers return.
+    ///
+    /// Enable this when an inner response cache should serve the same content
+    /// across request IDs. The request header, depot and tracing span still
+    /// carry the ID throughout processing. The final header replaces any value
+    /// returned by the cache or handler. Only cache content independent of the ID.
+    /// By default the header is visible to downstream handlers immediately.
+    #[must_use]
+    pub fn defer_response_header(mut self, defer: bool) -> Self {
+        self.defer_response_header = defer;
         self
     }
 
@@ -185,8 +201,9 @@ impl Handler for RequestId {
         let _ = req.add_header(self.header_name.clone(), &request_id, true);
 
         let span = tracing::info_span!("request", ?request_id);
-        res.headers_mut()
-            .insert(self.header_name.clone(), request_id.clone());
+        if !self.defer_response_header {
+            res.headers_mut().insert(self.header_name.clone(), request_id.clone());
+        }
         // Store the id as a `String` so `RequestIdDepotExt::request_id()`, which
         // looks it up by the `String` type, can actually retrieve it. Inserting the
         // raw `HeaderValue` made that accessor always return `None`.
@@ -194,11 +211,10 @@ impl Handler for RequestId {
             depot.insert(REQUEST_ID_KEY, id.to_owned());
         }
 
-        async move {
-            ctrl.call_next(req, depot, res).await;
+        ctrl.call_next(req, depot, res).instrument(span).await;
+        if self.defer_response_header {
+            res.headers_mut().insert(self.header_name.clone(), request_id);
         }
-        .instrument(span)
-        .await;
     }
 }
 #[cfg(test)]
