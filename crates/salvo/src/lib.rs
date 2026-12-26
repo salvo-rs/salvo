@@ -155,6 +155,10 @@ cfg_feature! {
     pub use salvo_extra::timeout;
 }
 cfg_feature! {
+    #![feature = "tower-compat"]
+    pub use salvo_extra::tower_compat;
+}
+cfg_feature! {
     #![feature = "websocket"]
     // #[doc(no_inline)]
     pub use salvo_extra::websocket;
