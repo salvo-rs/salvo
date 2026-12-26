@@ -139,6 +139,14 @@ impl OneOf {
         self
     }
 
+    /// Used by derived schemas when a field default might fail to serialize.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn optional_default_value(mut self, default: Option<Value>) -> Self {
+        self.default_value = default;
+        self
+    }
+
     /// Add an example shown in UI of the value for richer documentation.
     #[must_use]
     pub fn example<V: Into<Value>>(mut self, example: V) -> Self {

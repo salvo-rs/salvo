@@ -167,7 +167,9 @@ impl TryToTokens for Feature {
     fn try_to_tokens(&self, tokens: &mut TokenStream) -> DiagResult<()> {
         let feature = match &self {
             Self::Default(default) => {
-                if let Some(default) = &default.0 {
+                if let Some(default @ crate::shared::AnyValue::DefaultTrait { .. }) = &default.0 {
+                    quote! { .optional_default_value(#default) }
+                } else if let Some(default) = &default.0 {
                     quote! { .default_value(#default) }
                 } else {
                     quote! {}

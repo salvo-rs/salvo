@@ -279,6 +279,14 @@ impl Object {
         self
     }
 
+    /// Used by derived schemas when a field default might fail to serialize.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn optional_default_value(mut self, default: Option<Value>) -> Self {
+        self.default_value = default;
+        self
+    }
+
     /// Add or change deprecated status for [`Object`].
     #[must_use]
     pub fn deprecated(mut self, deprecated: Deprecated) -> Self {

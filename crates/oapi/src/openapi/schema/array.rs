@@ -315,6 +315,14 @@ impl Array {
         self
     }
 
+    /// Used by derived schemas when a field default might fail to serialize.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn optional_default_value(mut self, default: Option<Value>) -> Self {
+        self.default_value = default;
+        self
+    }
+
     /// Set maximum allowed length for [`Array`].
     #[must_use]
     pub fn max_items(mut self, max_items: usize) -> Self {
