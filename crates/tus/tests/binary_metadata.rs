@@ -31,14 +31,20 @@ async fn binary_metadata_survives_post_head_and_store_reopening() {
         ("empty".to_owned(), Some(Vec::new())),
         ("flag".to_owned(), None),
     ]));
+    let repeated = TestClient::post("http://localhost/uploads")
+        .add_header("tus-resumable", "1.0.0", true)
+        .add_header("upload-length", "3", true)
+        .add_header("upload-metadata", "key MQ==", true)
+        .add_header("upload-metadata", "key Mg==", false)
+        .send(&service)
+        .await;
+    assert_eq!(repeated.status_code, Some(StatusCode::BAD_REQUEST));
+
     let created = TestClient::post("http://localhost/uploads")
         .add_header("tus-resumable", "1.0.0", true)
         .add_header("upload-length", "3", true)
-        .add_header(
-            "upload-metadata",
-            "binary /wA=,nul AA==,text 5paH5Lu2,empty ,flag",
-            true,
-        )
+        .add_header("upload-metadata", "binary /wA=,nul AA==", true)
+        .add_header("upload-metadata", "text 5paH5Lu2,empty ,flag", false)
         .send(&service)
         .await;
     assert_eq!(created.status_code, Some(StatusCode::CREATED));
