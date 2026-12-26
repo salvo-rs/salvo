@@ -29,6 +29,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `oapi-preset`, and `time` / `chrono` removed from `salvo-oapi`'s `preset` in
   favor of `jiff`). (#2100, #2101)
 
+If your models still use `chrono` or `time`, enable the corresponding features
+on the same version of `salvo-oapi` used by the facade. Cargo combines those
+features with `oapi-preset`. Keep only the features your application needs.
+
+```toml
+[dependencies]
+salvo = { version = "=2.0.0-rc.3", features = ["oapi-preset", "rate-limiter"] }
+salvo-oapi = { version = "=2.0.0-rc.3", default-features = false, features = ["chrono", "time"] }
+jiff = "1"
+```
+
+For a custom quota, replace `time::Duration::seconds(30)` with
+`jiff::SignedDuration::from_secs(30)` in `BasicQuota::new` or `CelledQuota::new`.
+You can also use `BasicQuota::set_seconds(100, 30)` without a direct Jiff
+dependency. Existing calls to `per_second`, `per_minute` and `per_hour` still work.
+
+If you persist quotas or fixed-window guards, test a saved record with your
+serializer before upgrading. For incompatible records, decode them with the
+old types and re-encode with the new types, preserving the period's subsecond
+precision and the absolute reset instant. Version the records if old and new
+workers share a store during rollout.
+
 ### Added
 
 - Added an opt-in `jiff` feature to `salvo-oapi` and `salvo-oapi-macros` for
