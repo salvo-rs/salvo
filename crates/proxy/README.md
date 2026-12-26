@@ -136,10 +136,11 @@ upstream host and includes a non-default port, for example `example.com:8080`
 (per RFC 7230 / RFC 9110). Configure `default_host_header_getter` if you want to
 forward only the bare host name without the port.
 
-Client IP forwarding overwrites any inbound `X-Forwarded-For` value with the
-direct client IP from the connection. This avoids trusting a client-supplied
-forwarding chain. When the peer has no IP address, such as a Unix socket, the
-header is omitted instead of forwarding the inbound value.
+The proxy strips inbound `Forwarded`, `X-Real-IP` and `X-Forwarded-*` headers
+even when client IP forwarding is disabled (the default). Enable
+`client_ip_forwarding(true)` to send a single `X-Forwarded-For` value derived
+from the direct peer. If the peer has no IP address, as with a Unix socket,
+the proxy omits the header.
 
 ### Request bodies
 
