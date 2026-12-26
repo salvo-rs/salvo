@@ -24,6 +24,24 @@ impl PathPart {
     fn len(&self, source: &str) -> usize {
         self.as_str(source).len()
     }
+
+    /// Map a decoded byte offset back to the original URI segment.
+    fn raw_suffix<'a>(&self, source: &'a str, offset: usize) -> Option<&'a str> {
+        let raw = source.get(self.raw.clone())?;
+        if self.decoded.is_none() || offset == 0 {
+            return raw.get(offset..);
+        }
+        // Each valid percent triplet contributes one decoded UTF-8 byte.
+        let mut start = 0;
+        for _ in 0..offset {
+            start += match raw.as_bytes().get(start..)? {
+                [b'%', hi, lo, ..] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => 3,
+                [] => return None,
+                _ => 1,
+            };
+        }
+        raw.get(start..)
+    }
 }
 
 #[doc(hidden)]
@@ -31,7 +49,7 @@ impl PathPart {
 pub struct PathState<'a> {
     path: Cow<'a, str>,
     parts: PathParts,
-    /// (row, col), row is the index of parts, col is the index of char in the part.
+    /// (row, col), where col is a decoded UTF-8 byte offset in the current part.
     pub(crate) cursor: (usize, usize),
     pub(crate) params: PathParams,
     #[cfg(feature = "matched-path")]
@@ -40,6 +58,7 @@ pub struct PathState<'a> {
     pub(crate) once_ended: bool, /* Once it has ended, used to determine whether the error code
                                  * returned is 404 or 405. */
     valid_path: bool,
+    input_is_decoded: bool,
 }
 
 /// A lightweight transaction boundary for path matching.
@@ -65,6 +84,7 @@ impl<'a> Debug for PathState<'a> {
             .field("end_slash", &self.end_slash)
             .field("once_ended", &self.once_ended)
             .field("valid_path", &self.valid_path)
+            .field("input_is_decoded", &self.input_is_decoded)
             .finish()
     }
 }
@@ -78,6 +98,7 @@ impl<'a, 'b> PartialEq<PathState<'b>> for PathState<'a> {
             || self.end_slash != other.end_slash
             || self.once_ended != other.once_ended
             || self.valid_path != other.valid_path
+            || self.input_is_decoded != other.input_is_decoded
         {
             return false;
         }
@@ -166,6 +187,7 @@ impl<'a> PathState<'a> {
             end_slash,
             once_ended: false,
             valid_path,
+            input_is_decoded: !DECODE,
             #[cfg(feature = "matched-path")]
             matched_parts: vec![],
         }
@@ -247,26 +269,6 @@ impl<'a> PathState<'a> {
             let Some(segment) = part.as_str(&self.path).get(offset..) else {
                 return false;
             };
-            let raw = &self.path[part.raw.clone()];
-            // The cursor counts decoded UTF-8 bytes. Each valid percent triplet
-            // contributes one byte, even when several triplets form one character.
-            let mut raw_offset = 0;
-            for _ in 0..offset {
-                raw_offset += if raw.as_bytes()[raw_offset] == b'%'
-                    && raw
-                        .as_bytes()
-                        .get(raw_offset + 1)
-                        .is_some_and(u8::is_ascii_hexdigit)
-                    && raw
-                        .as_bytes()
-                        .get(raw_offset + 2)
-                        .is_some_and(u8::is_ascii_hexdigit)
-                {
-                    3
-                } else {
-                    1
-                };
-            }
             if !ranges.is_empty() {
                 if value.as_bytes().get(value_offset) != Some(&b'/') {
                     return false;
@@ -279,7 +281,15 @@ impl<'a> PathState<'a> {
             }
             ranges.push(value_offset..value_offset + segment.len());
             value_offset += segment.len();
-            encoded.push_str(&raw[raw_offset..]);
+            if self.input_is_decoded {
+                // Percent signs in this input are literal segment data.
+                CapturedPath::push_encoded_segment(&mut encoded, segment);
+            } else {
+                let Some(raw) = part.raw_suffix(&self.path, offset) else {
+                    return false;
+                };
+                encoded.push_str(raw);
+            }
         }
         if self.end_slash && !ranges.is_empty() {
             if value.as_bytes().get(value_offset) != Some(&b'/') {

@@ -13,8 +13,14 @@ pub(crate) struct CapturedPath {
 }
 
 impl CapturedPath {
+    pub(super) fn push_encoded_segment(encoded: &mut String, segment: &str) {
+        encoded.extend(percent_encoding::utf8_percent_encode(
+            segment,
+            percent_encoding::NON_ALPHANUMERIC,
+        ));
+    }
+
     fn from_decoded(path: &str) -> Self {
-        use std::fmt::Write as _;
         let mut offset = 0;
         let ranges = path
             .split('/')
@@ -29,11 +35,7 @@ impl CapturedPath {
             if index > 0 {
                 encoded.push('/');
             }
-            let _ = write!(
-                encoded,
-                "{}",
-                percent_encoding::utf8_percent_encode(part, percent_encoding::NON_ALPHANUMERIC)
-            );
+            Self::push_encoded_segment(&mut encoded, part);
         }
         Self {
             index: 0,
@@ -125,7 +127,9 @@ impl PathParams {
     /// Returns the wildcard's encoded segments before parameter decoding.
     ///
     /// Routing may remove dot and empty segments; use the request URI itself for
-    /// signature verification. Manually inserted values are percent-encoded.
+    /// signature verification. For manually inserted values and captures from
+    /// [`PathFilter::capture_decoded`](super::PathFilter::capture_decoded), each
+    /// segment is percent-encoded because no original URI is available.
     #[must_use]
     pub fn tail_raw_segments(&self) -> Option<impl Iterator<Item = &str>> {
         self.tail_path
