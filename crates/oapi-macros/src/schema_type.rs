@@ -454,6 +454,21 @@ impl Type<'_> {
         };
         let name = &*last_segment.ident.to_string();
 
+        // RFC 3339 time and date-time both require an offset. Jiff's civil
+        // values serialize without one, even when chrono is enabled as well.
+        #[cfg(feature = "jiff")]
+        if matches!(name, "Time" | "DateTime")
+            && last_segment.arguments.is_empty()
+            && (self.0.segments.len() == 1
+                || self
+                    .0
+                    .segments
+                    .first()
+                    .is_some_and(|part| part.ident == "jiff"))
+        {
+            return false;
+        }
+
         #[cfg(not(any(
             feature = "chrono",
             feature = "decimal",

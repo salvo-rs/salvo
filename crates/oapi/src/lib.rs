@@ -1618,11 +1618,11 @@ mod tests {
             ),
             (
                 jiff::civil::Time::to_schema(&mut components),
-                json!({"type": "string", "format": "time"}),
+                json!({"type": "string"}),
             ),
             (
                 jiff::civil::DateTime::to_schema(&mut components),
-                json!({"type": "string", "format": "date-time"}),
+                json!({"type": "string"}),
             ),
             (
                 jiff::Span::to_schema(&mut components),
