@@ -17,7 +17,6 @@ use salvo_core::http::uri::Scheme;
 use salvo_core::{Result as CoreResult, Router, cfg_feature};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert, ServerConfig};
 use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::server::TlsStream;
@@ -163,26 +162,7 @@ async fn retry_missing_certificates(
     }
 }
 
-/// Returns the [`CryptoProvider`] used to build the ACME `ServerConfig`.
-///
-/// Reuses the process level provider when the application installed one, otherwise builds one
-/// from this crate's `aws-lc-rs` / `ring` features without installing it globally. Passing the
-/// provider explicitly keeps rustls from panicking when feature unification makes both backends
-/// available at once. `ring` wins when both are on, matching this crate's default.
-pub(crate) fn default_crypto_provider() -> Arc<CryptoProvider> {
-    if let Some(provider) = CryptoProvider::get_default() {
-        return Arc::clone(provider);
-    }
-
-    #[cfg(any(feature = "ring", not(feature = "aws-lc-rs")))]
-    {
-        Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
-    }
-    #[cfg(all(not(feature = "ring"), feature = "aws-lc-rs"))]
-    {
-        Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
-    }
-}
+pub(crate) use salvo_core::conn::rustls::default_crypto_provider;
 
 /// A wrapper around an underlying listener which implements ACME.
 pub struct AcmeListenerBuilder<T> {
