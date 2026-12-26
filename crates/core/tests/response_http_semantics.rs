@@ -25,6 +25,7 @@ async fn head_runs_the_catcher_but_suppresses_its_body() {
     let mut get = TestClient::get("http://localhost/").send(&service).await;
     let head = TestClient::head("http://localhost/").send(&service).await;
     assert_eq!(get.status_code, head.status_code);
+    assert_eq!(head.headers()["content-length"], "12");
     for header in ["www-authenticate", "x-error-policy", "content-type"] {
         assert_eq!(get.headers().get(header), head.headers().get(header));
     }
@@ -33,11 +34,29 @@ async fn head_runs_the_catcher_but_suppresses_its_body() {
 }
 
 #[tokio::test]
+async fn buffered_get_length_survives_head_fallback_and_http3() {
+    #[handler]
+    async fn hello() -> &'static str {
+        "hello"
+    }
+    let service = Service::new(Router::new().get(hello));
+    let head = TestClient::head("http://localhost/").send(&service).await;
+    assert_eq!(head.headers()["content-length"], "5");
+    assert!(head.body.is_none());
+    let mut req = TestClient::get("http://localhost/").build();
+    *req.version_mut() = salvo_core::http::Version::HTTP_3;
+    let response = service.handle(req).await;
+    assert_eq!(response.headers()["content-length"], "5");
+}
+
+#[tokio::test]
 async fn bodyless_statuses_discard_content_and_incompatible_lengths() {
     #[handler]
     async fn body(req: &mut Request, res: &mut Response) {
         res.status_code(StatusCode::from_u16(req.query("status").unwrap()).unwrap());
         res.add_header("content-length", "5", true).unwrap();
+        res.add_header("transfer-encoding", "chunked", true)
+            .unwrap();
         res.render("hello");
     }
     let service = Service::new(Router::new().goal(body));
@@ -47,6 +66,9 @@ async fn bodyless_statuses_discard_content_and_incompatible_lengths() {
             .await;
         assert_eq!(response.status_code.unwrap().as_u16(), status);
         assert!(response.body.is_none());
+        if status != 304 {
+            assert!(!response.headers().contains_key("transfer-encoding"));
+        }
         if status == 204 {
             assert!(!response.headers().contains_key("content-length"));
         }
