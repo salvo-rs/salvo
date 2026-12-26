@@ -388,7 +388,24 @@ impl WebSocketUpgrade {
         if req.method() != Method::GET {
             return Err(StatusError::bad_request().brief("websocket handshake requires GET"));
         }
+        if req.version() != salvo_core::http::Version::HTTP_11 {
+            return Err(StatusError::bad_request().brief("websocket upgrade requires HTTP/1.1"));
+        }
         let req_headers = req.headers();
+        if req_headers.get_all(ORIGIN).iter().nth(1).is_some() {
+            return Err(StatusError::bad_request().brief("multiple origin headers"));
+        }
+        for value in req_headers.get_all(SEC_WEBSOCKET_PROTOCOL) {
+            let valid = value.to_str().is_ok_and(|list| {
+                list.split(',').map(str::trim).filter(|s| !s.is_empty()).all(|s| {
+                    // Subprotocols use the same HTTP token grammar as field names.
+                    salvo_core::http::HeaderName::from_bytes(s.as_bytes()).is_ok()
+                })
+            });
+            if !valid {
+                return Err(StatusError::bad_request().brief("invalid websocket subprotocol"));
+            }
+        }
         let matched = req_headers
             .typed_get::<Connection>()
             .map(|conn| conn.contains(UPGRADE))
@@ -464,7 +481,7 @@ impl WebSocketUpgrade {
 
         // Negotiate subprotocol
         let selected: Option<&str> = if self.accept_any {
-            // Echo the first non-empty protocol from the client without validation
+            // Tokens were validated before committing the upgrade.
             find_first_client_protocol(req_headers)
         } else {
             select_protocol(req_headers, &self.protocols)
@@ -893,6 +910,28 @@ mod tests {
         assert!(pred.allows(None));
         assert!(pred.allows(Some("https://ok")));
         assert!(!pred.allows(Some("https://no")));
+    }
+
+    #[tokio::test]
+    async fn invalid_handshake_metadata_is_rejected_before_upgrade() {
+        for (name, value, expected) in [
+            ("origin", "https://other.example", "multiple origin headers"),
+            ("sec-websocket-protocol", "one, bad token", "invalid websocket subprotocol"),
+            ("sec-websocket-protocol", "a/b", "invalid websocket subprotocol"),
+        ] {
+            let mut req = TestClient::get("http://localhost/")
+                .add_header(ORIGIN, "https://allowed.example", true)
+                .add_header(name, value, false)
+                .build();
+            let error = WebSocketUpgrade::new().accept_any_protocol()
+                .upgrade(&mut req, &mut Response::new(), |_| async {}).await.unwrap_err();
+            assert_eq!(error.brief, expected);
+        }
+        let mut req = TestClient::get("http://localhost/").build();
+        *req.version_mut() = salvo_core::http::Version::HTTP_10;
+        let error = WebSocketUpgrade::new()
+            .upgrade(&mut req, &mut Response::new(), |_| async {}).await.unwrap_err();
+        assert_eq!(error.brief, "websocket upgrade requires HTTP/1.1");
     }
 
     #[tokio::test]
