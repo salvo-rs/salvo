@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp;
 use std::ffi::OsStr;
 use std::fs::Metadata;
-use std::io::{Read as StdRead, Seek as StdSeek, SeekFrom};
+use std::io::{ErrorKind, Read as StdRead, Seek as StdSeek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -348,7 +348,9 @@ impl NamedFileBuilder {
     pub async fn send(self, req_headers: &HeaderMap, res: &mut Response) {
         match self.build().await {
             Ok(file) => file.send(req_headers, res).await,
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::Io(error))
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
                 res.render(StatusError::not_found())
             }
             Err(_) => res.render(StatusError::internal_server_error()),
@@ -1155,11 +1157,17 @@ mod tests {
 
     #[tokio::test]
     async fn builder_send_missing_file_returns_not_found() {
-        let mut res = Response::new();
-        NamedFile::builder("missing-file-for-salvo-test")
-            .send(&HeaderMap::new(), &mut res)
-            .await;
-        assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"contents").unwrap();
+
+        for path in [dir.path().join("missing"), file.join("child")] {
+            let mut res = Response::new();
+            NamedFile::builder(path)
+                .send(&HeaderMap::new(), &mut res)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+        }
     }
 
     #[tokio::test]
