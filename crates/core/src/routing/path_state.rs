@@ -143,8 +143,17 @@ impl<'a> PathState<'a> {
     #[inline]
     #[must_use]
     pub fn from_cow_path(path: Cow<'a, str>) -> Self {
+        Self::parse(path, false)
+    }
+
+    pub(crate) fn for_service(path: &'a str, reject_dot_segments: bool) -> Option<Self> {
+        let state = Self::parse(Cow::Borrowed(path), reject_dot_segments);
+        state.is_valid_path().then_some(state)
+    }
+
+    fn parse(path: Cow<'a, str>, reject_dot_segments: bool) -> Self {
         let end_slash = path.ends_with('/');
-        let (parts, valid_path) = parse_path_parts(path.as_ref());
+        let (parts, valid_path) = parse_path_parts(&path, reject_dot_segments);
         Self {
             path,
             parts,
@@ -334,7 +343,7 @@ impl<'a> PathState<'a> {
     }
 }
 
-fn parse_path_parts(path: &str) -> (PathParts, bool) {
+fn parse_path_parts(path: &str, reject_dot_segments: bool) -> (PathParts, bool) {
     let mut parts = PathParts::new();
     let mut valid_path = true;
     let end = path.trim_end_matches('/').len();
@@ -363,6 +372,7 @@ fn parse_path_parts(path: &str) -> (PathParts, bool) {
             valid_path = false;
         }
         match decoded.as_ref() {
+            "." | ".." if reject_dot_segments => return (parts, false),
             "." => {}
             ".." => {
                 parts.pop();
@@ -399,7 +409,7 @@ pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(path));
     }
 
-    let (parts, valid_path) = parse_path_parts(path);
+    let (parts, valid_path) = parse_path_parts(path, false);
     if !valid_path {
         return None;
     }
