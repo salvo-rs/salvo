@@ -45,7 +45,8 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
     let upload_length = req.headers().get(H_UPLOAD_LENGTH);
     let upload_defer_length = req.headers().get(H_UPLOAD_DEFER_LENGTH);
-    let upload_metadata = req.headers().get(H_UPLOAD_METADATA);
+    let mut metadata_fields = req.headers().get_all(H_UPLOAD_METADATA).iter();
+    let upload_metadata = metadata_fields.next();
 
     if upload_defer_length.is_some() && !store.has_extension(Extension::CreationDeferLength) {
         res.status_code = Some(
@@ -83,16 +84,24 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     }
 
     // Retrieve and parse metadata
-    let metadata = match upload_metadata
-        .map(|v| {
-            v.to_str()
-                .map_err(|_| ProtocolError::InvalidMetadata)
-                .and_then(Metadata::parse_metadata)
-        })
-        .transpose()
-    {
-        Ok(Some(m)) => Some(m),
-        Ok(None) => None,
+    let metadata = upload_metadata.map(|first| {
+        let mut value = std::borrow::Cow::Borrowed(
+            first.to_str().map_err(|_| ProtocolError::InvalidMetadata)?,
+        );
+        // Treat repeated list fields as one value so duplicate-key checks
+        // and the naming callback see every entry.
+        for field in metadata_fields {
+            if value.len().saturating_add(field.as_bytes().len()) >= super::MAX_UPLOAD_METADATA_HEADER_LEN {
+                return Err(ProtocolError::InvalidMetadata);
+            }
+            let joined = value.to_mut();
+            joined.push(',');
+            joined.push_str(field.to_str().map_err(|_| ProtocolError::InvalidMetadata)?);
+        }
+        Metadata::parse_metadata(&value)
+    });
+    let metadata = match metadata.transpose() {
+        Ok(metadata) => metadata,
         Err(e) => {
             res.status_code = Some(TusError::Protocol(e).status());
             return;
