@@ -386,20 +386,33 @@ pub fn serve<'a>(
         // characters that could break out of the script context (e.g. `</script>`).
         let config_json = script_safe_json(serde_json::to_string(&config)?);
 
-        // Replace {{config}} with pretty config json and remove the curly brackets `{ }` from beginning and the end.
-        let mut index = INDEX_TMPL
-            .replacen("{{config}}", &config_json, 1)
-            .replacen("{{description}}", description, 1)
-            .replacen("{{keywords}}", keywords, 1)
-            .replacen("{{title}}", &escape_html(title), 1);
+        let oauth_script = if let Some(oauth) = &config.oauth {
+            let json = script_safe_json(serde_json::to_string(oauth)?);
+            format!("window.ui.initOAuth({json});")
+        } else {
+            String::new()
+        };
 
-        if let Some(oauth) = &config.oauth {
-            let oauth_json = script_safe_json(serde_json::to_string(oauth)?);
-            index = index.replace(
-                "//{{oauth}}",
-                &format!("window.ui.initOAuth({oauth_json});"),
-            );
+        // Search only the unconsumed template. Inserted values may themselves
+        // contain placeholder text, including inside serialized JSON strings.
+        let title = escape_html(title);
+        let mut remaining = INDEX_TMPL;
+        let mut index = String::with_capacity(INDEX_TMPL.len() + config_json.len());
+        for (marker, value) in [
+            ("{{title}}", title.as_ref()),
+            ("{{keywords}}", keywords),
+            ("{{description}}", description),
+            ("{{config}}", &config_json),
+            ("//{{oauth}}", &oauth_script),
+        ] {
+            let (before, after) = remaining
+                .split_once(marker)
+                .expect("Swagger UI template markers are present in order");
+            index.push_str(before);
+            index.push_str(value);
+            remaining = after;
         }
+        index.push_str(remaining);
         Some(Cow::Owned(index.into_bytes()))
     } else {
         SwaggerUiDist::get(path).map(|f| f.data)
@@ -417,6 +430,20 @@ pub fn serve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholders_in_inserted_values_remain_literal() {
+        let config = Config::with_oauth_config(
+            ["//{{oauth}}"],
+            oauth::Config::new().client_id("{{config}}"),
+        );
+        let file = serve("/", "{{keywords}}", "", "", &config).unwrap().unwrap();
+        let html = String::from_utf8(file.bytes.into_owned()).unwrap();
+        assert!(html.contains("<title>{{keywords}}</title>"));
+        assert!(html.contains("//{{oauth}}"));
+        assert_eq!(html.matches("window.ui.initOAuth(").count(), 1);
+        assert!(html.contains("{{config}}"));
+    }
 
     #[test]
     fn test_serve_index_escapes_config_for_script_context() {
