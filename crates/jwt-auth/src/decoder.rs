@@ -61,11 +61,18 @@ impl Debug for ConstDecoder {
     }
 }
 
+fn default_validation(algorithm: Algorithm) -> Validation {
+    let mut validation = Validation::new(algorithm);
+    validation.validate_nbf = true;
+    validation
+}
+
 impl ConstDecoder {
     /// Creates a new decoder with the given decoding key and default validation.
+    /// The default constructors check `nbf` when present, subject to validation leeway.
     #[must_use]
     pub fn new(decoding_key: DecodingKey) -> Self {
-        Self::with_validation(decoding_key, Validation::default())
+        Self::with_validation(decoding_key, default_validation(Algorithm::HS256))
     }
 
     /// Creates a new decoder with the given decoding key and custom validation parameters.
@@ -86,13 +93,13 @@ impl ConstDecoder {
     /// Returns an error if the secret is empty.
     pub fn from_secret(secret: &[u8]) -> Result<Self, JwtError> {
         DecodingKey::from_secret(secret)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::HS256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::HS256)))
     }
 
     /// Creates a decoder from a base64-encoded secret string for HMAC verification.
     pub fn from_base64_secret(secret: &str) -> Result<Self, JwtError> {
         DecodingKey::from_base64_secret(secret)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::HS256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::HS256)))
     }
 
     /// Creates a decoder from an RSA public key in PEM format.
@@ -100,13 +107,13 @@ impl ConstDecoder {
     /// Only available when the `use_pem` feature is enabled.
     pub fn from_rsa_pem(key: &[u8]) -> Result<Self, JwtError> {
         DecodingKey::from_rsa_pem(key)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::RS256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::RS256)))
     }
 
     /// If you have (n, e) RSA public key components as strings, use this.
     pub fn from_rsa_components(modulus: &str, exponent: &str) -> Result<Self, JwtError> {
         DecodingKey::from_rsa_components(modulus, exponent)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::RS256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::RS256)))
     }
 
     /// If you have (n, e) RSA public key components already decoded, use this.
@@ -114,7 +121,7 @@ impl ConstDecoder {
     pub fn from_rsa_raw_components(modulus: &[u8], exponent: &[u8]) -> Self {
         Self::with_validation(
             DecodingKey::from_rsa_raw_components(modulus, exponent),
-            Validation::new(Algorithm::RS256),
+            default_validation(Algorithm::RS256),
         )
     }
 
@@ -122,20 +129,20 @@ impl ConstDecoder {
     /// Only exists if the feature `use_pem` is enabled.
     pub fn from_ec_pem(key: &[u8]) -> Result<Self, JwtError> {
         DecodingKey::from_ec_pem(key)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::ES256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::ES256)))
     }
 
     /// If you have (x,y) ECDSA key components
     pub fn from_ec_components(x: &str, y: &str) -> Result<Self, JwtError> {
         DecodingKey::from_ec_components(x, y)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::ES256)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::ES256)))
     }
 
     /// If you have a EdDSA public key in PEM format, use this.
     /// Only exists if the feature `use_pem` is enabled.
     pub fn from_ed_pem(key: &[u8]) -> Result<Self, JwtError> {
         DecodingKey::from_ed_pem(key)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::EdDSA)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::EdDSA)))
     }
 
     /// If you know what you're doing and have a RSA DER encoded public key, use this.
@@ -143,7 +150,7 @@ impl ConstDecoder {
     pub fn from_rsa_der(der: &[u8]) -> Self {
         Self::with_validation(
             DecodingKey::from_rsa_der(der),
-            Validation::new(Algorithm::RS256),
+            default_validation(Algorithm::RS256),
         )
     }
 
@@ -152,7 +159,7 @@ impl ConstDecoder {
     pub fn from_ec_der(der: &[u8]) -> Self {
         Self::with_validation(
             DecodingKey::from_ec_der(der),
-            Validation::new(Algorithm::ES256),
+            default_validation(Algorithm::ES256),
         )
     }
 
@@ -161,14 +168,14 @@ impl ConstDecoder {
     pub fn from_ed_der(der: &[u8]) -> Self {
         Self::with_validation(
             DecodingKey::from_ed_der(der),
-            Validation::new(Algorithm::EdDSA),
+            default_validation(Algorithm::EdDSA),
         )
     }
 
     /// From x part (base64 encoded) of the JWK encoding
     pub fn from_ed_components(x: &str) -> Result<Self, JwtError> {
         DecodingKey::from_ed_components(x)
-            .map(|key| Self::with_validation(key, Validation::new(Algorithm::EdDSA)))
+            .map(|key| Self::with_validation(key, default_validation(Algorithm::EdDSA)))
     }
 }
 
@@ -198,6 +205,16 @@ mod tests {
     fn empty_secret_is_rejected() {
         assert!(ConstDecoder::from_secret(b"").is_err());
         assert!(ConstDecoder::from_base64_secret("").is_err());
+    }
+
+    #[test]
+    fn not_before_is_checked_by_default_and_respects_custom_validation() {
+        let decoder = ConstDecoder::from_secret(b"secret").unwrap();
+        assert!(decoder.validation.validate_nbf);
+        let mut custom = Validation::default();
+        custom.validate_nbf = false;
+        let decoder = ConstDecoder::with_validation(DecodingKey::from_secret(b"secret").unwrap(), custom);
+        assert!(!decoder.validation.validate_nbf);
     }
 
     #[test]
