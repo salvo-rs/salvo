@@ -262,7 +262,7 @@ impl Builder {
             match resolved {
                 Ok((request, stream)) => {
                     let hyper_handler = hyper_handler.clone();
-                    tracing::debug!("new request: {:#?}", request);
+                    tracing::debug!(method = %request.method(), path = request.uri().path(), "new request");
                     match request.method() {
                         &Method::CONNECT
                             if request.extensions().get::<Protocol>()
