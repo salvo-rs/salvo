@@ -561,13 +561,10 @@ impl HyperHandler {
             let status_code = *res.status_code.get_or_insert(StatusCode::NOT_FOUND);
             let has_error = status_code.is_client_error() || status_code.is_server_error();
             if res.body.is_none()
-                && !has_error
-                && !status_code.is_redirection()
-                && status_code != StatusCode::NO_CONTENT
-                && status_code != StatusCode::SWITCHING_PROTOCOLS
+                && status_code == StatusCode::OK
+                && !res.headers().contains_key(CONTENT_TYPE)
                 && [Method::GET, Method::POST, Method::PATCH, Method::PUT].contains(req.method())
             {
-                // check for avoid warning when errors (404 etc.)
                 tracing::warn!(
                     path = req.uri().path(),
                     method = req.method().as_str(),
@@ -789,6 +786,23 @@ mod tests {
         assert!(logs_contain("http response content type header not set"));
         assert!(logs_contain("/warning-path"));
         assert!(!logs_contain("private-query-marker"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn empty_success_codes_do_not_warn_about_content_type() {
+        #[handler]
+        async fn empty(req: &mut Request, res: &mut Response) {
+            res.status_code(StatusCode::from_u16(req.query("status").unwrap()).unwrap());
+        }
+        let service = Service::new(Router::new().post(empty));
+        for status in [201, 202, 204, 205] {
+            let response = TestClient::post(format!("http://localhost/?status={status}"))
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code.unwrap().as_u16(), status);
+        }
+        assert!(!logs_contain("http response content type header not set"));
     }
 
     #[tokio::test]
