@@ -63,16 +63,12 @@ async fn ip_peer_replaces_the_entire_untrusted_chain() {
 }
 
 #[tokio::test]
-async fn disabled_forwarding_preserves_both_original_header_values() {
-    let response = forwarded_response(SocketAddr::Unknown, false).await;
-    let values = response.headers().get_all("x-upstream-xff");
-    assert_eq!(
-        values
-            .iter()
-            .map(|value| value.to_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["127.0.0.1", "10.0.0.1, 127.0.0.1"]
-    );
+async fn disabled_forwarding_drops_inbound_values_and_omits_the_peer_ip() {
+    let address = "192.0.2.7:12345".parse::<std::net::SocketAddr>().unwrap();
+    for remote in [SocketAddr::Unknown, address.into()] {
+        let response = forwarded_response(remote, false).await;
+        assert!(!response.headers().contains_key("x-upstream-xff"));
+    }
 }
 
 #[cfg(unix)]
