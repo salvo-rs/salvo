@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `salvo-cache` now matches the full set of outer response headers before
+  reusing a stored or coalesced response, including headers that a handler
+  appends to. Persistent stores should discard older entries with incomplete
+  header context.
+
 ## [2.0.0-rc.3] - 2026-12-18
 
 ### Migration from rc.2
