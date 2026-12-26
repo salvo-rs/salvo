@@ -52,7 +52,10 @@ impl NormNode {
         for filter in router.filters() {
             match filter.info() {
                 FilterInfo::Path(path) => {
-                    let path = filter.path_template().map(str::to_owned).unwrap_or(path);
+                    let path = filter
+                        .path_template()
+                        .map(encode_literal_braces)
+                        .unwrap_or(path);
                     if let Some(current) = &mut node.path {
                         if !path.trim_matches('/').is_empty() {
                             if current.trim_matches('/').is_empty() {
@@ -114,6 +117,31 @@ impl NormNode {
         }
         node
     }
+}
+
+// The router escapes literal braces by doubling them. OpenAPI reserves
+// braces for template parameters. Consume a parameter's closing brace
+// before looking for an adjacent escaped literal (e.g. "{{{id}}}").
+fn encode_literal_braces(template: &str) -> String {
+    let mut path = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' if chars.next_if_eq(&'{').is_some() => path.push_str("%7B"),
+            '}' if chars.next_if_eq(&'}').is_some() => path.push_str("%7D"),
+            '{' => {
+                path.push(ch);
+                for part in chars.by_ref() {
+                    path.push(part);
+                    if part == '}' {
+                        break;
+                    }
+                }
+            }
+            _ => path.push(ch),
+        }
+    }
+    path
 }
 
 fn router_metadata(router: &mut Router) -> &mut Metadata {
@@ -210,6 +238,13 @@ mod tests {
             .path("/");
         let node = super::NormNode::new(&router, Default::default());
         assert_eq!(node.path.as_deref(), Some("/api/{version}/"));
+    }
+
+    #[test]
+    fn escaped_braces_do_not_create_path_parameters() {
+        assert_eq!(route_path("/a{{b}}c/{id}"), "/a%7Bb%7Dc/{id}");
+        assert_eq!(route_path("/{{literal}}"), "/%7Bliteral%7D");
+        assert_eq!(super::encode_literal_braces("/{{{id}}}"), "/%7B{id}%7D");
     }
 
     #[test]
