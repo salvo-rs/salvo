@@ -46,6 +46,48 @@ fn key(_: &mut Request, _: &Depot) -> Option<String> {
 }
 
 #[tokio::test]
+async fn appended_headers_require_the_same_ordered_outer_values() {
+    #[handler]
+    async fn append(res: &mut Response) {
+        res.add_header("x-label", "inner", false).unwrap();
+        res.render("body");
+    }
+
+    let store = Store::default();
+    let service = Service::new(
+        Router::new()
+            .hoop(outer)
+            .hoop(Cache::new(store.clone(), key))
+            .get(append),
+    );
+    for labels in [
+        &["one"][..],
+        &["two"],
+        &["two", "two"],
+        &["two", "one"],
+        &["one", "two"],
+        &["one", "two"],
+        &[],
+        &["new"],
+    ] {
+        let mut request = TestClient::get("http://localhost/");
+        for &label in labels {
+            request = request.add_header("x-outer-label", label, false);
+        }
+        let response = request.send(&service).await;
+        let values: Vec<_> = response
+            .headers()
+            .get_all("x-label")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(values, [labels, &["inner"]].concat());
+    }
+    // Only the consecutive identical contexts can share an entry.
+    assert_eq!(store.0.saves.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
 async fn same_value_rewrites_and_fresh_request_ids_match_uncached_responses() {
     let calls = Arc::new(AtomicUsize::new(0));
     let router = Router::new()
@@ -98,6 +140,7 @@ async fn newly_added_outer_header_cannot_bypass_an_inner_deletion() {
 struct StoreInner {
     entry: Mutex<Option<CachedEntry>>,
     loads: AtomicUsize,
+    saves: AtomicUsize,
     follower_loaded: Notify,
 }
 
@@ -118,6 +161,7 @@ impl CacheStore for Store {
         self.0.entry.lock().unwrap().clone()
     }
     async fn save_entry(&self, _: String, entry: CachedEntry) -> Result<(), Infallible> {
+        self.0.saves.fetch_add(1, Ordering::SeqCst);
         *self.0.entry.lock().unwrap() = Some(entry);
         Ok(())
     }
@@ -128,6 +172,7 @@ struct GatedPage {
     calls: Arc<AtomicUsize>,
     entered: Arc<Notify>,
     gate: Arc<Semaphore>,
+    overwrite: bool,
 }
 #[async_trait]
 impl Handler for GatedPage {
@@ -135,13 +180,18 @@ impl Handler for GatedPage {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.gate.acquire().await.unwrap().forget();
-        res.add_header("x-label", "fixed", true).unwrap();
+        res.add_header("x-label", "fixed", self.overwrite).unwrap();
         res.render("body");
     }
 }
 
 #[tokio::test]
 async fn coalesced_follower_validates_its_own_outer_context() {
+    check_follower(true).await;
+    check_follower(false).await;
+}
+
+async fn check_follower(overwrite: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(Notify::new());
     let gate = Arc::new(Semaphore::new(0));
@@ -154,6 +204,7 @@ async fn coalesced_follower_validates_its_own_outer_context() {
                 calls: calls.clone(),
                 entered: entered.clone(),
                 gate: gate.clone(),
+                overwrite,
             }),
     );
     let leader_router = router.clone();
@@ -181,6 +232,17 @@ async fn coalesced_follower_validates_its_own_outer_context() {
         .await
         .expect("a follower with a different header context must run the handler");
     gate.add_permits(1);
-    assert_eq!(follower.await.unwrap().headers()["x-label"], "fixed");
+    let response = follower.await.unwrap();
+    let values: Vec<_> = response
+        .headers()
+        .get_all("x-label")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    if overwrite {
+        assert_eq!(values, ["fixed"]);
+    } else {
+        assert_eq!(values, ["changed", "fixed"]);
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

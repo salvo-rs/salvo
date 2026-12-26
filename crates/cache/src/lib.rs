@@ -84,11 +84,10 @@
 //! - Error responses are not cached
 //! - Range and conditional requests bypass the cache, so the origin handler can apply its range and
 //!   precondition semantics to the current request
-//! - Unchanged headers already present before the cache are ambiguous: an inner handler may have
-//!   explicitly written the same value. An entry is reused only when those outer headers still
-//!   match its original context. Changing per-request headers can therefore reduce cache hits. Put
-//!   such headers on the response after the cache returns when possible; they are never replayed
-//!   stale.
+//! - Cache hits and coalesced requests require the same response headers on entry to the cache,
+//!   including the order of repeated values. An inner handler may append to an existing header or
+//!   rewrite it with the same value. Set per-request headers after the cache returns when possible
+//!   to avoid unnecessary misses.
 //! - This is application response memoization, not a complete HTTP intermediary cache: retention is
 //!   configured by the store, and entries do not implement Age or conditional revalidation.
 //!   Requests with `no-cache`, `no-store`, `max-age`, or `min-fresh` bypass both lookup and
@@ -574,7 +573,8 @@ impl CachedEntry {
         &self.body
     }
 
-    /// Header context that a store must preserve when reconstructing this entry.
+    /// Complete response headers on entry to the cache, including any names later
+    /// modified by the handler. Stores must preserve these when reconstructing entries.
     pub fn outer_header_context(&self) -> Option<&HeaderMap> {
         self.outer_headers.as_ref()
     }
@@ -583,6 +583,7 @@ impl CachedEntry {
     ///
     /// Use the exact saved context; inventing or omitting header values can make an
     /// entry unsafe to replay after outer middleware changes its response headers.
+    /// Discard older persisted entries that omitted modified names from this context.
     #[must_use]
     pub fn with_outer_header_context(mut self, context: HeaderMap) -> Self {
         self.outer_headers = Some(context);
@@ -590,21 +591,7 @@ impl CachedEntry {
     }
 
     fn matches_outer_headers(&self, current: &HeaderMap) -> bool {
-        let Some(expected) = self.outer_headers.as_ref() else {
-            return false;
-        };
-        for name in expected.keys() {
-            if !expected
-                .get_all(name)
-                .iter()
-                .eq(current.get_all(name).iter())
-            {
-                return false;
-            }
-        }
-        current
-            .keys()
-            .all(|name| self.headers.contains_key(name) || expected.contains_key(name))
+        self.outer_headers.as_ref() == Some(current)
     }
 }
 
@@ -716,14 +703,11 @@ async fn call_next_and_cache<S>(
 where
     S: CacheStore,
 {
-    // Snapshot the headers set by outer middleware *before* the inner handler
-    // runs, so only the headers the handler itself adds or changes are cached.
-    // This keeps per-request outer headers (e.g. `x-request-id`) out of the
-    // entry while still capturing headers the handler overwrites (e.g. CORS
-    // headers under `CallNext::After`).
+    // A changed header can still contain outer values if the handler appended
+    // to it. Keep the entire snapshot as a precondition for replay.
     let headers_before = res.headers().clone();
     ctrl.call_next(req, depot, res).await;
-    let cached_data = cached_response(res, &headers_before, cache_private)?;
+    let cached_data = cached_response(res, headers_before, cache_private)?;
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
         tracing::error!(error = ?e, "cache failed");
     }
@@ -732,7 +716,7 @@ where
 
 fn cached_response(
     res: &Response,
-    headers_before: &HeaderMap,
+    headers_before: HeaderMap,
     cache_private: bool,
 ) -> Option<CachedEntry> {
     // Cookie jar changes are serialized into headers only after middleware returns.
@@ -774,7 +758,7 @@ fn cached_response(
     {
         return None;
     }
-    let headers = handler_response_headers(headers_before, res.headers());
+    let headers = handler_response_headers(&headers_before, res.headers());
     let body = match TryInto::<CachedBody>::try_into(&res.body) {
         Ok(body) => body,
         Err(e) => {
@@ -782,13 +766,7 @@ fn cached_response(
             return None;
         }
     };
-    let mut outer_headers = headers_before.clone();
-    for name in headers.keys() {
-        outer_headers.remove(name);
-    }
-    let mut entry = CachedEntry::new(res.status_code, headers, body);
-    entry.outer_headers = Some(outer_headers);
-    Some(entry)
+    Some(CachedEntry::new(res.status_code, headers, body).with_outer_header_context(headers_before))
 }
 
 /// Headers the inner handler contributed, i.e. names whose values changed
@@ -990,12 +968,8 @@ fn respond_from_cache(res: &mut Response, cache: CachedEntry) {
     if let Some(status) = status {
         res.status_code(status);
     }
-    // Merge the cached headers into the response rather than replacing the whole
-    // map, so headers set by outer middleware (request id, CORS, security
-    // headers) on *this* request are preserved. The entry only holds the headers
-    // the cached handler itself produced (see `handler_response_headers`), so a
-    // cached header fully replaces any same-named value — restoring handler
-    // overrides — while untouched outer headers are left as their fresh value.
+    // The outer context has already matched. Replace each changed name with
+    // its complete final sequence so appended values appear exactly once.
     let res_headers = res.headers_mut();
     for name in headers.keys() {
         res_headers.remove(name);
@@ -1141,7 +1115,7 @@ mod tests {
         // and it must not be cached.
         let res = Response::new();
         assert!(res.status_code.is_none() && res.body.is_none());
-        assert!(cached_response(&res, &HeaderMap::new(), false).is_none());
+        assert!(cached_response(&res, HeaderMap::new(), false).is_none());
     }
 
     #[test]
@@ -1150,7 +1124,7 @@ mod tests {
         let mut res = Response::new();
         res.render("ok");
         assert!(res.status_code.is_none());
-        assert!(cached_response(&res, &HeaderMap::new(), false).is_some());
+        assert!(cached_response(&res, HeaderMap::new(), false).is_some());
     }
 
     // Tests for RequestIssuer
@@ -1419,11 +1393,11 @@ mod tests {
         let mut res = Response::new();
         res.body(ResBody::Once(Bytes::from_static(b"cached")));
         // `res` does not carry `x-default`, i.e. the handler dropped it.
-        assert!(cached_response(&res, &before, false).is_none());
-        assert!(cached_response(&res, &before, true).is_none());
+        assert!(cached_response(&res, before.clone(), false).is_none());
+        assert!(cached_response(&res, before, true).is_none());
 
         // Sanity: with no pre-cache header to drop, the same response caches.
-        assert!(cached_response(&res, &HeaderMap::new(), false).is_some());
+        assert!(cached_response(&res, HeaderMap::new(), false).is_some());
     }
 
     #[test]
@@ -1558,8 +1532,8 @@ mod tests {
             let mut res = Response::new();
             res.body(ResBody::Once(Bytes::from_static(b"cached")));
             res.headers_mut().insert(name, value.parse().unwrap());
-            assert!(cached_response(&res, &HeaderMap::new(), false).is_none());
-            assert!(cached_response(&res, &HeaderMap::new(), true).is_some());
+            assert!(cached_response(&res, HeaderMap::new(), false).is_none());
+            assert!(cached_response(&res, HeaderMap::new(), true).is_some());
         }
     }
 
@@ -1663,13 +1637,13 @@ mod tests {
             let mut res = Response::new();
             res.render("ab");
             res.status_code(StatusCode::PARTIAL_CONTENT);
-            assert!(cached_response(&res, &HeaderMap::new(), cache_private).is_none());
+            assert!(cached_response(&res, HeaderMap::new(), cache_private).is_none());
 
             // Also reject an incomplete representation with an incorrect 200 status.
             res.status_code(StatusCode::OK);
             res.add_header("content-range", "bytes 0-1/4", true)
                 .unwrap();
-            assert!(cached_response(&res, &HeaderMap::new(), cache_private).is_none());
+            assert!(cached_response(&res, HeaderMap::new(), cache_private).is_none());
         }
     }
 
@@ -1683,8 +1657,8 @@ mod tests {
         res.body(ResBody::Once(Bytes::from_static(b"cached")));
         res.headers_mut()
             .insert(VARY, "accept-language".parse().unwrap());
-        assert!(cached_response(&res, &HeaderMap::new(), false).is_none());
-        assert!(cached_response(&res, &HeaderMap::new(), true).is_none());
+        assert!(cached_response(&res, HeaderMap::new(), false).is_none());
+        assert!(cached_response(&res, HeaderMap::new(), true).is_none());
     }
 
     #[test]
@@ -1696,8 +1670,8 @@ mod tests {
             res.body(ResBody::Once(Bytes::from_static(b"cached")));
             res.headers_mut()
                 .insert(CACHE_CONTROL, value.parse().unwrap());
-            assert!(cached_response(&res, &HeaderMap::new(), false).is_none());
-            assert!(cached_response(&res, &HeaderMap::new(), true).is_none());
+            assert!(cached_response(&res, HeaderMap::new(), false).is_none());
+            assert!(cached_response(&res, HeaderMap::new(), true).is_none());
         }
     }
 
