@@ -77,6 +77,49 @@ fn benches(c: &mut Criterion) {
     hoop_chain(c);
     dynamic_path(c);
     negative_routes(c);
+    indexed_routes(c);
+}
+
+fn indexed_routes(c: &mut Criterion) {
+    for kind in ["plain", "host", "mixed"] {
+        let mut router = if kind == "plain" {
+            Router::new()
+        } else {
+            Router::with_host("t.dev")
+        };
+        for i in 0..10_000 {
+            let mut route = Router::with_path(format!("api/item-{i}"));
+            if kind == "mixed" && i == 0 {
+                route = route.filter_fn(|req, _| req.headers().contains_key("x-preview"));
+                router = router.push(route.get(hello));
+                route = Router::with_path("api/item-0");
+            }
+            router = router.push(route.get(hello));
+        }
+        let service = Service::new(router);
+        for i in [0, 9999] {
+            bench_dispatch(
+                c,
+                &format!("dispatch/index/{kind}/item-{i}"),
+                &service,
+                &format!("http://t.dev/api/item-{i}"),
+            );
+        }
+    }
+    let mut router = Router::new();
+    for i in 0..1_000 {
+        router = router.push(
+            Router::with_host(format!("site-{i}.dev"))
+                .path("api")
+                .get(hello),
+        );
+    }
+    bench_dispatch(
+        c,
+        "dispatch/index/1000-hosts",
+        &Service::new(router),
+        "http://site-999.dev/api",
+    );
 }
 
 fn negative_routes(c: &mut Criterion) {

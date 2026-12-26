@@ -5,9 +5,9 @@ use std::sync::Arc;
 use http::Method;
 use smallvec::SmallVec;
 
-use super::filters::{MethodFilter, PathFilter};
+use super::filters::{HostFilter, MethodFilter, PathFilter};
 use super::{FilterInfo, PathState, Router};
-use crate::Handler;
+use crate::{Handler, Request};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WildcardMode {
@@ -44,7 +44,7 @@ struct CatchAllBranch {
     leaves: Vec<CompiledLeaf>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct TrieNode {
     min_order: usize,
     literals: HashMap<Box<str>, Self>,
@@ -79,6 +79,9 @@ impl TrieNode {
 #[derive(Clone)]
 pub(crate) struct CompiledRouter {
     root: TrieNode,
+    hosts: HashMap<String, TrieNode>,
+    missing_host: Option<Box<TrieNode>>,
+    pub(crate) routes: usize,
 }
 
 pub(crate) enum CompiledServiceMatch<'a> {
@@ -116,19 +119,44 @@ impl<'a> NextStep<'a> {
     }
 }
 
+pub(super) fn service_chain(
+    service_hoops: &[Arc<dyn Handler>],
+    hoops: &[Arc<dyn Handler>],
+    default_ok: Option<&Arc<dyn Handler>>,
+    goal: &Arc<dyn Handler>,
+) -> Arc<[Arc<dyn Handler>]> {
+    service_hoops
+        .iter()
+        .chain(hoops)
+        .chain(default_ok)
+        .chain([goal])
+        .cloned()
+        .collect()
+}
+
 impl CompiledRouter {
+    pub(crate) fn host_count(&self) -> usize {
+        self.hosts.len()
+    }
+
     pub(crate) fn try_compile(
         router: &Router,
         service_hoops: &[Arc<dyn Handler>],
         default_ok: Option<&Arc<dyn Handler>>,
     ) -> Option<Self> {
-        let mut root = TrieNode::new();
+        let mut compiled = Self {
+            root: TrieNode::new(),
+            hosts: HashMap::new(),
+            missing_host: None,
+            routes: 0,
+        };
         let mut next_order = 0usize;
         let mut segments = Vec::new();
         let mut hoops = Vec::new();
         Self::compile_node(
             router,
-            &mut root,
+            &mut compiled,
+            None,
             &mut next_order,
             None,
             &mut segments,
@@ -136,13 +164,15 @@ impl CompiledRouter {
             service_hoops,
             default_ok,
         )?;
-        Some(Self { root })
+        compiled.routes = next_order;
+        Some(compiled)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compile_node(
-        router: &Router,
-        root: &mut TrieNode,
+    fn compile_node<'a>(
+        router: &'a Router,
+        compiled: &mut Self,
+        mut host: Option<&'a HostFilter>,
         next_order: &mut usize,
         inherited_method: Option<Method>,
         segments: &mut Vec<CompiledSegment>,
@@ -168,6 +198,13 @@ impl CompiledRouter {
                 } else {
                     current_method = Some(candidate);
                 }
+            } else if kind == TypeId::of::<HostFilter>() {
+                // Intersecting multiple host constraints (including fallback)
+                // is handled by the ordered partial matcher.
+                if host.is_some() {
+                    return None;
+                }
+                host = Some(filter.as_any()?.downcast_ref::<HostFilter>()?);
             } else if kind == TypeId::of::<PathFilter>() {
                 let path_filter = filter.as_any()?.downcast_ref::<PathFilter>()?;
                 let parsed = path_filter.compilable_segments()?;
@@ -195,7 +232,8 @@ impl CompiledRouter {
         for child in &router.routers {
             Self::compile_node(
                 child,
-                root,
+                compiled,
+                host,
                 next_order,
                 current_method.clone(),
                 segments,
@@ -231,25 +269,30 @@ impl CompiledRouter {
                 Arc::from(template)
             };
 
-            let mut full_chain = Vec::with_capacity(
-                service_hoops.len() + hoops.len() + usize::from(default_ok.is_some()) + 1,
-            );
-            full_chain.extend(service_hoops.iter().cloned());
-            full_chain.extend(hoops.iter().cloned());
-            if let Some(default_ok) = default_ok {
-                full_chain.push(default_ok.clone());
-            }
-            full_chain.push(goal.clone());
-
+            let service_chain = service_chain(service_hoops, hoops, default_ok, goal);
             let leaf = CompiledLeaf {
                 order,
                 method: current_method,
-                service_chain: Arc::from(full_chain),
+                service_chain,
                 #[cfg(feature = "matched-path")]
                 matched_path,
             };
 
-            Self::insert_leaf(root, segments, leaf);
+            if let Some(host) = host {
+                if host.fallback {
+                    let missing = compiled
+                        .missing_host
+                        .get_or_insert_with(|| Box::new(TrieNode::new()));
+                    Self::insert_leaf(missing, segments, leaf.clone());
+                }
+                let root = compiled
+                    .hosts
+                    .entry(host.host.to_ascii_lowercase())
+                    .or_insert_with(TrieNode::new);
+                Self::insert_leaf(root, segments, leaf);
+            } else {
+                Self::insert_leaf(&mut compiled.root, segments, leaf);
+            }
         }
 
         hoops.truncate(hoop_checkpoint);
@@ -265,7 +308,10 @@ impl CompiledRouter {
         for (idx, seg) in segments.iter().enumerate() {
             match seg {
                 CompiledSegment::Literal(lit) => {
-                    node = node.literals.entry(lit.clone()).or_default();
+                    node = node
+                        .literals
+                        .entry(lit.clone())
+                        .or_insert_with(TrieNode::new);
                     node.record_order(order);
                 }
                 CompiledSegment::Param(name) => {
@@ -309,7 +355,7 @@ impl CompiledRouter {
     /// winning route (exact or `HEAD` -> `GET` fallback), `405` allowed methods, or `404`.
     pub(crate) fn match_for_service<'a>(
         &'a self,
-        method: &Method,
+        req: &Request,
         path_state: &mut PathState<'_>,
     ) -> CompiledServiceMatch<'a> {
         let mut param_stack: SmallVec<[(&'a str, usize); 8]> = SmallVec::new();
@@ -317,16 +363,27 @@ impl CompiledRouter {
         let mut best_head: Option<WinningMatch<'a>> = None;
         let mut allowed: SmallVec<[Method; 8]> = SmallVec::new();
 
-        self.search_node(
-            &self.root,
-            0,
-            method,
-            path_state,
-            &mut param_stack,
-            &mut best_exact,
-            &mut best_head,
-            &mut allowed,
-        );
+        // Global and host-specific matches compete by the same registration
+        // order. A later exact HEAD still beats an earlier GET fallback.
+        let host_root = if self.hosts.is_empty() {
+            None
+        } else if let Some(key) = HostFilter::lookup_key(req) {
+            self.hosts.get(key.as_ref())
+        } else {
+            self.missing_host.as_deref()
+        };
+        for root in host_root.into_iter().chain(std::iter::once(&self.root)) {
+            self.search_node(
+                root,
+                0,
+                req.method(),
+                path_state,
+                &mut param_stack,
+                &mut best_exact,
+                &mut best_head,
+                &mut allowed,
+            );
+        }
 
         if let Some(winner) = best_exact.or(best_head) {
             Self::commit_winner(&winner, path_state);
@@ -532,6 +589,7 @@ impl CompiledRouter {
 mod tests {
     use super::*;
     use crate::http::StatusCode;
+    use crate::routing::RouterCompilation;
     use crate::test::{ResponseExt, TestClient};
     use crate::{Depot, FlowCtrl, Request, Response, Service, handler};
 
@@ -542,6 +600,217 @@ mod tests {
         #[cfg(not(feature = "matched-path"))]
         let matched = String::new();
         format!("{}:{matched}", req.uri().path())
+    }
+
+    #[handler]
+    async fn created() -> StatusCode {
+        StatusCode::CREATED
+    }
+
+    #[handler]
+    async fn accepted() -> StatusCode {
+        StatusCode::ACCEPTED
+    }
+
+    #[tokio::test]
+    async fn host_and_global_tries_share_priority_and_allow() {
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_path("first").get(created))
+                .push(Router::with_host("EXAMPLE.com").path("first").get(accepted))
+                .push(
+                    Router::with_host("example.com")
+                        .path("second")
+                        .get(accepted),
+                )
+                .push(
+                    Router::with_path("second")
+                        .get(created)
+                        .head(created)
+                        .post(created),
+                )
+                .push(Router::with_host("other.dev").path("second").put(accepted)),
+        );
+        assert_eq!(
+            service.router_compilation(),
+            RouterCompilation::Full {
+                routes: 7,
+                hosts: 2
+            }
+        );
+        for (path, status) in [
+            ("first", StatusCode::CREATED),
+            ("second", StatusCode::ACCEPTED),
+        ] {
+            let mut req = Request::default();
+            *req.uri_mut() = format!("http://ExAmPlE.Com:8080/{path}").parse().unwrap();
+            req.headers_mut()
+                .insert("host", "other.dev".parse().unwrap());
+            assert_eq!(service.handle(req).await.status_code, Some(status));
+        }
+        let url = "http://example.com/second";
+        assert_eq!(
+            TestClient::head(url).send(&service).await.status_code,
+            Some(StatusCode::CREATED)
+        );
+        let res = TestClient::delete(url).send(&service).await;
+        assert_eq!(res.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
+        assert_eq!(res.headers()["allow"], "GET, HEAD, POST");
+    }
+
+    #[tokio::test]
+    async fn ipv6_and_missing_authority_in_both_plans() {
+        for partial in [false, true] {
+            let mut router = Router::new()
+                .push(Router::with_host("[::1]").path("p").get(created))
+                .push(
+                    Router::with_filter(HostFilter::new("a.dev").fallback(true))
+                        .path("p")
+                        .get(accepted),
+                );
+            if partial {
+                router = router.push(Router::with_filter_fn(|_, _| false).goal(created));
+            }
+            let service = Service::new(router);
+            for (url, status) in [
+                ("http://[::1]:8443/p", StatusCode::CREATED),
+                ("http://other.dev/p", StatusCode::NOT_FOUND),
+                ("/p", StatusCode::ACCEPTED),
+            ] {
+                let mut req = Request::default();
+                *req.uri_mut() = url.parse().unwrap();
+                assert_eq!(service.handle(req).await.status_code, Some(status), "{url}");
+            }
+            #[cfg(not(feature = "fix-http1-request-uri"))]
+            {
+                let mut req = Request::default();
+                *req.uri_mut() = "/p".parse().unwrap();
+                req.headers_mut()
+                    .insert("host", "[::1]:8888".parse().unwrap());
+                assert_eq!(
+                    service.handle(req).await.status_code,
+                    Some(StatusCode::CREATED)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_plan_preserves_filter_order_and_falls_back_to_a_wildcard() {
+        #[handler]
+        async fn tail(req: &mut Request) -> StatusCode {
+            assert_eq!(req.param::<String>("rest").as_deref(), Some("item/42"));
+            assert!(req.headers().contains_key("x-visited"));
+            StatusCode::ACCEPTED
+        }
+        let service = Service::new(
+            Router::with_path("api")
+                .push(
+                    Router::with_filter_fn(|req, _| {
+                        req.headers_mut().insert("x-visited", "1".parse().unwrap());
+                        true
+                    })
+                    .path("wrong")
+                    .get(created),
+                )
+                .push(
+                    Router::with_path("item/42")
+                        .filter_fn(|_, _| false)
+                        .get(created),
+                )
+                .push(
+                    Router::with_path("item/{**rest}")
+                        .filter_fn(|_, _| false)
+                        .get(created),
+                )
+                .push(Router::with_path("{**rest}").get(tail))
+                .push(Router::with_path("item/42").get(created)),
+        );
+        let res = TestClient::get("http://t.dev/api/item/42")
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::ACCEPTED));
+    }
+
+    #[tokio::test]
+    async fn partial_plan_rechecks_authority_but_keeps_original_path() {
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_host("new.dev").path("a").get(created))
+                .push(Router::with_filter_fn(|req, _| {
+                    *req.uri_mut() = "http://new.dev/b".parse().unwrap();
+                    false
+                }))
+                .push(Router::with_host("old.dev").path("a").get(created))
+                .push(Router::with_host("new.dev").path("a").get(accepted)),
+        );
+        let res = TestClient::get("http://old.dev/a").send(&service).await;
+        assert_eq!(res.status_code, Some(StatusCode::ACCEPTED));
+    }
+
+    #[tokio::test]
+    async fn partial_plan_rolls_back_captures_and_does_not_replay_callbacks_for_allow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[handler]
+        async fn check(req: &mut Request) -> StatusCode {
+            assert!(req.param::<String>("discard").is_none());
+            assert_eq!(req.param::<String>("id").as_deref(), Some("42"));
+            #[cfg(feature = "matched-path")]
+            assert_eq!(req.matched_path(), "api/items/{id}");
+            StatusCode::ACCEPTED
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let service = Service::new(
+            Router::new()
+                .push(
+                    Router::with_host("t.dev")
+                        .push(
+                            Router::with_path("api/items/{discard}")
+                                .filter_fn(move |req, _| {
+                                    counter.fetch_add(1, Ordering::Relaxed);
+                                    req.headers().contains_key("x-preview")
+                                })
+                                .get(created),
+                        )
+                        .push(Router::with_path("api/items/{id}").get(check))
+                        .push(Router::with_path("api/items/42").post(created)),
+                )
+                .push(
+                    Router::with_host("other.dev")
+                        .path("api/items/42")
+                        .put(created),
+                ),
+        );
+        assert_eq!(
+            service.router_compilation(),
+            RouterCompilation::Partial {
+                routes: 4,
+                indexed_paths: 3,
+                indexed_hosts: 2
+            }
+        );
+        let url = "http://t.dev/api/items/42";
+        let res = TestClient::delete(url).send(&service).await;
+        assert_eq!(res.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
+        assert_eq!(res.headers()["allow"], "GET, HEAD, POST");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            TestClient::get(url).send(&service).await.status_code,
+            Some(StatusCode::ACCEPTED)
+        );
+        assert_eq!(
+            TestClient::get(url)
+                .add_header("x-preview", "1", true)
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::CREATED)
+        );
+        assert_eq!(
+            TestClient::head(url).send(&service).await.status_code,
+            Some(StatusCode::ACCEPTED)
+        );
     }
 
     #[tokio::test]
@@ -776,7 +1045,7 @@ mod tests {
             .await;
         assert_eq!(res.take_string().await.unwrap(), "A->B->goal");
 
-        // Custom `filter_fn` opts out of `CompiledRouter` and falls back to `Router` seamlessly.
+        // Opaque filters retain the shared service chain in a partial plan.
         let fallback_router = Router::with_path("filtered")
             .filter_fn(|req, _| req.headers().contains_key("x-allow"))
             .get(goal);

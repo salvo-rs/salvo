@@ -93,16 +93,7 @@ impl FlowCtrl {
     #[inline]
     #[must_use]
     pub fn new(handlers: Vec<Arc<dyn Handler>>) -> Self {
-        Self {
-            catching: None,
-            baseline_status: None,
-            is_ceased: false,
-            is_skipped: false,
-            call_next_count: 0,
-            cursor: 0,
-            handlers: HandlerChain::Owned(handlers),
-            conn: ConnCtrl::new(),
-        }
+        Self::with_conn(handlers, ConnCtrl::new())
     }
 
     /// Creates a handler flow bound to an existing connection control.

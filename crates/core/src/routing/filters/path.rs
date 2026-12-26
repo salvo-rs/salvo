@@ -1208,6 +1208,14 @@ pub struct PathFilter {
 }
 
 impl PathFilter {
+    /// Only unconditional, whole literal segments before any dynamic wisp.
+    pub(crate) fn literal_prefix(&self) -> impl Iterator<Item = &str> {
+        self.path_wisps.iter().map_while(|wisp| match wisp {
+            WispKind::Const(ConstWisp(lit)) if !lit.is_empty() => Some(lit.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn compilable_segments(&self) -> Option<Vec<crate::routing::CompiledSegment>> {
         use crate::routing::{CompiledSegment, WildcardMode};
 

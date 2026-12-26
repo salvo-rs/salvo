@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::filters::{self, FnFilter, PathFilter};
+use super::partial::{Node, PartialRouter};
 use super::{DetectMatched, Filter, FilterInfo, PathState};
 use crate::handler::{Handler, WhenHoop};
 use crate::http::Method;
@@ -42,6 +43,7 @@ fn include_implicit_head(methods: &mut Vec<Method>) {
 
 struct DetectFrame<'a> {
     router: &'a Router,
+    node: Option<&'a Node>,
     next_child: usize,
     original_cursor: (usize, usize),
     params_snapshot: (usize, bool, usize),
@@ -50,8 +52,9 @@ struct DetectFrame<'a> {
 }
 
 impl<'a> DetectFrame<'a> {
-    fn new(router: &'a Router, path_state: &PathState) -> Self {
+    fn new(router: &'a Router, node: Option<&'a Node>, path_state: &PathState) -> Self {
         Self {
+            node,
             router,
             next_child: 0,
             original_cursor: path_state.cursor,
@@ -59,6 +62,20 @@ impl<'a> DetectFrame<'a> {
             #[cfg(feature = "matched-path")]
             original_matched_parts_len: path_state.matched_parts.len(),
         }
+    }
+
+    fn next(
+        &mut self,
+        req: &Request,
+        state: &PathState<'_>,
+    ) -> Option<(&'a Router, Option<&'a Node>)> {
+        let index = match self.node {
+            Some(node) => node.next_child(self.next_child, req, state)?,
+            None => self.next_child,
+        };
+        let child = self.router.routers.get(index)?;
+        self.next_child = index + 1;
+        Some((child, self.node.map(|n| &n.children[index])))
     }
 
     fn rollback(&self, path_state: &mut PathState) {
@@ -154,28 +171,50 @@ impl Router {
         if !path_state.is_valid_path() {
             return None;
         }
-        self.detect_mode(req, path_state, DetectMode::Exact).await
+        self.detect_mode(
+            req,
+            path_state,
+            DetectMode::Exact,
+            None,
+            Self::matched_from_stack,
+        )
+        .await
     }
 
-    pub(crate) async fn detect_head_fallback(
+    pub(crate) async fn detect_service(
         &self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
-    ) -> Option<DetectMatched> {
-        if !path_state.is_valid_path() {
-            return None;
-        }
-        self.detect_mode(req, path_state, DetectMode::HeadFallback)
-            .await
+        plan: &PartialRouter,
+        head_fallback: bool,
+    ) -> Option<Arc<[Arc<dyn Handler>]>> {
+        let mode = if head_fallback {
+            DetectMode::HeadFallback
+        } else {
+            DetectMode::Exact
+        };
+        self.detect_mode(req, path_state, mode, Some(&plan.root), |stack, _| {
+            stack
+                .last()
+                .and_then(|frame| frame.node)
+                .and_then(|node| node.chain.clone())
+                .expect("each goal has a compiled handler chain")
+        })
+        .await
     }
 
     /// Discover only methods whose complete route can be checked without
     /// executing application-defined filters or changing the request method.
-    pub(crate) async fn allowed_methods(&self, req: &mut Request, path: &str) -> Vec<Method> {
-        if let Some(methods) = self.allowed_methods_single_pass(req, path).await {
+    pub(crate) async fn allowed_methods(
+        &self,
+        req: &mut Request,
+        path: &str,
+        plan: Option<&PartialRouter>,
+    ) -> Vec<Method> {
+        if let Some(methods) = self.allowed_methods_single_pass(req, path, plan).await {
             return methods;
         }
-        self.allowed_methods_by_probe(req, path).await
+        self.allowed_methods_by_probe(req, path, plan).await
     }
 
     // Independent built-in filters can share one path traversal. Composite and
@@ -184,6 +223,7 @@ impl Router {
         &self,
         req: &mut Request,
         path: &str,
+        plan: Option<&PartialRouter>,
     ) -> Option<Vec<Method>> {
         let mut path_state = PathState::from_borrowed_path(path);
         let mut method = None;
@@ -193,19 +233,20 @@ impl Router {
         {
             return Some(Vec::new());
         }
-        let mut stack = vec![(DetectFrame::new(self, &path_state), method)];
+        let mut stack = vec![(
+            DetectFrame::new(self, plan.map(|p| &p.root), &path_state),
+            method,
+        )];
         let mut allowed = Vec::new();
         loop {
             let (frame, method) = stack.last_mut()?;
-            if frame.next_child < frame.router.routers.len() {
-                let child = &frame.router.routers[frame.next_child];
-                frame.next_child += 1;
+            if let Some((child, node)) = frame.next(req, &path_state) {
                 let mut child_method = method.clone();
                 if child
                     .probe_independent_filters(req, &mut path_state, &mut child_method)
                     .await?
                 {
-                    stack.push((DetectFrame::new(child, &path_state), child_method));
+                    stack.push((DetectFrame::new(child, node, &path_state), child_method));
                 } else {
                     stack.last()?.0.rollback(&mut path_state);
                 }
@@ -273,17 +314,27 @@ impl Router {
         Some(true)
     }
 
-    async fn allowed_methods_by_probe(&self, req: &mut Request, path: &str) -> Vec<Method> {
+    async fn allowed_methods_by_probe(
+        &self,
+        req: &mut Request,
+        path: &str,
+        plan: Option<&PartialRouter>,
+    ) -> Vec<Method> {
         let mut methods = Vec::new();
-        let mut routers = vec![self];
-        while let Some(router) = routers.pop() {
-            for filter in &router.filters {
-                filter.collect_methods(&mut methods);
+        let methods = if let Some(plan) = plan {
+            plan.methods()
+        } else {
+            let mut routers = vec![self];
+            while let Some(router) = routers.pop() {
+                for filter in &router.filters {
+                    filter.collect_methods(&mut methods);
+                }
+                routers.extend(&router.routers);
             }
-            routers.extend(&router.routers);
-        }
-        methods.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        methods.dedup();
+            methods.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+            methods.dedup();
+            &methods
+        };
 
         // Normal detection keeps its original path even if a failed application
         // filter rewrites the request URI. Method probes must use that same path.
@@ -291,11 +342,17 @@ impl Router {
         for method in methods {
             let mut state = PathState::from_borrowed_path(path);
             if self
-                .detect_mode(req, &mut state, DetectMode::Probe(&method))
+                .detect_mode(
+                    req,
+                    &mut state,
+                    DetectMode::Probe(method),
+                    plan.map(|p| &p.root),
+                    |_, _| (),
+                )
                 .await
                 .is_some()
             {
-                allowed.push(method);
+                allowed.push(method.clone());
             }
         }
         include_implicit_head(&mut allowed);
@@ -304,34 +361,24 @@ impl Router {
         allowed
     }
 
-    async fn detect_mode(
+    async fn detect_mode<T>(
         &self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
         mode: DetectMode<'_>,
-    ) -> Option<DetectMatched> {
+        node: Option<&Node>,
+        on_match: impl FnOnce(&[DetectFrame<'_>], &Arc<dyn Handler>) -> T,
+    ) -> Option<T> {
         if !self.filters_match(req, path_state, mode).await {
             return None;
         }
 
-        let mut stack = vec![DetectFrame::new(self, path_state)];
+        let mut stack = smallvec::SmallVec::<[DetectFrame<'_>; 4]>::new();
+        stack.push(DetectFrame::new(self, node, path_state));
         loop {
-            let child = {
-                let frame = stack
-                    .last_mut()
-                    .expect("detect stack always contains the current router");
-                if frame.next_child < frame.router.routers.len() {
-                    let child = &frame.router.routers[frame.next_child];
-                    frame.next_child += 1;
-                    Some(child)
-                } else {
-                    None
-                }
-            };
-
-            if let Some(child) = child {
+            if let Some((child, node)) = stack.last_mut()?.next(req, path_state) {
                 if child.filters_match(req, path_state, mode).await {
-                    stack.push(DetectFrame::new(child, path_state));
+                    stack.push(DetectFrame::new(child, node, path_state));
                 } else {
                     stack
                         .last()
@@ -347,7 +394,7 @@ impl Router {
             if path_state.is_ended() {
                 path_state.once_ended = true;
                 if let Some(goal) = &frame.router.goal {
-                    return Some(Self::matched_from_stack(&stack, goal));
+                    return Some(on_match(&stack, goal));
                 }
             }
 
@@ -821,12 +868,12 @@ mod tests {
         ] {
             let mut req = TestClient::delete(format!("http://example.com{path}")).build();
             let fast = router
-                .allowed_methods_single_pass(&mut req, path)
+                .allowed_methods_single_pass(&mut req, path, None)
                 .await
                 .unwrap();
             assert_eq!(
                 fast,
-                router.allowed_methods_by_probe(&mut req, path).await,
+                router.allowed_methods_by_probe(&mut req, path, None).await,
                 "{path}"
             );
         }
@@ -846,13 +893,13 @@ mod tests {
             let mut req = TestClient::delete("http://localhost/a").build();
             assert!(
                 router
-                    .allowed_methods_single_pass(&mut req, "/a")
+                    .allowed_methods_single_pass(&mut req, "/a", None)
                     .await
                     .is_none()
             );
             assert_eq!(
-                router.allowed_methods(&mut req, "/a").await,
-                router.allowed_methods_by_probe(&mut req, "/a").await
+                router.allowed_methods(&mut req, "/a", None).await,
+                router.allowed_methods_by_probe(&mut req, "/a", None).await
             );
         }
     }
@@ -874,12 +921,14 @@ mod tests {
                 let mut req = TestClient::delete(format!("http://localhost{path}")).build();
                 let start = std::time::Instant::now();
                 for _ in 0..10 {
-                    std::hint::black_box(router.allowed_methods_by_probe(&mut req, &path).await);
+                    std::hint::black_box(
+                        router.allowed_methods_by_probe(&mut req, &path, None).await,
+                    );
                 }
                 let legacy = start.elapsed();
                 let start = std::time::Instant::now();
                 for _ in 0..10 {
-                    std::hint::black_box(router.allowed_methods(&mut req, &path).await);
+                    std::hint::black_box(router.allowed_methods(&mut req, &path, None).await);
                 }
                 eprintln!(
                     "routes={count}, path={path}: legacy={legacy:?}, single_pass={:?} (10 requests)",

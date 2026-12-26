@@ -12,6 +12,20 @@
 //! [`Handler`] will be skipped. You can also manually adjust `ctrl.skip_rest()` to skip subsequent
 //! middleware and [`Handler`].
 //!
+//! # Service routing plans
+//!
+//! [`Service::router_compilation`](crate::Service::router_compilation) initializes the
+//! shared plan and reports its coverage. Routes with supported path, method and
+//! host filters use per-host path tries. An unconstrained route still competes
+//! with host-specific routes in registration order.
+//!
+//! Custom filters, composite conditions and constrained path patterns use a
+//! partial plan. Leading literal segments and hosts narrow the set of siblings
+//! to visit. Put inexpensive built-in filters first when that order is correct
+//! for your application. A callback before a path filter still runs even if
+//! that path later fails to match. Both plans share prebuilt handler chains.
+//! [`Router::detect`] walks the router directly without a service plan.
+//!
 //! # Request path normalization
 //!
 //! Dot segments (`.` and `..`), including percent-encoded forms, are normalized
@@ -428,7 +442,10 @@
 pub mod filters;
 pub use filters::*;
 mod compiled;
+mod partial;
 pub(crate) use compiled::{CompiledRouter, CompiledSegment, CompiledServiceMatch, WildcardMode};
+pub use partial::RouterCompilation;
+pub(crate) use partial::{PartialRouter, RoutingPlan};
 mod router;
 pub use router::Router;
 

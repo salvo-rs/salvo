@@ -244,7 +244,7 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
 
 impl HostFilter {
     #[inline]
-    fn matches_request(&self, req: &Request) -> bool {
+    pub(crate) fn request_host(req: &Request) -> Option<&str> {
         // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
         // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
         #[cfg(feature = "fix-http1-request-uri")]
@@ -255,14 +255,34 @@ impl HostFilter {
                 .get(crate::http::header::HOST)
                 .and_then(|h| h.to_str().ok())
         });
+        host.map(|h| split_host_port(h).0)
+    }
+
+    pub(crate) fn lookup_key(req: &Request) -> Option<std::borrow::Cow<'_, str>> {
+        Self::request_host(req).map(|host| {
+            if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(host.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(host)
+            }
+        })
+    }
+
+    #[inline]
+    fn matches_request(&self, req: &Request) -> bool {
         // Host names are case-insensitive (RFC 9110 section 4.2.3).
-        host.map(|h| split_host_port(h).0.eq_ignore_ascii_case(&self.host))
+        Self::request_host(req)
+            .map(|h| h.eq_ignore_ascii_case(&self.host))
             .unwrap_or(self.fallback)
     }
 }
 
 #[async_trait]
 impl Filter for HostFilter {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     #[inline]
     fn can_filter_for_method_sync(&self) -> bool {
         true

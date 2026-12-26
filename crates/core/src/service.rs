@@ -18,7 +18,8 @@ use crate::http::body::{ReqBody, ResBody};
 use crate::http::request::MatchedPath;
 use crate::http::{Mime, Request, Response, StatusCode, StatusError};
 use crate::routing::{
-    CompiledRouter, CompiledServiceMatch, DetectMatched, FlowCtrl, PathParams, PathState, Router,
+    CompiledServiceMatch, FlowCtrl, PartialRouter, PathParams, PathState, Router,
+    RouterCompilation, RoutingPlan,
 };
 use crate::{ConnCtrl, Depot, async_trait};
 
@@ -203,15 +204,18 @@ impl Service {
         self
     }
 
+    /// Initialize the cached routing plan if necessary and report its coverage.
+    #[must_use]
+    pub fn router_compilation(&self) -> RouterCompilation {
+        self.shared_state().compiled_router.report()
+    }
+
     #[inline]
     fn shared_state(&self) -> Arc<HyperHandlerState> {
         self.compiled_state
             .get_or_init(|| {
-                let compiled_router = CompiledRouter::try_compile(
-                    &self.router,
-                    &self.hoops,
-                    Some(&DEFAULT_STATUS_OK_HANDLER),
-                );
+                let compiled_router =
+                    RoutingPlan::new(&self.router, &self.hoops, &DEFAULT_STATUS_OK_HANDLER);
                 Arc::new(HyperHandlerState {
                     router: self.router.clone(),
                     compiled_router,
@@ -297,7 +301,7 @@ static DEFAULT_STATUS_OK_HANDLER: LazyLock<Arc<dyn Handler>> =
 #[doc(hidden)]
 pub(crate) struct HyperHandlerState {
     pub(crate) router: Arc<Router>,
-    pub(crate) compiled_router: Option<CompiledRouter>,
+    pub(crate) compiled_router: RoutingPlan,
     pub(crate) catcher: Option<Arc<Catcher>>,
     pub(crate) hoops: Arc<[Arc<dyn Handler>]>,
     pub(crate) allowed_media_types: Arc<Vec<Mime>>,
@@ -312,60 +316,58 @@ enum RouteMiss {
 
 impl HyperHandlerState {
     async fn route(&self, req: &mut Request, conn: &ConnCtrl) -> Result<FlowCtrl, RouteMiss> {
-        let (result, mut params) = if let Some(compiled) = &self.compiled_router {
-            let mut path_state =
-                PathState::for_service(req.raw_uri().path(), self.reject_dot_segments)
-                    .ok_or(RouteMiss::InvalidPath)?;
-            let matched = compiled.match_for_service(req.method(), &mut path_state);
-            let params = path_state.params;
-            let result = match matched {
-                CompiledServiceMatch::Matched(leaf) => {
-                    #[cfg(feature = "matched-path")]
-                    {
-                        req.matched_path = if leaf.matched_path.is_empty() {
-                            MatchedPath::Empty
-                        } else {
-                            MatchedPath::Shared(leaf.matched_path.clone())
-                        };
+        let (result, mut params) = match &self.compiled_router {
+            RoutingPlan::Full(compiled) => {
+                let mut path_state =
+                    PathState::for_service(req.raw_uri().path(), self.reject_dot_segments)
+                        .ok_or(RouteMiss::InvalidPath)?;
+                let matched = compiled.match_for_service(req, &mut path_state);
+                let params = path_state.params;
+                let result = match matched {
+                    CompiledServiceMatch::Matched(leaf) => {
+                        #[cfg(feature = "matched-path")]
+                        {
+                            req.matched_path = if leaf.matched_path.is_empty() {
+                                MatchedPath::Empty
+                            } else {
+                                MatchedPath::Shared(leaf.matched_path.clone())
+                            };
+                        }
+                        Ok(FlowCtrl::with_chain(
+                            leaf.service_chain.clone(),
+                            conn.clone(),
+                        ))
                     }
-                    Ok(FlowCtrl::with_chain(
-                        leaf.service_chain.clone(),
-                        conn.clone(),
-                    ))
-                }
-                CompiledServiceMatch::MethodNotAllowed(methods) => {
-                    Err(RouteMiss::MethodNotAllowed(methods))
-                }
-                CompiledServiceMatch::NotFound => Err(RouteMiss::NotFound),
-            };
-            (result, params)
-        } else {
-            // Filters may rewrite the URI. Keep the original path for HEAD and 405 probes.
-            // PathAndQuery::path() would turn an empty URI path into "/".
-            let raw = req.raw_uri();
-            let original = if raw.path().is_empty() {
-                None
-            } else {
-                raw.path_and_query().cloned()
-            };
-            let path = original.as_ref().map_or("", |pq| pq.path());
-            let (matched, params) = self.detect_dynamic(req, path).await?;
-            let result = if let Some(dm) = matched {
-                let mut handlers = Vec::with_capacity(self.hoops.len() + dm.hoops.len() + 2);
-                handlers.extend_from_slice(&self.hoops);
-                handlers.extend(dm.hoops);
-                handlers.push(DEFAULT_STATUS_OK_HANDLER.clone());
-                handlers.push(dm.goal);
-                Ok(FlowCtrl::with_conn(handlers, conn.clone()))
-            } else {
-                let methods = self.router.allowed_methods(req, path).await;
-                if methods.is_empty() {
-                    Err(RouteMiss::NotFound)
+                    CompiledServiceMatch::MethodNotAllowed(methods) => {
+                        Err(RouteMiss::MethodNotAllowed(methods))
+                    }
+                    CompiledServiceMatch::NotFound => Err(RouteMiss::NotFound),
+                };
+                (result, params)
+            }
+            RoutingPlan::Partial(plan) => {
+                // Filters may rewrite the URI. Keep the original path for HEAD and 405 probes.
+                // PathAndQuery::path() would turn an empty URI path into "/".
+                let raw = req.raw_uri();
+                let original = if raw.path().is_empty() {
+                    None
                 } else {
-                    Err(RouteMiss::MethodNotAllowed(methods))
-                }
-            };
-            (result, params)
+                    raw.path_and_query().cloned()
+                };
+                let path = original.as_ref().map_or("", |pq| pq.path());
+                let (matched, params) = self.detect_dynamic(req, path, plan).await?;
+                let result = if let Some(chain) = matched {
+                    Ok(FlowCtrl::with_chain(chain, conn.clone()))
+                } else {
+                    let methods = self.router.allowed_methods(req, path, Some(plan)).await;
+                    if methods.is_empty() {
+                        Err(RouteMiss::NotFound)
+                    } else {
+                        Err(RouteMiss::MethodNotAllowed(methods))
+                    }
+                };
+                (result, params)
+            }
         };
 
         if result.is_ok() || !self.hoops.is_empty() {
@@ -381,13 +383,20 @@ impl HyperHandlerState {
         &self,
         req: &mut Request,
         path: &str,
-    ) -> Result<(Option<DetectMatched>, PathParams), RouteMiss> {
+        plan: &PartialRouter,
+    ) -> Result<(Option<Arc<[Arc<dyn Handler>]>>, PathParams), RouteMiss> {
         let mut path_state =
             PathState::for_service(path, self.reject_dot_segments).ok_or(RouteMiss::InvalidPath)?;
-        let mut matched = self.router.detect(req, &mut path_state).await;
+        let mut matched = self
+            .router
+            .detect_service(req, &mut path_state, plan, false)
+            .await;
         if matched.is_none() && req.method() == Method::HEAD {
             path_state = PathState::from_borrowed_path(path);
-            matched = self.router.detect_head_fallback(req, &mut path_state).await;
+            matched = self
+                .router
+                .detect_service(req, &mut path_state, plan, true)
+                .await;
         }
         #[cfg(feature = "matched-path")]
         if matched.is_some() {
@@ -965,7 +974,13 @@ mod tests {
             let service = Service::new(router)
                 .hoop(observe_invalid)
                 .reject_dot_segments(true);
-            assert_eq!(service.shared_state().compiled_router.is_some(), !dynamic);
+            assert_eq!(
+                matches!(
+                    service.router_compilation(),
+                    crate::routing::RouterCompilation::Full { .. }
+                ),
+                !dynamic
+            );
 
             for (path, expected) in [
                 ("/static", ";;"),
@@ -1026,7 +1041,10 @@ mod tests {
             }))
             .push(Router::with_path("items/{id}").get(inspect));
         let service = Service::new(router);
-        assert!(service.shared_state().compiled_router.is_none());
+        assert!(matches!(
+            service.router_compilation(),
+            crate::routing::RouterCompilation::Partial { .. }
+        ));
         let response = TestClient::head("http://localhost/items/42")
             .send(&service)
             .await;
