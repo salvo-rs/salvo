@@ -21,7 +21,10 @@ use super::{CelledQuota, RateGuard};
 pub struct SlidingGuard {
     cell_start: Instant,
     cell_span: StdDuration,
+    // Store completed cells in the shared ring. Keeping the active cell
+    // inline lets snapshots share history across same-cell increments.
     counts: Arc<Vec<usize>>,
+    active_count: usize,
     head: usize,
     total: usize,
     quota: Option<CelledQuota>,
@@ -42,6 +45,7 @@ impl SlidingGuard {
             cell_span: StdDuration::ZERO,
             counts: Arc::new(Vec::new()),
             head: 0,
+            active_count: 0,
             total: 0,
             quota: None,
         }
@@ -52,7 +56,7 @@ impl SlidingGuard {
         self.cell_span = Self::cell_span(quota);
         self.counts = Arc::new(vec![0; quota.cells]);
         self.head = 0;
-        Arc::make_mut(&mut self.counts)[0] = 1;
+        self.active_count = 1;
         self.total = 1;
     }
 
@@ -90,6 +94,9 @@ impl SlidingGuard {
         // `cell_start` is moved forward by whole cell spans instead of being
         // reset to `now` on every request (which would freeze the window).
         while delta >= self.cell_span {
+            if self.active_count != 0 {
+                Arc::make_mut(&mut self.counts)[self.head] = std::mem::take(&mut self.active_count);
+            }
             delta -= self.cell_span;
             self.head = (self.head + 1) % self.counts.len();
             let evicted = self.counts[self.head];
@@ -102,7 +109,7 @@ impl SlidingGuard {
         if self.total >= quota.limit {
             return false;
         }
-        Arc::make_mut(&mut self.counts)[self.head] += 1;
+        self.active_count += 1;
         self.total += 1;
         true
     }
@@ -173,16 +180,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloned_snapshots_share_buckets_until_the_next_mutation() {
+    async fn cloned_snapshots_share_buckets_until_the_cell_changes() {
         let quota = CelledQuota::per_hour(10_000, 1024);
         let mut guard = SlidingGuard::new();
-        assert!(guard.verify(&quota).await);
+        let start = Instant::now();
+        assert!(guard.verify_at(&quota, start));
         let snapshot = guard.clone();
+        assert!(guard.verify_at(&quota, start));
         assert!(Arc::ptr_eq(&guard.counts, &snapshot.counts));
-        assert!(guard.verify(&quota).await);
         assert_eq!(snapshot.remaining(&quota).await, 9_999);
         assert_eq!(guard.remaining(&quota).await, 9_998);
+
+        assert!(guard.verify_at(&quota, start + guard.cell_span));
         assert!(!Arc::ptr_eq(&guard.counts, &snapshot.counts));
+        assert_eq!(guard.counts[0], 2);
+        assert_eq!(guard.remaining(&quota).await, 9_997);
+        assert_eq!(snapshot.remaining(&quota).await, 9_999);
     }
 
     #[tokio::test]
@@ -268,7 +281,10 @@ mod tests {
         assert!(guard.verify(&quota).await);
         assert!(!guard.verify(&quota).await);
         assert_eq!(guard.counts.len(), 3);
-        assert_eq!(guard.total, guard.counts.iter().sum::<usize>());
+        assert_eq!(
+            guard.total,
+            guard.active_count + guard.counts.iter().sum::<usize>()
+        );
     }
 
     #[tokio::test]
@@ -432,7 +448,10 @@ mod tests {
                 guard.head,
                 guard.counts
             );
-            assert_eq!(guard.total, guard.counts.iter().sum::<usize>());
+            assert_eq!(
+                guard.total,
+                guard.active_count + guard.counts.iter().sum::<usize>()
+            );
         }
     }
 
