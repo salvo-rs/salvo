@@ -707,6 +707,10 @@ where
     // to it. Keep the entire snapshot as a precondition for replay.
     let headers_before = res.headers().clone();
     ctrl.call_next(req, depot, res).await;
+    if ctrl.is_ceased() {
+        // Finish the flight without publishing a response to its waiters.
+        return None;
+    }
     let cached_data = cached_response(res, headers_before, cache_private)?;
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
         tracing::error!(error = ?e, "cache failed");
