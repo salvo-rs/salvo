@@ -387,7 +387,7 @@ fn status_error_html(
         .map(|detail| format!("<pre>{}</pre>", html_escape(detail)))
         .unwrap_or_default();
     let cause = cause
-        .map(|cause| format!("<pre>{}</pre>", html_escape(&format!("{cause:#?}"))))
+        .map(|cause| format!("<pre>{}</pre>", html_escape(cause)))
         .unwrap_or_default();
     format!(
         r#"<!DOCTYPE html>
@@ -484,7 +484,7 @@ fn status_error_plain(
             .map(|detail| format!("\n\ndetail: {detail}"))
             .unwrap_or_default(),
         cause
-            .map(|cause| format!("\n\ncause: {cause:#?}"))
+            .map(|cause| format!("\n\ncause: {cause}"))
             .unwrap_or_default(),
     )
 }
@@ -529,7 +529,7 @@ fn status_error_xml(
 ///
 /// force_cause: always show cause information in error page even in release mode.
 /// debug_cause: only show cause information in error page in debug mode.
-/// never_cause: never show detail information in error page.
+/// never_cause: never show cause information in error page.
 ///
 /// For example:
 ///
@@ -538,8 +538,7 @@ fn status_error_xml(
 /// ```
 /// will always show `detail` and `cause` information in error page even in release mode.
 ///
-/// If `SALVO_STATUS_ERROR` is not set, then `detail` and `cause` will only be
-/// shown in error page in debug mode for security reason.
+/// By default, both `detail` and `cause` are hidden in all build profiles.
 #[doc(hidden)]
 #[inline]
 #[must_use]
@@ -656,6 +655,20 @@ mod tests {
     use super::*;
     use crate::prelude::*;
     use crate::test::{ResponseExt, TestClient};
+
+    #[test]
+    #[cfg(feature = "catcher-html")]
+    fn formatted_cause_keeps_line_breaks_and_escapes_html() {
+        let html = status_error_html(
+            StatusCode::BAD_REQUEST,
+            "error",
+            "",
+            None,
+            Some("first\n<second>"),
+            None,
+        );
+        assert!(html.contains("<pre>first\n&lt;second&gt;</pre>"));
+    }
 
     #[test]
     fn status_error_formats_follow_features() {
