@@ -91,7 +91,7 @@ const BODY_SIZE_BOUNDARIES: &[f64] = &[
 /// use salvo_core::prelude::*;
 /// use salvo_otel::Metrics;
 ///
-/// let router = Router::new().hoop(Metrics::new()).get(handler);
+/// let service = Service::new(Router::new().get(handler)).hoop(Metrics::new());
 /// ```
 #[derive(Debug)]
 pub struct Metrics {

@@ -70,9 +70,10 @@ async fn main() {
     let tracer = init_tracer_provider().tracer("app");
     let router = Router::new()
         .hoop(affix_state::inject(Arc::new(tracer.clone())))
-        .hoop(Metrics::new())
-        .hoop(Tracing::new(tracer))
         .push(Router::with_path("api1").get(index));
+    let service = Service::new(router)
+        .hoop(Metrics::new())
+        .hoop(Tracing::new(tracer));
     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
-    Server::new(acceptor).serve(router).await;
+    Server::new(acceptor).serve(service).await;
 }
