@@ -459,13 +459,12 @@ where
             key,
             fallback_keys,
         } = self;
-        let secure_cookie_policy = if cookie_name.starts_with("__Host-")
-            || cookie_name.starts_with("__Secure-")
-        {
-            SecureCookiePolicy::Always
-        } else {
-            secure_cookie_policy
-        };
+        let secure_cookie_policy =
+            if cookie_name.starts_with("__Host-") || cookie_name.starts_with("__Secure-") {
+                SecureCookiePolicy::Always
+            } else {
+                secure_cookie_policy
+            };
         let signing = match key {
             Some(key) => {
                 let hmac = primed_cookie_hmac(key.signing(), &cookie_name)?;
@@ -1174,11 +1173,16 @@ mod tests {
 
     #[test]
     fn prefixed_cookies_enforce_scope_and_secure() {
-        let builder = || HandlerBuilder::new(MemoryStore::new(), &[42; 64]).cookie_name("__Host-id");
+        let builder =
+            || HandlerBuilder::new(MemoryStore::new(), &[42; 64]).cookie_name("__Host-id");
         assert!(builder().cookie_domain("example.com").build().is_err());
         assert!(builder().cookie_path("/app").build().is_err());
         for name in ["__Host-id", "__Secure-id"] {
-            let handler = builder().cookie_name(name).secure_cookie(false).build().unwrap();
+            let handler = builder()
+                .cookie_name(name)
+                .secure_cookie(false)
+                .build()
+                .unwrap();
             assert_eq!(handler.secure_cookie_policy, SecureCookiePolicy::Always);
         }
     }
