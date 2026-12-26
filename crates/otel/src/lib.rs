@@ -11,6 +11,10 @@
 //! | [`Metrics`] | Collects HTTP server metrics (duration, in-flight requests, body sizes) |
 //! | [`Tracing`] | Adds distributed tracing spans to requests |
 //!
+//! Attach telemetry to `Service` so invalid paths (400), missing routes (404)
+//! and method mismatches (405) are observed too. Router middleware runs
+//! only after a route matches.
+//!
 //! # Metrics Example
 //!
 //! ```ignore
@@ -23,9 +27,7 @@
 //! let provider = SdkMeterProvider::builder().build();
 //! global::set_meter_provider(provider);
 //!
-//! let router = Router::new()
-//!     .hoop(Metrics::new())
-//!     .get(my_handler);
+//! let service = Service::new(Router::new().get(my_handler)).hoop(Metrics::new());
 //! ```
 //!
 //! # Tracing Example
@@ -34,15 +36,14 @@
 //! use salvo_otel::Tracing;
 //! use salvo_core::prelude::*;
 //! use opentelemetry::global;
-//! use opentelemetry_sdk::trace::TracerProvider;
+//! use opentelemetry_sdk::trace::SdkTracerProvider;
 //!
 //! // Initialize OpenTelemetry tracing provider
-//! let provider = TracerProvider::builder().build();
+//! let provider = SdkTracerProvider::builder().build();
 //! global::set_tracer_provider(provider);
 //!
-//! let router = Router::new()
-//!     .hoop(Tracing::new(provider.tracer("my-service")))
-//!     .get(my_handler);
+//! let service = Service::new(Router::new().get(my_handler))
+//!     .hoop(Tracing::new(global::tracer("my-service")));
 //! ```
 //!
 //! Query strings are omitted from traces by default. Use

@@ -118,6 +118,10 @@ salvo = { version = "*", features = ["otel"] }
 
 ## Quick Start
 
+Register telemetry on `Service` to include routing failures (400, 404 and 405).
+Router middleware only runs when a route matches. The example uses the global
+tracer from `opentelemetry`. Add that dependency alongside `salvo`.
+
 ```rust
 use salvo::prelude::*;
 use salvo::otel::{Metrics, Tracing};
@@ -131,13 +135,12 @@ async fn hello() -> &'static str {
 async fn main() {
     // Initialize your OpenTelemetry provider here...
 
-    let router = Router::new()
+    let service = Service::new(Router::new().get(hello))
         .hoop(Metrics::new())
-        .hoop(Tracing::new())
-        .get(hello);
+        .hoop(Tracing::new(opentelemetry::global::tracer("my-service")));
 
     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
-    Server::new(acceptor).serve(router).await;
+    Server::new(acceptor).serve(service).await;
 }
 ```
 

@@ -31,10 +31,10 @@ async fn main() {
     tracing_subscriber::fmt().init();
 
     let tracer = init_tracer_provider().tracer("app");
-    let router = Router::new()
+    let router = Router::new().push(Router::with_path("api2").get(index));
+    let service = Service::new(router)
         .hoop(Metrics::new())
-        .hoop(Tracing::new(tracer))
-        .push(Router::with_path("api2").get(index));
+        .hoop(Tracing::new(tracer));
     let acceptor = TcpListener::new("0.0.0.0:5801").bind().await;
-    Server::new(acceptor).serve(router).await;
+    Server::new(acceptor).serve(service).await;
 }
