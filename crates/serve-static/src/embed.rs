@@ -234,8 +234,7 @@ fn render_embedded_data(
     {
         if let Ok(range_str) = range_header_val.to_str() {
             match HttpRange::parse(range_str, total_data_len) {
-                Ok(ranges) if !ranges.is_empty() => {
-                    // Successfully parsed and satisfiable range(s). We only handle the first one.
+                Ok(ranges) if ranges.len() == 1 => {
                     let first_range = &ranges[0]; // HttpRange ensures start + length <= total_data_len
                     is_partial_content = true;
                     range_to_send = Some((first_range.start, first_range.length));
@@ -268,8 +267,8 @@ fn render_embedded_data(
                     return;
                 }
                 Ok(_) => {
-                    // Parsed, but no valid ranges. Treat as full content.
-                    // is_partial_content remains false.
+                    // Multiple ranges require multipart/byteranges. As in NamedFile,
+                    // ignore the range request and send the full representation.
                 }
             }
         } else {
@@ -562,6 +561,7 @@ mod tests {
         let body = original.take_bytes(None).await.unwrap();
         for (validator, range, expected) in [
             (None, "bytes=1-", StatusCode::PARTIAL_CONTENT),
+            (None, "bytes=0-1,3-4", StatusCode::OK),
             (Some(etag.clone()), "bytes=1-", StatusCode::PARTIAL_CONTENT),
             (Some("\"old\"".into()), "bytes=1-", StatusCode::OK),
             (Some(format!("W/{etag}")), "bytes=1-", StatusCode::OK),
