@@ -137,15 +137,19 @@ impl ParseError {
     pub fn other(error: impl Into<BoxedError>) -> Self {
         Self::Other(error.into())
     }
-}
 
-impl Writer for ParseError {
-    async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
+    pub(crate) fn into_status_error(self) -> StatusError {
         let status = match &self {
             Self::PayloadTooLarge => StatusError::payload_too_large(),
             _ => StatusError::bad_request().brief("parse http data failed"),
         };
-        res.render(status.cause(self));
+        status.cause(self)
+    }
+}
+
+impl Writer for ParseError {
+    async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
+        res.render(self.into_status_error());
     }
 }
 
