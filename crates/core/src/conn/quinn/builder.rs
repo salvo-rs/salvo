@@ -241,6 +241,7 @@ impl Builder {
                         pending::<()>().await;
                     }
                 }, if !shutting_down => {
+                    conn_ctrl.graceful_shutdown();
                     // As in the handler-initiated branch, a handler abort during the GOAWAY
                     // must still tear the connection down immediately.
                     tokio::select! {
@@ -274,17 +275,34 @@ impl Builder {
                             if request.extensions().get::<Protocol>()
                                 == Some(&Protocol::WEB_TRANSPORT) =>
                         {
-                            let processed = tokio::select! {
-                                processed = process_web_transport(
-                                    conn,
-                                    request,
-                                    stream,
-                                    hyper_handler,
-                                    raw_conn.clone(),
-                                ) => processed?,
-                                _ = conn_ctrl.aborted() => {
-                                    raw_conn.close(0u32.into(), b"aborted by handler");
-                                    return Ok(());
+                            // The session owns the HTTP/3 connection until its handler
+                            // returns. Signal it without dropping its in-flight work.
+                            let session = process_web_transport(
+                                conn, request, stream, hyper_handler, raw_conn.clone(),
+                            );
+                            tokio::pin!(session);
+                            let processed = loop {
+                                tokio::select! {
+                                    result = &mut session => break result?,
+                                    _ = raw_conn.closed() => return Ok(()),
+                                    _ = conn_ctrl.aborted() => {
+                                        raw_conn.close(0u32.into(), b"aborted by handler");
+                                        return Ok(());
+                                    }
+                                    _ = async {
+                                        if let Some(token) = &graceful_stop_token {
+                                            token.cancelled().await;
+                                        } else {
+                                            pending::<()>().await;
+                                        }
+                                    }, if !conn_ctrl.is_graceful_shutdown() => {
+                                        conn_ctrl.graceful_shutdown();
+                                    }
+                                    completed = requests.join_next(), if !requests.is_empty() => {
+                                        if let Some(Err(error)) = completed {
+                                            tracing::error!(?error, "HTTP/3 request task failed");
+                                        }
+                                    }
                                 }
                             };
                             if let Some(c) = processed {

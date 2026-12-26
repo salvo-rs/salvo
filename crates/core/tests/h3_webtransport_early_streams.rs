@@ -52,6 +52,7 @@ async fn read_varint(stream: &mut quinn::RecvStream) -> u64 {
 async fn webtransport_accepts_a_bidi_stream_before_connect_finishes() {
     #[handler]
     async fn endpoint(req: &mut Request) -> Result<(), salvo_core::Error> {
+        let ctrl = req.conn_ctrl().unwrap().clone();
         let session = req.web_transport_mut().await?;
         let Some(AcceptedBi::BidiStream(id, mut stream)) = session.incoming().accept_bi().await?
         else {
@@ -63,6 +64,8 @@ async fn webtransport_accepts_a_bidi_stream_before_connect_finishes() {
         assert_eq!(payload, b"ping");
         stream.write_all(b"pong").await?;
         stream.shutdown().await?;
+        ctrl.shutdown_requested().await;
+        assert!(ctrl.is_graceful_shutdown());
         Ok(())
     }
 
@@ -160,11 +163,15 @@ async fn webtransport_accepts_a_bidi_stream_before_connect_finishes() {
             .await
             .unwrap();
         let echoed = receive.read_to_end(16).await.unwrap();
-        connection.close(0u32.into(), b"test complete");
+        // Keep the peer connected. Only the server stop can release the handler.
+        handle.stop_graceful(None);
+        connection.closed().await;
         echoed
     })
     .await;
-    handle.stop_forceful();
+    if result.is_err() {
+        handle.stop_forceful();
+    }
     timeout(DEADLINE, server_task)
         .await
         .unwrap()
