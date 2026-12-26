@@ -1,23 +1,30 @@
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, Range};
+use std::sync::OnceLock;
 
 use indexmap::IndexMap;
 
 use super::split_wild_name;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CapturedPath {
     pub(crate) index: usize,
     pub(crate) ranges: Vec<Range<usize>>,
-    pub(crate) encoded: String,
+    // Wire captures retain their original spelling. Decoded captures can
+    // synthesize it on first use from the immutable wildcard value.
+    pub(crate) encoded: OnceLock<String>,
 }
 
 impl CapturedPath {
-    pub(super) fn push_encoded_segment(encoded: &mut String, segment: &str) {
-        encoded.extend(percent_encoding::utf8_percent_encode(
-            segment,
-            percent_encoding::NON_ALPHANUMERIC,
-        ));
+    fn encode_decoded(path: &str) -> String {
+        // Decoded input uses literal slashes only as segment boundaries.
+        // Keep them while escaping data (including literal percent signs).
+        const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'/');
+        let chunks = percent_encoding::utf8_percent_encode(path, SET);
+        // Size from the encoder itself: every escaped byte expands to three.
+        let mut encoded = String::with_capacity(chunks.clone().map(str::len).sum());
+        encoded.extend(chunks);
+        encoded
     }
 
     fn from_decoded(path: &str) -> Self {
@@ -30,17 +37,10 @@ impl CapturedPath {
                 range
             })
             .collect();
-        let mut encoded = String::with_capacity(path.len());
-        for (index, part) in path.split('/').enumerate() {
-            if index > 0 {
-                encoded.push('/');
-            }
-            Self::push_encoded_segment(&mut encoded, part);
-        }
         Self {
             index: 0,
             ranges,
-            encoded,
+            encoded: OnceLock::new(),
         }
     }
 }
@@ -64,7 +64,7 @@ impl Debug for PathParams {
         f.debug_struct("PathParams")
             .field("inner", &self.inner)
             .field("greedy", &self.greedy)
-            .field("tail_path", &self.tail_path)
+            .field("tail_path", &self.encoded_tail())
             .finish()
     }
 }
@@ -72,7 +72,7 @@ impl PartialEq for PathParams {
     fn eq(&self, other: &Self) -> bool {
         self.greedy == other.greedy
             && self.inner == other.inner
-            && self.tail_path == other.tail_path
+            && self.encoded_tail() == other.encoded_tail()
     }
 }
 impl Eq for PathParams {}
@@ -124,17 +124,27 @@ impl PathParams {
         )
     }
 
+    // Equality and debug output must be independent of whether the caller
+    // already requested the encoded segments.
+    fn encoded_tail(&self) -> Option<&CapturedPath> {
+        let path = self.tail_path.as_ref()?;
+        let value = self.tail()?;
+        path.encoded
+            .get_or_init(|| CapturedPath::encode_decoded(value));
+        Some(path)
+    }
+
     /// Returns the wildcard's encoded segments before parameter decoding.
     ///
     /// Routing may remove dot and empty segments; use the request URI itself for
     /// signature verification. For manually inserted values and captures from
     /// [`PathFilter::capture_decoded`](super::PathFilter::capture_decoded), each
     /// segment is percent-encoded because no original URI is available.
+    /// The synthesized encoding is cached on first use.
     #[must_use]
     pub fn tail_raw_segments(&self) -> Option<impl Iterator<Item = &str>> {
-        self.tail_path
-            .as_ref()
-            .map(|path| path.encoded.split('/').take(path.ranges.len()))
+        let path = self.encoded_tail()?;
+        Some(path.encoded.get()?.split('/').take(path.ranges.len()))
     }
 
     /// Snapshot the current state so it can be rolled back after a failed match attempt.
@@ -252,6 +262,22 @@ impl PathParams {
 #[cfg(test)]
 mod tests {
     use super::PathParams;
+
+    #[test]
+    fn decoded_tail_only_materializes_its_encoding_on_demand() {
+        let params = super::super::PathFilter::try_new("/files/{*+path}")
+            .unwrap()
+            .capture_decoded("/files/main.css/%2F")
+            .unwrap();
+        let cache = &params.tail_path.as_ref().unwrap().encoded;
+        assert_eq!(params.tail_segments().unwrap().len(), 2);
+        assert!(cache.get().is_none());
+        assert_eq!(
+            params.tail_raw_segments().unwrap().next(),
+            Some("main%2Ecss")
+        );
+        assert_eq!(cache.get().unwrap(), "main%2Ecss/%252F");
+    }
 
     #[test]
     fn segment_iterators_support_skipping_and_last() {
