@@ -416,13 +416,14 @@ where
     K: Hash + Eq,
 {
     fn finish(mut self, entry: Option<CachedEntry>) {
-        self.complete(entry);
+        self.complete(FlightOutcome::Finished, entry);
     }
 
-    fn complete(&mut self, entry: Option<CachedEntry>) {
+    fn complete(&mut self, outcome: FlightOutcome, entry: Option<CachedEntry>) {
         if let Some(key) = self.key.take() {
-            self.flight.finish(entry);
+            // A cancelled flight must be gone before its waiters re-enter.
             self.in_flight.remove(&key, &self.flight);
+            self.flight.finish(outcome, entry);
         }
     }
 }
@@ -432,7 +433,7 @@ where
     K: Hash + Eq,
 {
     fn drop(&mut self) {
-        self.complete(None);
+        self.complete(FlightOutcome::Cancelled, None);
     }
 }
 
@@ -442,25 +443,34 @@ struct Flight {
     notify: Notify,
 }
 
+#[derive(Clone, Copy)]
+enum FlightOutcome {
+    Finished,
+    Cancelled,
+}
+
 #[derive(Default)]
 struct FlightState {
-    done: bool,
+    outcome: Option<FlightOutcome>,
     entry: Option<CachedEntry>,
 }
 
 impl Flight {
-    async fn wait(&self) {
+    async fn wait(&self) -> FlightOutcome {
         loop {
             let notified = self.notify.notified();
-            if mutex_lock(&self.state).done {
-                return;
+            if let Some(outcome) = mutex_lock(&self.state).outcome {
+                return outcome;
             }
             notified.await;
         }
     }
 
-    fn finish(&self, entry: Option<CachedEntry>) {
-        *mutex_lock(&self.state) = FlightState { done: true, entry };
+    fn finish(&self, outcome: FlightOutcome, entry: Option<CachedEntry>) {
+        *mutex_lock(&self.state) = FlightState {
+            outcome: Some(outcome),
+            entry,
+        };
         self.notify.notify_waiters();
     }
 
@@ -901,64 +911,52 @@ where
             ctrl.call_next(req, depot, res).await;
             return;
         };
-        let Some(cache) = self
-            .store
-            .load_entry(&key)
-            .await
-            .filter(|entry| entry.matches_outer_headers(res.headers()))
-        else {
-            match self.in_flight.enter(key.clone()) {
-                FlightPermit::Leader(guard) => {
-                    let cached_data = call_next_and_cache(
-                        &self.store,
-                        key,
-                        self.cache_private,
-                        req,
-                        depot,
-                        res,
-                        ctrl,
-                    )
-                    .await;
-                    guard.finish(cached_data);
-                }
+        loop {
+            if let Some(cache) = self
+                .store
+                .load_entry(&key)
+                .await
+                .filter(|entry| entry.matches_outer_headers(res.headers()))
+            {
+                respond_from_cache(res, cache);
+                ctrl.skip_rest();
+                return;
+            }
+            let guard = match self.in_flight.enter(key.clone()) {
+                FlightPermit::Leader(guard) => Some(guard),
                 FlightPermit::Follower(flight) => {
-                    flight.wait().await;
+                    // Retry only on cancellation. A completed but uncacheable
+                    // response must not serialize all subsequent origin calls.
+                    if matches!(flight.wait().await, FlightOutcome::Cancelled) {
+                        continue;
+                    }
                     if let Some(cache) = flight
                         .entry()
                         .filter(|entry| entry.matches_outer_headers(res.headers()))
                     {
                         respond_from_cache(res, cache);
                         ctrl.skip_rest();
-                    } else {
-                        call_next_and_cache(
-                            &self.store,
-                            key,
-                            self.cache_private,
-                            req,
-                            depot,
-                            res,
-                            ctrl,
-                        )
-                        .await;
+                        return;
                     }
+                    None
                 }
-                FlightPermit::Bypass => {
-                    call_next_and_cache(
-                        &self.store,
-                        key,
-                        self.cache_private,
-                        req,
-                        depot,
-                        res,
-                        ctrl,
-                    )
-                    .await;
-                }
+                FlightPermit::Bypass => None,
+            };
+            let cached_data = call_next_and_cache(
+                &self.store,
+                key,
+                self.cache_private,
+                req,
+                depot,
+                res,
+                ctrl,
+            )
+            .await;
+            if let Some(guard) = guard {
+                guard.finish(cached_data);
             }
             return;
-        };
-        respond_from_cache(res, cache);
-        ctrl.skip_rest();
+        }
     }
 }
 
