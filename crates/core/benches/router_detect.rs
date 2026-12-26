@@ -125,6 +125,11 @@ fn decoded_captures(c: &mut Criterion) {
         ("segment", "/files/{name}", "/files/README"),
         ("percent", "/files/{name}", "/files/%2F"),
         ("descendants", "/files/{*+path}", "/files/css/site/main.css"),
+        ("plain", "/files/{*+path}", "/files/css/site/maincss"),
+        ("escaped", "/files/{*+path}", "/files/%2F/a b/猫/"),
+        ("deep", "/files/{*+path}", "/files/a/b/c/d/e/f/g/h/i/j/k/l"),
+        #[cfg(feature = "routing-regex")]
+        ("mixed", "/first{id}world{**rest}", "/first%20world猫"),
         ("optional", "/files/{*?path}", "/files"),
         ("numeric", "/files/{id:num}", "/files/42"),
     ] {
@@ -137,6 +142,28 @@ fn decoded_captures(c: &mut Criterion) {
                         .capture_decoded(black_box(path))
                         .expect("route must match"),
                 )
+            });
+        });
+    }
+    // Isolate matching from callers that also consume the encoded tail.
+    let filter = salvo_core::routing::PathFilter::try_new("/files/{*+path}")
+        .expect("valid wildcard template");
+    for (name, path) in [
+        ("descendants_raw", "/files/css/site/main.css"),
+        ("escaped_raw", "/files/%2F/a b/猫/"),
+    ] {
+        c.bench_function(&format!("decoded/{name}"), |b| {
+            b.iter(|| {
+                let params = filter
+                    .capture_decoded(black_box(path))
+                    .expect("wildcard must match");
+                for segment in params
+                    .tail_raw_segments()
+                    .expect("wildcard must capture a tail")
+                {
+                    black_box(segment);
+                }
+                black_box(params)
             });
         });
     }

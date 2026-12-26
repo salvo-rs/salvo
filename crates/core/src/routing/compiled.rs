@@ -415,10 +415,8 @@ impl CompiledRouter {
             }
             CaptureKind::Tail { depth, name } => {
                 path_state.cursor = (depth, 0);
-                let rest = path_state.all_rest().unwrap_or_default().into_owned();
-                let ok = path_state.capture_tail(name, rest);
+                let ok = path_state.capture_tail(name, |_| true);
                 debug_assert!(ok, "validated catch-all capture must succeed");
-                path_state.cursor = (path_state.parts_len(), 0);
             }
         }
         path_state.once_ended = true;

@@ -555,31 +555,14 @@ impl PathWisp for CombWisp {
             self.wild_regex.as_ref(),
             self.wild_start.as_ref(),
         ) {
-            // Read the remaining path *after* the comb part has been consumed by
-            // `state.forward(len)` above, so the wild capture sees only the tail
-            // (e.g. `.ext` for `/first{id}world{**rest}` vs `first123world.ext`).
-            let wild_path_buf = state.all_rest().unwrap_or_default().into_owned();
-            let wild_path: &str = &wild_path_buf;
-            if wild_start.starts_with("*?") && state.rest_segments_len() > 1 {
+            // The cursor already points past the matched prefix.
+            let name = format!("{wild_start}{wild_name}");
+            if !state.capture_tail(&name, |tail| matches_tail(wild_regex, tail)) {
                 return false;
             }
-            if !wild_path.is_empty() || !wild_start.starts_with("*+") {
-                let cap = wild_regex.captures(wild_path).and_then(|caps| caps.get(0));
-                if let Some(cap) = cap {
-                    let cap = cap.as_str().to_owned();
-                    if !state.capture_tail(&format!("{wild_start}{wild_name}"), cap) {
-                        return false;
-                    }
-                    state.cursor.0 = state.parts_len();
-                    #[cfg(feature = "matched-path")]
-                    push_named_part(&mut state.matched_parts, wild_name);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+            #[cfg(feature = "matched-path")]
+            push_named_part(&mut state.matched_parts, wild_name);
+            true
         } else {
             true
         }
@@ -594,22 +577,12 @@ impl PathWisp for NamedWisp {
     #[inline]
     fn detect(&self, state: &mut PathState<'_>) -> bool {
         if self.0.starts_with('*') {
-            let rest = state.all_rest().unwrap_or_default();
-            if self.0.starts_with("*?") && state.rest_segments_len() > 1 {
+            if !state.capture_tail(&self.0, |_| true) {
                 return false;
             }
-            if !rest.is_empty() || !self.0.starts_with("*+") {
-                let rest = rest.into_owned();
-                if !state.capture_tail(&self.0, rest) {
-                    return false;
-                }
-                state.cursor.0 = state.parts_len();
-                #[cfg(feature = "matched-path")]
-                push_named_part(&mut state.matched_parts, &self.0);
-                true
-            } else {
-                false
-            }
+            #[cfg(feature = "matched-path")]
+            push_named_part(&mut state.matched_parts, &self.0);
+            true
         } else {
             let picked = state.pick();
             if picked.is_none() {
@@ -703,32 +676,23 @@ impl PartialEq for RegexWisp {
     }
 }
 #[cfg(feature = "routing-regex")]
+fn matches_tail(regex: &Regex, tail: &str) -> bool {
+    // A custom expression may be unanchored. A partial match cannot
+    // represent the remaining segments.
+    regex.find(tail).is_some_and(|m| m.len() == tail.len())
+}
+
+#[cfg(feature = "routing-regex")]
 impl PathWisp for RegexWisp {
     #[inline]
     fn detect(&self, state: &mut PathState<'_>) -> bool {
         if self.name.starts_with('*') {
-            let rest = state.all_rest().unwrap_or_default();
-            if self.name.starts_with("*?") && state.rest_segments_len() > 1 {
+            if !state.capture_tail(&self.name, |tail| matches_tail(&self.regex, tail)) {
                 return false;
             }
-            if !rest.is_empty() || !self.name.starts_with("*+") {
-                let cap = self.regex.captures(&rest).and_then(|caps| caps.get(0));
-
-                if let Some(cap) = cap {
-                    let cap = cap.as_str().to_owned();
-                    if !state.capture_tail(&self.name, cap) {
-                        return false;
-                    }
-                    state.cursor.0 = state.parts_len();
-                    #[cfg(feature = "matched-path")]
-                    push_named_part(&mut state.matched_parts, &self.name);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+            #[cfg(feature = "matched-path")]
+            push_named_part(&mut state.matched_parts, &self.name);
+            true
         } else {
             let Some(picked) = state.pick() else {
                 return false;
@@ -1569,6 +1533,79 @@ mod tests {
         assert_eq!(
             state.params.tail_raw_segments().unwrap().next(),
             Some("a%2fb")
+        );
+    }
+
+    #[test]
+    fn decoded_tail_matches_per_segment_encoding_after_normalization() {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+        let filter = PathFilter::try_new("/files/{**rest}").unwrap();
+        for (input, segments) in [
+            ("/files/", &[][..]),
+            (
+                "/files/old/../css//./site/main.css",
+                &["css", "site", "main.css"],
+            ),
+            ("/files/%2f/猫/%/a b/", &["%2f", "猫", "%", "a b", ""]),
+            ("/files/a-b_c.~!/@?=/", &["a-b_c.~!", "@?=", ""]),
+            (
+                "/files/a/b/c/d/e/f/g/h/i",
+                &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+            ),
+        ] {
+            let params = filter.capture_decoded(input).unwrap();
+            let untouched = params.clone();
+            let expected = segments
+                .iter()
+                .map(|s| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(params.tail(), Some(segments.join("/").as_str()), "{input}");
+            assert_eq!(
+                params.tail_segments().unwrap().collect::<Vec<_>>(),
+                segments,
+                "{input}"
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    params.tail_raw_segments().unwrap().collect::<Vec<_>>(),
+                    expected,
+                    "{input}"
+                );
+            }
+            assert_eq!(params, untouched);
+            assert_eq!(format!("{params:?}"), format!("{untouched:?}"));
+        }
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[test]
+    fn partial_wildcard_regex_leaves_cursor_and_captures_untouched() {
+        use super::{PathWisp, RegexWisp};
+
+        let mut state = PathState::from_borrowed_path("/prefix%2fpart/file.txt/");
+        state.forward(6);
+        let before = state.clone();
+        let partial = RegexWisp {
+            name: "**rest".into(),
+            regex: regex::Regex::new("part").unwrap(),
+        };
+        assert!(!partial.detect(&mut state));
+        assert_eq!(state, before);
+        let full = RegexWisp::new("**rest".into(), ".+").unwrap();
+        assert!(full.detect(&mut state));
+        assert!(state.is_ended());
+        assert_eq!(
+            state.params.tail_segments().unwrap().collect::<Vec<_>>(),
+            ["/part", "file.txt", ""]
+        );
+        assert_eq!(
+            state
+                .params
+                .tail_raw_segments()
+                .unwrap()
+                .collect::<Vec<_>>(),
+            ["%2fpart", "file.txt", ""]
         );
     }
 

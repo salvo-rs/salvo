@@ -21,8 +21,8 @@ impl PathPart {
     }
 
     #[inline]
-    fn len(&self, source: &str) -> usize {
-        self.as_str(source).len()
+    fn len(&self) -> usize {
+        self.decoded.as_deref().map_or(self.raw.len(), str::len)
     }
 
     /// Map a decoded byte offset back to the original URI segment.
@@ -232,9 +232,7 @@ impl<'a> PathState<'a> {
             } else {
                 let rest = &self.parts[self.cursor.0 + 1..];
                 let trailing = usize::from(self.end_slash);
-                let cap = picked.len()
-                    + rest.iter().map(|s| s.len(&self.path) + 1).sum::<usize>()
-                    + trailing;
+                let cap = picked.len() + rest.iter().map(|s| s.len() + 1).sum::<usize>() + trailing;
                 let mut buf = String::with_capacity(cap);
                 buf.push_str(picked);
                 for part in rest {
@@ -251,55 +249,65 @@ impl<'a> PathState<'a> {
         }
     }
 
-    pub(crate) fn rest_segments_len(&self) -> usize {
-        self.parts.len().saturating_sub(self.cursor.0)
-    }
-
-    /// Capture before advancing the cursor so a wildcard never loses segment boundaries.
-    pub(crate) fn capture_tail(&mut self, name: &str, value: String) -> bool {
-        let mut ranges = Vec::new();
-        let mut encoded = String::with_capacity(value.len());
-        let mut value_offset = 0;
-        for (index, part) in self.parts.iter().enumerate().skip(self.cursor.0) {
-            let offset = if index == self.cursor.0 {
-                self.cursor.1
-            } else {
-                0
-            };
+    /// Capture the normalized remainder and its segment boundaries together.
+    /// Validate the full tail before committing any captures or advancing.
+    pub(crate) fn capture_tail(&mut self, name: &str, accepts: impl FnOnce(&str) -> bool) -> bool {
+        let Some(parts) = self.parts.get(self.cursor.0..) else {
+            return false;
+        };
+        if self.params.greedy()
+            || (name.starts_with("*?") && parts.len() > 1)
+            || (name.starts_with("*+") && parts.is_empty())
+        {
+            return false;
+        }
+        // A wildcard at the end captures zero segments, including for "/".
+        if parts.is_empty() {
+            if !accepts("") {
+                return false;
+            }
+            self.params
+                .insert_tail_tracked(name, String::new(), CapturedPath::default());
+            return true;
+        }
+        let count = parts.len() + usize::from(self.end_slash);
+        let len = parts.iter().map(PathPart::len).sum::<usize>() + (count - 1);
+        let Some(len) = len.checked_sub(self.cursor.1) else {
+            return false;
+        };
+        let mut value = String::with_capacity(len);
+        let mut ranges = Vec::with_capacity(count);
+        let mut encoded = (!self.input_is_decoded).then(|| String::with_capacity(len));
+        let mut offset = self.cursor.1;
+        for part in parts {
             let Some(segment) = part.as_str(&self.path).get(offset..) else {
                 return false;
             };
             if !ranges.is_empty() {
-                if value.as_bytes().get(value_offset) != Some(&b'/') {
-                    return false;
-                }
-                value_offset += 1;
-                encoded.push('/');
+                value.push('/');
             }
-            if value.get(value_offset..value_offset + segment.len()) != Some(segment) {
-                return false;
-            }
-            ranges.push(value_offset..value_offset + segment.len());
-            value_offset += segment.len();
-            if self.input_is_decoded {
-                // Percent signs in this input are literal segment data.
-                CapturedPath::push_encoded_segment(&mut encoded, segment);
-            } else {
+            let start = value.len();
+            value.push_str(segment);
+            ranges.push(start..value.len());
+            if let Some(encoded) = &mut encoded {
                 let Some(raw) = part.raw_suffix(&self.path, offset) else {
                     return false;
                 };
+                if start > 0 {
+                    encoded.push('/');
+                }
                 encoded.push_str(raw);
             }
+            offset = 0;
         }
-        if self.end_slash && !ranges.is_empty() {
-            if value.as_bytes().get(value_offset) != Some(&b'/') {
-                return false;
+        if self.end_slash {
+            value.push('/');
+            ranges.push(value.len()..value.len());
+            if let Some(encoded) = &mut encoded {
+                encoded.push('/');
             }
-            value_offset += 1;
-            ranges.push(value_offset..value_offset);
-            encoded.push('/');
         }
-        if value_offset != value.len() || self.params.greedy() {
+        if !accepts(&value) {
             return false;
         }
         self.params.insert_tail_tracked(
@@ -308,9 +316,10 @@ impl<'a> PathState<'a> {
             CapturedPath {
                 index: 0,
                 ranges,
-                encoded,
+                encoded: encoded.map(Into::into).unwrap_or_default(),
             },
         );
+        self.cursor = (self.parts.len(), 0);
         true
     }
 
@@ -318,7 +327,7 @@ impl<'a> PathState<'a> {
     pub fn forward(&mut self, steps: usize) {
         let mut steps = steps + self.cursor.1;
         while let Some(part) = self.parts.get(self.cursor.0) {
-            let len = part.len(&self.path);
+            let len = part.len();
             if len > steps {
                 self.cursor.1 = steps;
                 return;
@@ -434,7 +443,7 @@ pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed("/"));
     }
 
-    let cap = parts.iter().map(|part| part.len(path) + 1).sum::<usize>();
+    let cap = parts.iter().map(|part| part.len() + 1).sum::<usize>();
     let mut normalized = String::with_capacity(cap);
     for part in &parts {
         normalized.push('/');
