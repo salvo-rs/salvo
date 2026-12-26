@@ -33,12 +33,32 @@ where
     }
 }
 
+fn default_builder() -> reqwest::ClientBuilder {
+    let builder = InnerClient::builder();
+    // Reqwest's rustls feature already prefers an installed provider and
+    // falls back to AWS-LC locally. Its rustls-no-provider mode needs an
+    // explicit configuration when the application has installed none.
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+            .expect("failed to initialize the platform certificate verifier");
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("no supported TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        return builder.tls_backend_preconfigured(config);
+    }
+    builder
+}
+
 impl Default for ReqwestClient {
     fn default() -> Self {
-        #[cfg(feature = "ring")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         Self::new(
-            InnerClient::builder()
+            default_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("failed to build reqwest client"),
@@ -162,10 +182,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_reqwest_client() {
-        #[cfg(feature = "ring")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         // Ignore environment proxies so even an all-features run stays local.
-        let client = ReqwestClient::new(InnerClient::builder().no_proxy().build().unwrap());
+        let client = ReqwestClient::new(default_builder().no_proxy().build().unwrap());
         struct UpstreamTask(tokio::task::JoinHandle<()>);
         impl Drop for UpstreamTask {
             fn drop(&mut self) {

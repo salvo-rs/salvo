@@ -34,22 +34,17 @@ pub struct HyperClient<C> {
 /// provider explicitly keeps rustls from panicking when feature unification makes both backends
 /// available at once.
 ///
-/// `ring` wins when both features are on. `aws-lc-rs` is what `default` and `preset` select, and
-/// the `salvo` crate pulls this one in by default, so `ring` can only be
-/// there because it was asked for. It also keeps this in step with `ReqwestClient::default`,
-/// which still has to install ring as the process default for `reqwest`'s sake: were the two to
-/// disagree, which provider this function returns would depend on whether a `ReqwestClient` had
-/// been built first.
+/// Prefer AWS-LC when both backends are enabled, as in salvo_core.
 fn default_crypto_provider() -> io::Result<Arc<CryptoProvider>> {
     if let Some(provider) = CryptoProvider::get_default() {
         return Ok(Arc::clone(provider));
     }
 
-    #[cfg(feature = "ring")]
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     {
         Ok(Arc::new(rustls::crypto::ring::default_provider()))
     }
-    #[cfg(all(not(feature = "ring"), feature = "aws-lc-rs"))]
+    #[cfg(feature = "aws-lc-rs")]
     {
         Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
     }

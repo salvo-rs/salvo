@@ -111,6 +111,7 @@ rcgen = { version = "0.14", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rust_decimal = "1"
+rustls-platform-verifier = "0.7"
 rustls = { version = "0.23.46", default-features = false }
 rust-embed = { version = ">= 6, <= 9" }
 saysion = "0.7"
