@@ -2,8 +2,9 @@
 //! Extra middleware and utilities for the Salvo web framework.
 //!
 //! This crate provides a collection of commonly-needed web features as middleware
-//! and utilities that complement Salvo's core functionality. All features are
-//! opt-in through feature flags, allowing you to include only what you need.
+//! and utilities that complement Salvo's core functionality. Direct dependencies
+//! enable the `full` feature by default. Disable default features to select
+//! individual middleware.
 //!
 //! # Quick Start
 //!
@@ -11,14 +12,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! salvo_extra = { version = "0.93", features = ["basic-auth", "websocket"] }
+//! salvo_extra = { version = "2.0.0-rc.3", default-features = false, features = ["basic-auth", "websocket"] }
 //! ```
 //!
 //! Or use the `salvo` umbrella crate which re-exports these features:
 //!
 //! ```toml
 //! [dependencies]
-//! salvo = { version = "0.93", features = ["basic-auth", "websocket"] }
+//! salvo = { version = "2.0.0-rc.3", features = ["basic-auth", "websocket"] }
 //! ```
 //!
 //! # Feature Categories
