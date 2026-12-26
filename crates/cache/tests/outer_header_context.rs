@@ -291,3 +291,38 @@ async fn ceased_responses_are_neither_stored_nor_shared_with_followers() {
     assert_eq!(hit.headers()["x-origin"], "cacheable");
     assert_eq!(store.0.saves.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn cancelled_leader_is_replaced_by_a_single_follower() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let page = GatedPage {
+        calls: calls.clone(),
+        gate: gate.clone(),
+        entered: Arc::new(Notify::new()),
+        overwrite: true,
+    };
+    let store = Store::default();
+    let service = Service::new(Router::new().hoop(Cache::new(store.clone(), key)).get(page));
+    let request = || Box::pin(TestClient::get("http://localhost/").send(&service));
+    let mut leader = request();
+    let mut first = request();
+    let mut second = request();
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(leader);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    gate.add_permits(1);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.headers()["x-label"], "fixed");
+    assert_eq!(b.headers()["x-label"], "fixed");
+    assert_eq!(store.0.saves.load(Ordering::SeqCst), 1);
+}
