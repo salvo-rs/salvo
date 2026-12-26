@@ -80,6 +80,9 @@ Multiple OpenAPI documentation UIs are available:
 
 - **`jiff`** - Support for `jiff` crate types (`Timestamp`, `ZonedDateTime`, `civil::Date`, `civil::Time`, `civil::DateTime`, `Span`, `SignedDuration`)
 
+  - `civil::Time` and `civil::DateTime` serialize without a UTC offset and use plain string schemas.
+    Use `Timestamp` for an instant with the OpenAPI `date-time` format.
+
 - **`decimal`** - Support for `rust_decimal::Decimal` as String (default)
 
 - **`decimal-float`** - Support for `rust_decimal::Decimal` as Number (mutually exclusive with `decimal`)
