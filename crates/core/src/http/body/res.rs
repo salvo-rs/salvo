@@ -119,19 +119,16 @@ impl ResBody {
 
     /// Returns the exact body size when it is known without consuming the body.
     ///
-    /// Streaming, channel, boxed, Hyper, and deferred-error bodies return
-    /// `None`.
+    /// Boxed bodies retain exact size hints, including observed buffered bodies.
+    /// Streams, channels, Hyper bodies and deferred errors return `None`.
     #[inline]
     pub fn size(&self) -> Option<u64> {
         match self {
             Self::None => Some(0),
             Self::Once(bytes) => Some(bytes.len() as u64),
             Self::Chunks(chunks) => Some(chunks.iter().map(|bytes| bytes.len() as u64).sum()),
-            Self::Hyper(_)
-            | Self::Boxed(_)
-            | Self::Stream(_)
-            | Self::Channel { .. }
-            | Self::Error(_) => None,
+            Self::Boxed(body) => body.size_hint().exact(),
+            Self::Hyper(_) | Self::Stream(_) | Self::Channel { .. } | Self::Error(_) => None,
         }
     }
 

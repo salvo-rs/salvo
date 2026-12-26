@@ -243,6 +243,7 @@ mod tests {
     async fn buffered_empty_and_deferred_error_bodies_keep_their_semantics() {
         let (mut body, events) = attach(ResBody::from("hello"));
         assert_eq!(body.size_hint().exact(), Some(5));
+        assert_eq!(body.size(), Some(5));
         assert_eq!(
             body.frame().await.unwrap().unwrap().into_data().unwrap(),
             "hello"
