@@ -34,7 +34,10 @@ impl CertIssuer for LocalIssuer {
 
 #[tokio::test]
 async fn last_server_config_owner_stops_certificate_maintenance() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = salvo_core::conn::rustls::default_crypto_provider()
+        .as_ref()
+        .clone()
+        .install_default();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
