@@ -107,7 +107,7 @@ where
     /// Requests forwarding NTLM or Negotiate credentials receive `400 Bad Request`
     /// because upstream connections are shared across clients.
     pub fn use_hyper_client(upstreams: U) -> Self {
-        Self::new(upstreams, Default::default())
+        Self::new(upstreams, Default::default()).response_timeout(Some(std::time::Duration::from_secs(30)))
     }
 }
 
