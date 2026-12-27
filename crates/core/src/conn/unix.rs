@@ -19,6 +19,10 @@ use crate::fuse::{ArcFusePolicy, FuseInfo, TransProto};
 use crate::http::Version;
 
 /// `UnixListener` is used to create a Unix socket connection listener.
+///
+/// Bind inside a directory controlled by the service. The socket exists
+/// before ownership and permissions can be set, so the parent directory
+/// must restrict access during setup.
 #[cfg(unix)]
 pub struct UnixListener<T> {
     path: T,
@@ -98,34 +102,25 @@ where
     type Acceptor = UnixAcceptor;
 
     async fn try_bind(self) -> crate::Result<Self::Acceptor> {
-        let inner = match (self.permissions, self.owner) {
-            (Some(permissions), Some((uid, gid))) => {
-                let inner = TokioUnixListener::bind(self.path.clone())?;
-                set_permissions(self.path.clone(), permissions)?;
-                chown(self.path.as_ref().as_os_str(), uid, gid).map_err(Error::other)?;
-                inner
+        let path = self.path.as_ref();
+        let inner = TokioUnixListener::bind(path)?;
+        let local_addr = configure_bound_socket(path, || {
+            if let Some(permissions) = self.permissions {
+                set_permissions(path, permissions)?;
             }
-            (Some(permissions), None) => {
-                let inner = TokioUnixListener::bind(self.path.clone())?;
-                set_permissions(self.path, permissions)?;
-                inner
+            if let Some((uid, gid)) = self.owner {
+                chown(path.as_os_str(), uid, gid).map_err(Error::other)?;
             }
-            (None, Some((uid, gid))) => {
-                let inner = TokioUnixListener::bind(self.path.clone())?;
-                chown(self.path.as_ref().as_os_str(), uid, gid).map_err(Error::other)?;
-                inner
+            #[cfg(feature = "socket2")]
+            if let Some(backlog) = self.backlog {
+                let socket = socket2::SockRef::from(&inner);
+                socket.listen(backlog as _)?;
             }
-            (None, None) => TokioUnixListener::bind(self.path)?,
-        };
-
-        #[cfg(feature = "socket2")]
-        if let Some(backlog) = self.backlog {
-            let socket = socket2::SockRef::from(&inner);
-            socket.listen(backlog as _)?;
-        }
+            Ok(inner.local_addr()?)
+        })?;
 
         let holdings = vec![Holding {
-            local_addr: inner.local_addr()?.into(),
+            local_addr: local_addr.into(),
             #[cfg(not(feature = "http2-cleartext"))]
             http_versions: vec![Version::HTTP_11],
             #[cfg(feature = "http2-cleartext")]
@@ -138,6 +133,29 @@ where
             pending: None,
         })
     }
+}
+
+// Only undo a successful bind. Never unlink a path left by a failing bind
+// or one that has already been replaced during configuration.
+fn configure_bound_socket<T>(
+    path: &Path,
+    configure: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<T> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let identity = || {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        metadata
+            .file_type()
+            .is_socket()
+            .then(|| (metadata.dev(), metadata.ino()))
+    };
+    let bound = identity();
+    configure().inspect_err(|_| {
+        if bound.is_some() && bound == identity() {
+            let _ = std::fs::remove_file(path);
+        }
+    })
 }
 
 /// Used to accept a Unix socket connection.
@@ -231,6 +249,27 @@ mod tests {
         let Accepted { mut stream, .. } = acceptor.accept(None).await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 518);
         std::fs::remove_file(sock_file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_socket_configuration_only_removes_the_bound_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failed.sock");
+        let first = TokioUnixListener::bind(&path).unwrap();
+        let failure =
+            || crate::Result::<()>::Err(std::io::Error::other("configuration failed").into());
+        assert!(configure_bound_socket(&path, failure).is_err());
+        assert!(!path.exists());
+        drop(first);
+
+        let _second = TokioUnixListener::bind(&path).unwrap();
+        let result = configure_bound_socket(&path, || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            failure()
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     }
 
     #[tokio::test]
