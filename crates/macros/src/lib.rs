@@ -74,8 +74,23 @@ use shared::*;
 /// ```
 ///
 /// See `salvo_core::handler` for the full handler guide.
+///
+/// This attribute takes no top-level arguments.
+///
+/// ```compile_fail
+/// #[salvo_macros::handler(unexpected)]
+/// async fn index() {}
+/// ```
 #[proc_macro_attribute]
-pub fn handler(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn handler(args: TokenStream, input: TokenStream) -> TokenStream {
+    if !args.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(args),
+            "#[handler] does not accept arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     let item = parse_macro_input!(input as Item);
     match handler::generate(item) {
         Ok(stream) => stream.into(),
