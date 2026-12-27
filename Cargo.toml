@@ -137,6 +137,7 @@ tokio-openssl = "0.6"
 tokio-stream = { version = "0.1", default-features = false }
 tokio-tungstenite = { version = "0.30", default-features = false }
 tokio-util = "0.7"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 tower = { version = "0.5", default-features = false }
 tracing = "0.1"
 tracing-test = "0.2.6"

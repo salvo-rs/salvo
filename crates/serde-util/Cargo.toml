@@ -18,6 +18,7 @@ proc-macro-crate = { workspace = true }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true, features = ["full", "extra-traits", "visit", "visit-mut"] }
+toml_edit = { workspace = true }
 
 [lints]
 workspace = true
