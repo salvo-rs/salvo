@@ -1,3 +1,5 @@
+use std::sync::{Arc, LazyLock};
+
 use futures_util::TryStreamExt;
 use hyper::upgrade::OnUpgrade;
 use reqwest::Client as InnerClient;
@@ -16,6 +18,7 @@ use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
 #[derive(Clone, Debug)]
 pub struct ReqwestClient {
     inner: InnerClient,
+    upgrades: Option<Arc<LazyLock<InnerClient>>>,
 }
 
 impl<U> Proxy<U, ReqwestClient>
@@ -33,8 +36,11 @@ where
     }
 }
 
-fn default_builder() -> reqwest::ClientBuilder {
-    let builder = InnerClient::builder();
+fn default_builder(http1_only: bool) -> reqwest::ClientBuilder {
+    let mut builder = InnerClient::builder();
+    if http1_only {
+        builder = builder.http1_only();
+    }
     // Reqwest's rustls feature already prefers an installed provider and
     // falls back to AWS-LC locally. Its rustls-no-provider mode needs an
     // explicit configuration when the application has installed none.
@@ -49,30 +55,42 @@ fn default_builder() -> reqwest::ClientBuilder {
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
             .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        if !http1_only {
+            config.alpn_protocols.push(b"h2".to_vec());
+        }
+        config.alpn_protocols.push(b"http/1.1".to_vec());
         return builder.tls_backend_preconfigured(config);
     }
     builder
 }
 
+fn default_client(http1_only: bool) -> InnerClient {
+    default_builder(http1_only)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build reqwest client")
+}
+
 impl Default for ReqwestClient {
     fn default() -> Self {
-        Self::new(
-            default_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("failed to build reqwest client"),
-        )
+        Self {
+            inner: default_client(false),
+            upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
+        }
     }
 }
 
 impl ReqwestClient {
     /// Create a new `ReqwestClient` with the given [`reqwest::Client`].
+    /// Configure HTTP/1.1 only for custom clients that forward Upgrade requests.
     /// Its default headers must not supply NTLM or Negotiate credentials, which
     /// Reqwest would add after the proxy has checked the request.
     #[must_use]
     pub fn new(inner: InnerClient) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            upgrades: None,
+        }
     }
 }
 
@@ -88,7 +106,10 @@ impl Client for ReqwestClient {
             return Ok(response);
         }
         let request_upgrade_type = crate::get_upgrade_type(proxied_request.headers());
-        let conn_ctrl = proxied_request.extensions().get::<salvo_core::conn::ConnCtrl>().cloned();
+        let conn_ctrl = proxied_request
+            .extensions()
+            .get::<salvo_core::conn::ConnCtrl>()
+            .cloned();
 
         let proxied_request = proxied_request.map(|body| {
             // Forward only data frames; drop non-data frames (e.g. trailers, which
@@ -99,8 +120,11 @@ impl Client for ReqwestClient {
                 body.try_filter_map(|frame| std::future::ready(Ok(frame.into_data().ok()))),
             )
         });
-        let mut response = self
-            .inner
+        let client = match (&self.upgrades, &request_upgrade_type) {
+            (Some(client), Some(_)) => LazyLock::force(client),
+            _ => &self.inner,
+        };
+        let mut response = client
             .execute(proxied_request.try_into().map_err(Error::other)?)
             .await
             .map_err(Error::other)?;
@@ -113,9 +137,7 @@ impl Client for ReqwestClient {
             None
         };
         let res_headers = std::mem::take(response.headers_mut());
-        let hyper_response = hyper::Response::builder()
-            .status(status)
-            .version(version);
+        let hyper_response = hyper::Response::builder().status(status).version(version);
 
         let mut hyper_response = if status == StatusCode::SWITCHING_PROTOCOLS {
             if crate::upgrade_types_match(
@@ -183,7 +205,7 @@ mod tests {
     #[tokio::test]
     async fn test_reqwest_client() {
         // Ignore environment proxies so even an all-features run stays local.
-        let client = ReqwestClient::new(default_builder().no_proxy().build().unwrap());
+        let client = ReqwestClient::new(default_builder(false).no_proxy().build().unwrap());
         struct UpstreamTask(tokio::task::JoinHandle<()>);
         impl Drop for UpstreamTask {
             fn drop(&mut self) {

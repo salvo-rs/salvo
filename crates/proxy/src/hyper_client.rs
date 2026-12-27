@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use hyper::upgrade::OnUpgrade;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -25,6 +25,8 @@ use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
 #[derive(Clone, Debug)]
 pub struct HyperClient<C> {
     inner: HyperUtilClient<C, ReqBody>,
+    // Keep Upgrade requests out of the pool that can negotiate HTTP/2.
+    upgrades: Option<Arc<LazyLock<HyperUtilClient<C, ReqBody>>>>,
 }
 
 /// Returns the [`CryptoProvider`] used to build the default HTTPS connector.
@@ -50,14 +52,16 @@ fn default_crypto_provider() -> io::Result<Arc<CryptoProvider>> {
     }
     #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
     {
-        Err(io::Error::other("install a rustls CryptoProvider or enable a proxy crypto backend before constructing the default HTTPS client"))
+        Err(io::Error::other(
+            "install a rustls CryptoProvider or enable a proxy crypto backend before constructing the default HTTPS client",
+        ))
     }
 }
 
-fn build_default_https_connector_with(
-    native_roots: impl FnOnce() -> io::Result<HttpsConnector<HttpConnector>>,
-    webpki_roots: impl FnOnce() -> io::Result<HttpsConnector<HttpConnector>>,
-) -> io::Result<HttpsConnector<HttpConnector>> {
+fn build_default_https_connector_with<T>(
+    native_roots: impl FnOnce() -> io::Result<T>,
+    webpki_roots: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     match native_roots() {
         Ok(connector) => Ok(connector),
         Err(error) => {
@@ -70,28 +74,34 @@ fn build_default_https_connector_with(
     }
 }
 
+fn default_client(http1_only: bool) -> HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody> {
+    let builder = build_default_https_connector_with(
+        || {
+            Ok(HttpsConnectorBuilder::new()
+                .with_provider_and_native_roots(default_crypto_provider()?)?
+                .https_or_http())
+        },
+        || {
+            Ok(HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(default_crypto_provider()?)
+                .map_err(io::Error::other)?
+                .https_or_http())
+        },
+    )
+    .expect("failed to build the default https connector for proxy hyper client");
+    let https = if http1_only {
+        builder.enable_http1().build()
+    } else {
+        builder.enable_all_versions().build()
+    };
+    HyperUtilClient::builder(TokioExecutor::new()).build(https)
+}
+
 impl Default for HyperClient<HttpsConnector<HttpConnector>> {
     fn default() -> Self {
-        let https = build_default_https_connector_with(
-            || {
-                Ok(HttpsConnectorBuilder::new()
-                    .with_provider_and_native_roots(default_crypto_provider()?)?
-                    .https_or_http()
-                    .enable_all_versions()
-                    .build())
-            },
-            || {
-                Ok(HttpsConnectorBuilder::new()
-                    .with_provider_and_webpki_roots(default_crypto_provider()?)
-                    .map_err(io::Error::other)?
-                    .https_or_http()
-                    .enable_all_versions()
-                    .build())
-            },
-        )
-        .expect("failed to build the default https connector for proxy hyper client");
         Self {
-            inner: HyperUtilClient::builder(TokioExecutor::new()).build(https),
+            inner: default_client(false),
+            upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
         }
     }
 }
@@ -112,10 +122,14 @@ where
 }
 
 impl<C> HyperClient<C> {
-    /// Create a new `HyperClient` with the given `HyperClient`.
+    /// Use a custom client for all requests. Its connector must support HTTP/1.1
+    /// without negotiating HTTP/2 when proxying Upgrade requests.
     #[must_use]
     pub fn new(inner: HyperUtilClient<C, ReqBody>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            upgrades: None,
+        }
     }
 }
 
@@ -134,10 +148,16 @@ where
             return Ok(response);
         }
         let request_upgrade_type = crate::get_upgrade_type(proxied_request.headers());
-        let conn_ctrl = proxied_request.extensions().get::<salvo_core::conn::ConnCtrl>().cloned();
+        let conn_ctrl = proxied_request
+            .extensions()
+            .get::<salvo_core::conn::ConnCtrl>()
+            .cloned();
 
-        let mut response = self
-            .inner
+        let client = match (&self.upgrades, &request_upgrade_type) {
+            (Some(client), Some(_)) => LazyLock::force(client),
+            _ => &self.inner,
+        };
+        let mut response = client
             .request(proxied_request)
             .await
             .map_err(Error::other)?;
@@ -206,7 +226,8 @@ mod tests {
         )
         .expect("webpki roots fallback should succeed");
 
-        let _client = HyperClient::new(HyperUtilClient::builder(TokioExecutor::new()).build(connector));
+        let _client =
+            HyperClient::new(HyperUtilClient::builder(TokioExecutor::new()).build(connector));
     }
 
     #[tokio::test]
