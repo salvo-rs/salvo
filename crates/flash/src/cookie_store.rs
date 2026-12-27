@@ -7,7 +7,9 @@ use salvo_core::{Depot, Request, Response};
 
 use super::{Flash, FlashHandler, FlashStore};
 
-/// CookieStore is a `FlashStore` implementation that stores the flash messages in a cookie.
+/// Stores flash messages in a signed cookie. The signature covers the cookie
+/// name and the messages. Older cookies without a name binding are ignored.
+/// Signing does not hide the contents from the client.
 #[non_exhaustive]
 pub struct CookieStore {
     /// The cookie max age.
@@ -167,8 +169,9 @@ impl FlashStore for CookieStore {
     async fn load_flash(&self, req: &mut Request, _depot: &mut Depot) -> Option<Flash> {
         match req.cookies().signed(&self.key).get(&self.name) {
             None => None,
-            Some(cookie) => match serde_json::from_str(cookie.value()) {
-                Ok(flash) => Some(flash),
+            Some(cookie) => match serde_json::from_str::<(String, Flash)>(cookie.value()) {
+                Ok((name, flash)) if name == self.name => Some(flash),
+                Ok(_) => None,
                 Err(e) => {
                     tracing::error!(error = ?e, "deserialize flash cookie failed");
                     None
@@ -184,7 +187,7 @@ impl FlashStore for CookieStore {
         flash: Flash,
     ) {
         let secure = self.secure_for_request(req);
-        let value = serde_json::to_string(&flash).unwrap_or_default();
+        let value = serde_json::to_string(&(&self.name, &flash)).unwrap_or_default();
         let cookie = Cookie::build((self.name.clone(), value))
             .max_age(self.max_age)
             .path(self.cookie_path())
@@ -463,6 +466,25 @@ mod tests {
         let cookie = res.cookie(&store.name).unwrap();
         assert_eq!(cookie.max_age(), Some(Duration::seconds(0)));
         assert_eq!(cookie.secure(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn signed_flash_cannot_be_renamed_with_a_shared_key() {
+        let key = Key::generate();
+        let source = CookieStore::new().key(key.clone());
+        let target = CookieStore::new().name("other").key(key);
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        let mut flash = Flash::default();
+        flash.success("saved");
+        source
+            .save_flash(&mut Request::new(), &mut depot, &mut res, flash)
+            .await;
+        let mut cookie = res.cookie(&source.name).unwrap().clone();
+        cookie.set_name(target.name.clone());
+        let mut req = Request::new();
+        req.cookies_mut().add(cookie);
+        assert!(target.load_flash(&mut req, &mut depot).await.is_none());
     }
 
     #[tokio::test]
