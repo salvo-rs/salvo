@@ -6,7 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.4] - 2026-12-27
+
+### Migration from rc.3
+
+- Remove top-level arguments from `#[handler]` and `#[craft]`. These macros
+  now report unexpected arguments at compile time. (#2162)
+- CSRF and JWT form token finders skip multipart bodies by default. Call
+  `allow_multipart(true)` on the finder to read tokens from uploads. Default
+  JWT validation now checks the `nbf` claim when present. (#2169, #2140)
+- Signed flash cookies now include their name in the signature. Older cookies
+  without this binding are ignored. Session and flash cookies enforce cookie
+  prefix requirements. (#2170, #2142)
+- Update direct dependencies alongside Salvo. With `saysion` 0.8.0, propagate
+  errors from `Session::prepare_delete()`. With `certon` 0.8.0, include a
+  wildcard arm when matching `KeyType`. With `salvo-http3` 0.9.0, handle
+  datagrams for other sessions via `ReadDatagramError::Other`.
+- File handling now uses `mime-infer` 6.0.1 and multipart parsing uses
+  `multra` 3.1.0. Repeated disposition parameters such as two `filename`
+  values in one part are rejected.
+
+### Added
+
+- Inspect parsed route segments, capture decoded paths and check how the
+  router was compiled. (#2110, #2111)
+- Defer request ID response headers until after caching, configure the proxy
+  response header timeout and observe WebTransport shutdown. (#2155, #2167, #2165)
+
 ### Fixed
+
+- Discard untrusted forwarding headers, preserve upstream query parameters
+  and use HTTP/1.1 pools for protocol upgrades. (#2133, #2141, #2164)
+- Validate HTTP/3 content lengths and WebTransport targets, bound stream
+  buffering and align the Host header with the request target. (#2127, #2166, #2171)
+- Fix range handling for embedded assets and distinguish content encodings
+  in file entity tags. (#2132, #2147)
+- Correct sliding quota reset times and handle extreme quota periods.
+  (#2156, #2120)
 
 - `salvo-cache` now matches the full set of outer response headers before
   reusing a stored or coalesced response, including headers that a handler
