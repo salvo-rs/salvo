@@ -684,6 +684,33 @@ impl Future for HyperHandlerFuture {
     }
 }
 
+// Routing and URL generation prefer the request-target authority. Keep an
+// explicit Host consistent for middleware that reads the header directly.
+// Do this only on transport ingress, before any application rewrites.
+fn reconcile_host(request: &mut Request) {
+    use http::header::HOST;
+
+    let Some(authority) = request.raw_uri().authority() else {
+        return;
+    };
+    if !request.headers().contains_key(HOST) {
+        return;
+    }
+    // User information must never become part of a Host field.
+    let host = authority.as_str().rsplit('@').next().unwrap_or_default();
+    let mut values = request.headers().get_all(HOST).iter();
+    if values
+        .next()
+        .is_some_and(|v| v.as_bytes() == host.as_bytes())
+        && values.next().is_none()
+    {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(host) {
+        request.headers_mut().insert(HOST, value);
+    }
+}
+
 impl<B> HyperService<HyperRequest<B>> for HyperHandler
 where
     B: Into<ReqBody>,
@@ -699,6 +726,7 @@ where
         // connection scheme, independently of lazy HTTP/1 URI authority resolution.
         let scheme = self.http_scheme.clone();
         let mut request = Request::from_hyper(req, scheme);
+        reconcile_host(&mut request);
         #[cfg(feature = "fix-http1-request-uri")]
         request.defer_http1_uri_fix();
         request.body.set_fuse_config(self.fuse_config);
@@ -714,6 +742,23 @@ mod tests {
     use crate::catcher::Catcher;
     use crate::prelude::*;
     use crate::test::{ResponseExt, TestClient};
+
+    #[test]
+    fn ingress_host_follows_explicit_authority_only() {
+        use http::header::HOST;
+        for (target, expected) in [
+            ("https://example.org:8443/path", "example.org:8443"),
+            ("https://[::1]:8443/path", "[::1]:8443"),
+            ("/relative", "original.example"),
+        ] {
+            let mut req = Request::new();
+            req.set_uri(target.parse().unwrap());
+            req.headers_mut()
+                .insert(HOST, "original.example".parse().unwrap());
+            super::reconcile_host(&mut req);
+            assert_eq!(req.headers()[HOST], expected);
+        }
+    }
 
     #[handler]
     async fn method_probe_goal() -> &'static str {
