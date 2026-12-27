@@ -6,6 +6,7 @@ import subprocess
 
 CASES = [
     "facade", "renamed-facade", "split", "renamed-split", "raw-identifier",
+    "split-dev-facade", "renamed-split-dev-facade", "facade-dev-core",
     "shadow-facade", "shadow-renamed-facade", "shadow-split", "shadow-renamed-split", "mixed-shadow",
 ]
 
@@ -26,7 +27,7 @@ def main():
     for case in CASES:
         if args.case and args.case != case:
             continue
-        base_case = case.removeprefix("shadow-")
+        base_case = case.removeprefix("shadow-").partition("-dev-")[0]
         mixed = case == "mixed-shadow"
         shadowed = case.startswith("shadow-") or mixed
         facade = base_case in ("facade", "renamed-facade", "raw-identifier") or mixed
@@ -42,6 +43,11 @@ def main():
         manifest += f'renamed_craft = {{ package = "salvo-craft", path = {json.dumps(str(root / "crates/craft"))} }}\n'
         manifest += 'serde = { version = "1", features = ["derive"] }\nserde_json = "1"\n'
         manifest += 'tokio = { version = "1", features = ["macros", "rt"] }\n'
+        if case.endswith("-dev-facade"):
+            dev_key = "test-facade" if renamed else "salvo"
+            manifest += f'[dev-dependencies]\n{dev_key} = {{ package = "salvo", path = {json.dumps(str(root / "crates/salvo"))}, default-features = false }}\n'
+        elif case.endswith("-dev-core"):
+            manifest += f'[dev-dependencies]\nsalvo_core = {{ path = {json.dumps(str(root / "crates/core"))}, default-features = false }}\n'
         imports = f'use {framework} as framework;\n' if framework != "framework" else ""
         imports += f'use {framework}::oapi as api;\n' if facade and not mixed else (f'use {api} as api;\n' if api != "api" else "")
         code = source

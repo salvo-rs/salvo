@@ -151,28 +151,58 @@ fn dependency_path(name: &str) -> syn::Path {
     syn::parse_quote!(::#ident)
 }
 
+fn resolved_name(package: &str) -> Option<String> {
+    match crate_name(package).ok()? {
+        FoundCrate::Itself => Some(package.replace('-', "_")),
+        FoundCrate::Name(name) => Some(name),
+    }
+}
+
+// proc-macro-crate also finds dev-dependencies. Only consult the manifest
+// when both paths resolve, using the resolved aliases (including workspace renames).
+fn prefer_core(facade: &str, core: &str) -> Option<bool> {
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let source = std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok()?;
+    let manifest = toml_edit::Document::parse(source).ok()?;
+    let dependency = |section: &str, name: &str| {
+        manifest
+            .get(section)?
+            .as_table_like()?
+            .iter()
+            .find_map(|(key, value)| (key.replace('-', "_") == name).then_some(value))
+    };
+    dependency("dev-dependencies", facade)?;
+    let core = dependency("dependencies", core)?;
+    Some(
+        dependency("dependencies", facade).is_none()
+            && !core
+                .get("optional")
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(false),
+    )
+}
+
 /// Resolve the path to `salvo` or `salvo_core` in the caller's `Cargo.toml`.
 #[must_use]
 pub fn salvo_crate() -> syn::Path {
-    match crate_name("salvo") {
-        Ok(FoundCrate::Itself) => dependency_path("salvo"),
-        Ok(FoundCrate::Name(name)) => dependency_path(&name),
-        Err(_) => match crate_name("salvo_core") {
-            Ok(FoundCrate::Itself) => dependency_path("salvo_core"),
-            Ok(FoundCrate::Name(name)) => dependency_path(&name),
-            Err(_) => dependency_path("salvo"),
-        },
+    match (resolved_name("salvo"), resolved_name("salvo_core")) {
+        (Some(facade), Some(core)) if prefer_core(&facade, &core) == Some(true) => {
+            dependency_path(&core)
+        }
+        (Some(facade), _) => dependency_path(&facade),
+        (None, Some(core)) => dependency_path(&core),
+        (None, None) => dependency_path("salvo"),
     }
 }
 
 /// Resolve the path to `salvo-oapi` (falling back to `salvo` / `salvo_core`).
 #[must_use]
 pub fn oapi_crate() -> syn::Path {
-    match crate_name("salvo-oapi") {
-        Ok(FoundCrate::Itself) => dependency_path("salvo_oapi"),
-        Ok(FoundCrate::Name(name)) => dependency_path(&name),
-        Err(_) => salvo_crate(),
-    }
+    // The facade can provide OpenAPI to tests even if handlers use salvo_core.
+    let name = resolved_name("salvo-oapi")
+        .or_else(|| resolved_name("salvo"))
+        .or_else(|| resolved_name("salvo_core"));
+    dependency_path(name.as_deref().unwrap_or("salvo"))
 }
 
 /// Remove syntactic groups introduced by parentheses or `macro_rules!` type fragments.

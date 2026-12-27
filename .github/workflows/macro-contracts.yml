@@ -9,6 +9,7 @@ on:
       - 'Cargo.toml'
       - 'crates/core/**'
       - 'crates/macros/**'
+      - 'crates/serde-util/**'
       - 'crates/oapi/**'
       - 'crates/oapi-macros/**'
       - 'crates/craft/**'
