@@ -141,10 +141,15 @@ async fn absolute_form_target_does_not_store_another_hosts_representation() {
         .hoop(Cache::new(MokaStore::new(10), RequestIssuer::new()))
         .get(host_page);
     let task = tokio::spawn(server.try_serve(router));
-    for (target, host) in [
-        ("http://one.example/shared", "two.example"),
-        ("/shared", "one.example"),
-        ("http://one.example/shared", "one.example"),
+    // The server resolves conflicting Host fields before the cache or
+    // handler sees the request. Check both authorities again after warming.
+    for (target, host, expected) in [
+        ("http://one.example/shared", "two.example", "one.example"),
+        ("http://two.example/shared", "one.example", "two.example"),
+        ("/shared", "one.example", "one.example"),
+        ("/shared", "two.example", "two.example"),
+        ("http://one.example/shared", "one.example", "one.example"),
+        ("http://two.example/shared", "two.example", "two.example"),
     ] {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
@@ -161,7 +166,7 @@ async fn absolute_form_target_does_not_store_another_hosts_representation() {
             .unwrap();
         let response = String::from_utf8(bytes).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.ends_with(host), "{target} {host}: {response}");
+        assert!(response.ends_with(expected), "{target} {host}: {response}");
     }
     handle.stop_forceful();
     tokio::time::timeout(Duration::from_secs(3), task)
