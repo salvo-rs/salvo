@@ -46,6 +46,35 @@ fn key(_: &mut Request, _: &Depot) -> Option<String> {
 }
 
 #[tokio::test]
+async fn deferred_request_ids_are_fresh_on_cache_hits() {
+    use salvo_extra::request_id::RequestId;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = Service::new(
+        Router::new()
+            .hoop(
+                RequestId::new()
+                    .overwrite(false)
+                    .defer_response_header(true),
+            )
+            .hoop(Cache::new(MokaStore::new(10), key))
+            .get(Page {
+                calls: calls.clone(),
+                remove: false,
+            }),
+    );
+    for id in ["first", "second"] {
+        let response = TestClient::get("http://localhost/")
+            .add_header("x-request-id", id, true)
+            .send(&service)
+            .await;
+        assert_eq!(response.headers()["x-request-id"], id);
+        assert_eq!(response.headers()["x-label"], "fixed");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn appended_headers_require_the_same_ordered_outer_values() {
     #[handler]
     async fn append(res: &mut Response) {
