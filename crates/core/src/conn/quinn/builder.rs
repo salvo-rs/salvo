@@ -74,6 +74,7 @@ impl Builder {
             .enable_extended_connect(true)
             .enable_datagram(true)
             .max_webtransport_sessions(1)
+            .max_buffered_extension_streams(16)
             // h3 0.0.8 can leave aioquic/curl clients waiting for stream end
             // when a GREASE frame is sent just before finishing the response.
             .send_grease(false);
@@ -358,10 +359,17 @@ impl Builder {
 async fn process_web_transport(
     conn: salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>,
     request: hyper::Request<()>,
-    stream: RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
     hyper_handler: crate::service::HyperHandler,
     raw_conn: crate::proto::quinn::Connection,
 ) -> IoResult<Option<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>> {
+    if !valid_webtransport_target(request.uri()) {
+        let code = salvo_http3::error::Code::H3_MESSAGE_ERROR;
+        stream.stop_sending(code);
+        stream.stop_stream(code);
+        return Ok(Some(conn));
+    }
+
     let (parts, _body) = request.into_parts();
     let mut request = hyper::Request::from_parts(parts, ReqBody::None);
     request
@@ -409,6 +417,12 @@ async fn process_web_transport(
     }
 
     Ok(Some(conn))
+}
+
+fn valid_webtransport_target(uri: &http::Uri) -> bool {
+    uri.scheme() == Some(&http::uri::Scheme::HTTPS)
+        && uri.authority().is_some()
+        && uri.path().starts_with('/')
 }
 
 /// A missing length permits streaming. An invalid length is a message error.
@@ -542,6 +556,16 @@ mod tests {
     use futures_util::Stream;
 
     use super::*;
+
+    #[test]
+    fn webtransport_requires_an_absolute_https_target() {
+        for target in ["/chat", "example.org:443", "http://example.org/chat"] {
+            assert!(!valid_webtransport_target(&target.parse().unwrap()));
+        }
+        assert!(valid_webtransport_target(
+            &"https://example.org/chat".parse().unwrap()
+        ));
+    }
 
     #[test]
     fn content_length_distinguishes_missing_from_invalid() {
