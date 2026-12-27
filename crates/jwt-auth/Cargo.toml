@@ -73,6 +73,7 @@ salvo = { path = "../salvo", default-features = false, features = [
     "server",
     "test",
     "_jwt-auth",
+    "multipart",
     "anyhow",
 ] }
 jiff = { workspace = true, features = ["std"] }

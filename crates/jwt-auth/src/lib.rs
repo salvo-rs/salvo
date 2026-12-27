@@ -945,6 +945,24 @@ mod tests {
 
     // ==================== FormFinder Tests ====================
 
+    #[tokio::test]
+    async fn multipart_token_parsing_is_opt_in_and_preserves_the_body() {
+        let mut req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=B", true)
+            .body("--B\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nvalue\r\n--B--\r\n")
+            .build();
+        let finder = FormFinder::new("token");
+        assert!(finder.find_token(&mut req).await.is_none());
+        assert_eq!(
+            finder
+                .allow_multipart(true)
+                .find_token(&mut req)
+                .await
+                .as_deref(),
+            Some("value")
+        );
+    }
+
     #[test]
     fn test_form_finder_new() {
         let finder = FormFinder::new("token");

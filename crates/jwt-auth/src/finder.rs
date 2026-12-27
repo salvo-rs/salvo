@@ -153,7 +153,8 @@ mod tests {
 
 /// Extracts JWT tokens from request form data.
 ///
-/// This finder looks for a token in the request's form data using a specified field name.
+/// Searches URL-encoded forms. For file uploads, prefer a header or opt in with
+/// [`Self::allow_multipart`].
 ///
 /// # Example
 ///
@@ -170,6 +171,7 @@ mod tests {
 #[derive(Eq, PartialEq, Clone, Default, Debug)]
 #[non_exhaustive]
 pub struct FormFinder {
+    allow_multipart: bool,
     /// Methods for token extraction: `None` accepts all methods, including extensions.
     /// `Some(methods)` is an explicit allowlist; `Some(Vec::new())` disables extraction.
     pub allowed_methods: Option<Vec<Method>>,
@@ -182,6 +184,7 @@ impl FormFinder {
     #[inline]
     pub fn new<T: Into<Cow<'static, str>>>(field_name: T) -> Self {
         Self {
+            allow_multipart: false,
             field_name: field_name.into(),
             allowed_methods: None,
         }
@@ -203,11 +206,26 @@ impl FormFinder {
         self.allowed_methods = Some(methods);
         self
     }
+
+    /// Allow multipart parsing, including temporary file creation, before
+    /// token verification. Apply appropriate upload limits before enabling it.
+    #[must_use]
+    pub fn allow_multipart(mut self, allow: bool) -> Self {
+        self.allow_multipart = allow;
+        self
+    }
 }
 #[async_trait]
 impl JwtTokenFinder for FormFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
+        if !self.allow_multipart
+            && req
+                .content_type()
+                .is_some_and(|mime| mime.type_().as_str() == "multipart")
+        {
+            return None;
+        }
         if allows_method(self.allowed_methods.as_deref(), req.method()) {
             non_blank(req.form(&self.field_name).await)
         } else {
