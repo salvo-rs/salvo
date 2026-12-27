@@ -32,9 +32,11 @@ impl CsrfTokenFinder for HeaderFinder {
     }
 }
 
-/// Find token from request form body.
+/// Find a token in URL-encoded forms. For file uploads, prefer a header or opt in with
+/// [`Self::allow_multipart`].
 #[derive(Clone, Debug)]
 pub struct FormFinder {
+    allow_multipart: bool,
     field_name: String,
 }
 impl FormFinder {
@@ -42,14 +44,30 @@ impl FormFinder {
     #[inline]
     pub fn new(field_name: impl Into<String>) -> Self {
         Self {
+            allow_multipart: false,
             field_name: field_name.into(),
         }
+    }
+
+    /// Allow multipart parsing, including temporary file creation, before
+    /// token verification. Apply appropriate upload limits before enabling it.
+    #[must_use]
+    pub fn allow_multipart(mut self, allow: bool) -> Self {
+        self.allow_multipart = allow;
+        self
     }
 }
 #[async_trait]
 impl CsrfTokenFinder for FormFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
+        if !self.allow_multipart
+            && req
+                .content_type()
+                .is_some_and(|mime| mime.type_().as_str() == "multipart")
+        {
+            return None;
+        }
         req.form(&self.field_name).await
     }
 }
@@ -97,6 +115,24 @@ mod tests {
             .build();
         let token = header_finder.find_token(&mut req).await;
         assert_eq!(token, Some("test_token".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn multipart_token_parsing_is_opt_in_and_preserves_the_body() {
+        let mut req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=B", true)
+            .body("--B\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nvalue\r\n--B--\r\n")
+            .build();
+        let finder = FormFinder::new("token");
+        assert!(finder.find_token(&mut req).await.is_none());
+        assert_eq!(
+            finder
+                .allow_multipart(true)
+                .find_token(&mut req)
+                .await
+                .as_deref(),
+            Some("value")
+        );
     }
 
     #[tokio::test]
