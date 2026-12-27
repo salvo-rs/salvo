@@ -410,8 +410,14 @@ pub trait RateGuard: Clone + Send + Sync + 'static {
     /// Returns the remaining quota.
     fn remaining(&self, quota: &Self::Quota) -> impl Future<Output = usize> + Send;
 
-    /// Returns the reset time.
+    /// Unix timestamp when quota next becomes available.
     fn reset(&self, quota: &Self::Quota) -> impl Future<Output = i64> + Send;
+
+    /// Unix timestamp through which stores should keep this guard's state.
+    /// Sliding windows can have newer requests still counted after the first reset.
+    fn retain_until(&self, quota: &Self::Quota) -> impl Future<Output = i64> + Send {
+        self.reset(quota)
+    }
 
     /// Returns the limit.
     fn limit(&self, quota: &Self::Quota) -> impl Future<Output = usize> + Send;

@@ -14,7 +14,7 @@ const DEFAULT_TIME_TO_IDLE: Duration = Duration::from_secs(60 * 60);
 /// A bounded, in-memory store for rate limiter state.
 ///
 /// Guards verified through [`RateStore::verify_guard`] are retained until at
-/// least their reported reset time, even when the idle duration is shorter.
+/// least their reported retention deadline, even when the idle duration is shorter.
 /// Capacity eviction and process restarts can still discard active guards and
 /// restore quota early. Use a persistent shared store for strict quotas across
 /// restarts or multiple server processes.
@@ -99,7 +99,7 @@ where
     /// Create a new `MokaStore` with a maximum number of identifiers and idle eviction.
     ///
     /// The idle duration is extended when necessary to retain guards until their
-    /// reset time. The capacity limit can still evict guards before they reset.
+    /// retention deadline. The capacity limit can still evict guards earlier.
     #[must_use]
     pub fn with_capacity_and_time_to_idle(max_capacity: u64, time_to_idle: Duration) -> Self {
         Self {
@@ -153,11 +153,11 @@ where
                     entry.map_or_else(|| refer.clone(), |entry| entry.into_value().guard);
                 let verified = guard.verify(quota).await;
                 let retain_for = if expires {
-                    // reset() is expressed in whole Unix seconds. Retain through
+                    // retain_until() is expressed in whole Unix seconds. Retain through
                     // that whole second so rounding cannot expire a live window.
                     let now = jiff::Timestamp::now().as_second();
                     let seconds = guard
-                        .reset(quota)
+                        .retain_until(quota)
                         .await
                         .saturating_sub(now)
                         .saturating_add(1)
