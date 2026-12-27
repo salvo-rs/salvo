@@ -183,14 +183,14 @@ impl Handler for Http01Handler {
             // First check our local map.
             let keys = self.keys.read().await;
             if let Some(value) = keys.get(token) {
-                res.render(value);
+                res.render(value.as_bytes());
                 return;
             }
             drop(keys);
 
             // Fall back to certon's global active challenge map.
             if let Some(value) = certon::solvers::get_active_challenge(token) {
-                res.render(value);
+                res.render(value.as_bytes());
                 return;
             }
 
@@ -247,6 +247,10 @@ mod tests {
             .await;
 
         assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
         assert_eq!(response.take_string().await.unwrap(), "key-authorization");
     }
 
