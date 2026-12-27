@@ -275,12 +275,6 @@ impl Builder {
                             if request.extensions().get::<Protocol>()
                                 == Some(&Protocol::WEB_TRANSPORT) =>
                         {
-                            if !valid_webtransport_target(request.uri()) {
-                                let code = salvo_http3::error::Code::H3_MESSAGE_ERROR;
-                                stream.stop_sending(code);
-                                stream.stop_stream(code);
-                                continue;
-                            }
                             let processed = tokio::select! {
                                 processed = process_web_transport(
                                     conn,
@@ -347,10 +341,17 @@ impl Builder {
 async fn process_web_transport(
     conn: salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>,
     request: hyper::Request<()>,
-    stream: RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
     hyper_handler: crate::service::HyperHandler,
     raw_conn: crate::proto::quinn::Connection,
 ) -> IoResult<Option<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>> {
+    if !valid_webtransport_target(request.uri()) {
+        let code = salvo_http3::error::Code::H3_MESSAGE_ERROR;
+        stream.stop_sending(code);
+        stream.stop_stream(code);
+        return Ok(Some(conn));
+    }
+
     let (parts, _body) = request.into_parts();
     let mut request = hyper::Request::from_parts(parts, ReqBody::None);
     request
