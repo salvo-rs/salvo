@@ -172,6 +172,17 @@ impl ConnCtrl {
         }
     }
 
+    /// Wait for this control to signal graceful shutdown or abort.
+    ///
+    /// HTTP/3 forwards server shutdown to this control while a WebTransport
+    /// handler owns the connection. Long-lived handlers can select on this
+    /// future alongside incoming streams and return after cleanup. A graceful
+    /// stop with no deadline still waits for the handler to return.
+    #[cfg(feature = "quinn")]
+    pub async fn shutdown_requested(&self) {
+        self.notified().await;
+    }
+
     /// Returns `true` after graceful shutdown has been requested.
     #[must_use]
     pub fn is_graceful_shutdown(&self) -> bool {
