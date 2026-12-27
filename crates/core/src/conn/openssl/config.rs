@@ -101,6 +101,22 @@ fn alpn_protocols() -> Vec<u8> {
     alpn_protocols.into_iter().flatten().collect()
 }
 
+// OpenSSL's selection borrows both inputs. The callback must return a
+// slice of the client list, so only consider complete protocol entries.
+fn client_protocol<'a>(mut list: &'a [u8], selected: &[u8]) -> Option<&'a [u8]> {
+    while let Some((&length, rest)) = list.split_first() {
+        if length == 0 {
+            return None;
+        }
+        let (protocol, tail) = rest.split_at_checked(usize::from(length))?;
+        if protocol == selected {
+            return Some(protocol);
+        }
+        list = tail;
+    }
+    None
+}
+
 type BuilderModifier = Box<dyn FnMut(&mut SslAcceptorBuilder) + Send + 'static>;
 /// Builder to set the configuration for the Tls server.
 #[non_exhaustive]
@@ -168,15 +184,10 @@ impl OpensslConfig {
         // set ALPN protocols
         let alpn_protocols = self.alpn_protocols.clone();
         builder.set_alpn_protos(&self.alpn_protocols)?;
-        // set uo ALPN selection routine - as select_next_proto
         builder.set_alpn_select_callback(move |_, list| {
             let proto = openssl::ssl::select_next_proto(&alpn_protocols, list)
                 .ok_or(openssl::ssl::AlpnError::NOACK)?;
-            let pos = list
-                .windows(proto.len())
-                .position(|window| window == proto)
-                .expect("selected alpn proto should be present in client protos");
-            Ok(&list[pos..pos + proto.len()])
+            client_protocol(list, proto).ok_or(openssl::ssl::AlpnError::NOACK)
         });
         if let Some(modifier) = &mut self.builder_modifier {
             modifier(&mut builder);
@@ -219,5 +230,20 @@ where
 
     fn into_stream(self) -> Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpn_selection_borrows_a_complete_client_entry() {
+        let list = b"\x04xh2y\x02h2";
+        let selected = client_protocol(list, b"h2").unwrap();
+        assert!(std::ptr::eq(selected, &list[6..]));
+        assert_eq!(client_protocol(b"\x04xh2y", b"h2"), None);
+        assert_eq!(client_protocol(b"\x03h2", b"h2"), None);
+        assert_eq!(client_protocol(b"\x00", b""), None);
     }
 }
