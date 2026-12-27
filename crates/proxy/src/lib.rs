@@ -444,6 +444,7 @@ where
     /// Flag to drop the inbound `Authorization` header before forwarding.
     pub strip_authorization_header_enabled: bool,
     url_path_prefix: Option<String>,
+    response_timeout: Option<std::time::Duration>,
 }
 
 impl<U, C> Debug for Proxy<U, C>
@@ -461,6 +462,7 @@ where
                 "strict_path_normalization_enabled",
                 &self.strict_path_normalization_enabled,
             )
+            .field("response_timeout", &self.response_timeout)
             .field("path_parameters_allowed", &self.path_parameters_allowed)
             .field(
                 "strip_authorization_header_enabled",
@@ -495,6 +497,7 @@ where
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
             url_path_prefix: None,
+            response_timeout: None,
         }
     }
 
@@ -514,7 +517,20 @@ where
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
             url_path_prefix: None,
+            response_timeout: None,
         }
+    }
+
+    /// Limit the time from starting the upstream request until response headers arrive.
+    ///
+    /// This includes connecting and sending the request body. Streaming the response
+    /// and upgraded connections are unaffected. The Hyper and Reqwest convenience
+    /// constructors use 30 seconds. Custom clients keep their own policy by default.
+    /// Pass `None` to disable the proxy deadline for long uploads.
+    #[must_use]
+    pub fn response_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.response_timeout = timeout;
+        self
     }
 
     /// Strips a static route prefix on `/` segment boundaries from the incoming request path
@@ -846,11 +862,19 @@ where
                     res.status_code(StatusCode::BAD_REQUEST);
                     return;
                 }
-                match self
+                let execute = self
                     .client
-                    .execute(proxied_request, req.extensions_mut().remove())
-                    .await
-                {
+                    .execute(proxied_request, req.extensions_mut().remove());
+                let result = if let Some(timeout) = self.response_timeout {
+                    let Ok(result) = tokio::time::timeout(timeout, execute).await else {
+                        res.status_code(StatusCode::GATEWAY_TIMEOUT);
+                        return;
+                    };
+                    result
+                } else {
+                    execute.await
+                };
+                match result {
                     Ok(response) => {
                         let (
                             salvo_core::http::response::Parts {
@@ -2208,6 +2232,29 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert_eq!(getter(&exact_req, &depot), None);
         assert_eq!(getter(&nested_req, &depot).as_deref(), Some("/users/42"));
         assert_eq!(getter(&mismatch_req, &depot), None);
+
+        struct StalledClient;
+        impl Client for StalledClient {
+            type Error = std::io::Error;
+            async fn execute(
+                &self,
+                _req: HyperRequest,
+                _upgraded: Option<OnUpgrade>,
+            ) -> Result<HyperResponse, Self::Error> {
+                std::future::pending().await
+            }
+        }
+        let mut stalled = Response::new();
+        Proxy::new("http://backend.example", StalledClient)
+            .response_timeout(Some(std::time::Duration::ZERO))
+            .handle(
+                &mut Request::default(),
+                &mut Depot::new(),
+                &mut stalled,
+                &mut FlowCtrl::new(vec![]),
+            )
+            .await;
+        assert_eq!(stalled.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
 
         struct TimeoutClient;
         impl Client for TimeoutClient {

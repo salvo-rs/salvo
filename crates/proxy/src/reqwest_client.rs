@@ -29,7 +29,7 @@ where
     /// Requests forwarding NTLM or Negotiate credentials receive `400 Bad Request`
     /// because upstream connections are shared across clients.
     pub fn use_reqwest_client(upstreams: U) -> Self {
-        Self::new(upstreams, ReqwestClient::default())
+        Self::new(upstreams, ReqwestClient::default()).response_timeout(Some(std::time::Duration::from_secs(30)))
     }
 }
 
