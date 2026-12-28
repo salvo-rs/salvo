@@ -272,6 +272,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_value_takes_precedence_over_typed_default() {
+        let mut req = Request::default();
+        let mut depot = Depot::new();
+        depot.insert_typed(1_u32);
+        depot.insert("tenant", 2_u32);
+
+        let tenant = DepotParam::<u32>::extract_with_arg(&mut req, &mut depot, "tenant")
+            .await
+            .unwrap();
+        assert_eq!(*tenant, 2);
+        assert_eq!(*depot.get_typed::<u32>().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn wrong_named_type_without_fallback_reports_the_key_and_expected_type() {
+        let mut req = Request::default();
+        let mut depot = Depot::new();
+        depot.insert("tenant", "private value");
+
+        let error = DepotParam::<u32>::extract_with_arg(&mut req, &mut depot, "tenant")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = error.detail.unwrap();
+        assert!(detail.contains("key `tenant` does not contain `u32`"));
+        assert!(!detail.contains("private value"));
+    }
+
+    #[tokio::test]
     async fn test_missing_required_depot_param_returns_500() {
         #[handler]
         async fn show(state: DepotParam<AppConfig>) -> String {
