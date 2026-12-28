@@ -141,7 +141,9 @@ impl ParseError {
     pub(crate) fn into_status_error(self) -> StatusError {
         let status = match &self {
             Self::PayloadTooLarge => StatusError::payload_too_large(),
-            _ => StatusError::bad_request().brief("parse http data failed"),
+            _ => StatusError::bad_request()
+                .brief("parse http data failed")
+                .detail(self.to_string()),
         };
         status.cause(self)
     }

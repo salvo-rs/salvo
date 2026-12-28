@@ -11,7 +11,7 @@ use crate::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser
 use crate::http::ParseError;
 use crate::http::form::FormData;
 use crate::http::request::{is_form_content_type, is_json_content_type};
-use crate::serde::{CowValue, FlatValue, VecValue};
+use crate::serde::{CowValue, FlatValue, VecValue, deserialize_with_path};
 use crate::{Depot, Request};
 
 /// Helper function to extract a value from Depot and convert it to a `Cow<str>`.
@@ -67,7 +67,7 @@ where
             req.payload().await?;
         }
     }
-    Ok(T::deserialize(RequestDeserializer::new(
+    Ok(deserialize_with_path(RequestDeserializer::new(
         req, depot, metadata,
     )?)?)
 }
