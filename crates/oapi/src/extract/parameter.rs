@@ -1,9 +1,13 @@
 //! Request parameter extractors for the API operation.
 
-pub use salvo_core::extract::{CookieParam, HeaderParam, PathParam, QueryParam};
+pub use salvo_core::extract::{CookieParam, DepotParam, HeaderParam, PathParam, QueryParam};
 
 use crate::endpoint::EndpointArgRegister;
 use crate::{Components, Operation, Parameter, ParameterIn, ToSchema};
+
+impl<T> EndpointArgRegister for DepotParam<T> {
+    fn register(_components: &mut Components, _operation: &mut Operation, _arg: &str) {}
+}
 
 impl<T, const REQUIRED: bool> EndpointArgRegister for CookieParam<T, REQUIRED>
 where
@@ -102,6 +106,10 @@ where
     }
 }
 
+impl<T> EndpointArgRegister for Option<DepotParam<T>> {
+    fn register(_components: &mut Components, _operation: &mut Operation, _arg: &str) {}
+}
+
 #[cfg(test)]
 mod tests {
     use assert_json_diff::assert_json_eq;
@@ -191,5 +199,18 @@ mod tests {
                 "responses": {}
             })
         );
+    }
+
+    #[test]
+    fn test_depot_param_register_is_noop_without_to_schema_bound() {
+        struct NonSchemaState;
+
+        let mut components = Components::new();
+        let mut operation = Operation::new();
+        DepotParam::<NonSchemaState>::register(&mut components, &mut operation, "state");
+        Option::<DepotParam<NonSchemaState>>::register(&mut components, &mut operation, "opt");
+
+        assert!(operation.parameters.is_empty());
+        assert!(components.schemas.is_empty());
     }
 }
