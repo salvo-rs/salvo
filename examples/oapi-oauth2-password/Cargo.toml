@@ -1,0 +1,18 @@
+[package]
+name = "example-oapi-oauth2-password"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jsonwebtoken.workspace = true
+salvo = { workspace = true, features = ["oapi", "jwt-auth"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+salvo = { workspace = true, features = ["oapi", "jwt-auth", "test"] }
+serde_json.workspace = true
