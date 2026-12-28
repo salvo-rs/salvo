@@ -180,6 +180,29 @@ pub(crate) fn generate(input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
+// An unsuffixed integer inside a generic conversion would default to i32.
+fn numeric_bound(expr: Expr) -> TokenStream {
+    match &expr {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(n),
+            ..
+        }) if n.suffix().is_empty() => {
+            if n.base10_digits().starts_with('-') {
+                quote!({ let value: i128 = #expr; value })
+            } else {
+                quote!({ let value: u128 = #expr; value })
+            }
+        }
+        Expr::Unary(neg)
+            if matches!(neg.op, syn::UnOp::Neg(_))
+                && matches!(&*neg.expr, Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) if n.suffix().is_empty()) =>
+        {
+            quote!({ let value: i128 = #expr; value })
+        }
+        _ => quote!(#expr),
+    }
+}
+
 fn build_field_checks(
     salvo: &syn::Path,
     field: &syn::Field,
@@ -193,12 +216,29 @@ fn build_field_checks(
     // take precedence if both are specified.
     for attr in &field.attrs {
         if attr.path().is_ident("salvo")
-            && let Ok(Some(list)) = attribute::find_nested_list(attr, "schema")
-            && let Ok(metas) = list.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)
+            && let Some(list) = attribute::find_nested_list(attr, "schema")?
         {
-            for meta in metas {
-                constraints.apply_meta(meta, false)?;
-            }
+            list.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+                while !input.is_empty() {
+                    // These options take Rust types, which need not be valid expressions.
+                    if input.peek(syn::Ident)
+                        && matches!(
+                            input.fork().parse::<syn::Ident>()?.to_string().as_str(),
+                            "value_type" | "schema_with"
+                        )
+                    {
+                        input.parse::<syn::Ident>()?;
+                        input.parse::<syn::Token![=]>()?;
+                        input.parse::<Type>()?;
+                    } else {
+                        constraints.apply_meta(input.parse()?, false)?;
+                    }
+                    if !input.is_empty() {
+                        input.parse::<Comma>()?;
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
     for attr in &field.attrs {
@@ -261,28 +301,33 @@ fn build_field_checks(
         });
     }
     if let Some(minimum) = constraints.minimum {
+        let minimum = numeric_bound(minimum);
         stmts.push(quote! {
-            #support::check_minimum(#accessor, (#minimum) as f64, #label, #msg, &mut __salvo_errors);
+            #support::check_minimum(#accessor, #support::Number::from(#minimum), #label, #msg, &mut __salvo_errors);
         });
     }
     if let Some(maximum) = constraints.maximum {
+        let maximum = numeric_bound(maximum);
         stmts.push(quote! {
-            #support::check_maximum(#accessor, (#maximum) as f64, #label, #msg, &mut __salvo_errors);
+            #support::check_maximum(#accessor, #support::Number::from(#maximum), #label, #msg, &mut __salvo_errors);
         });
     }
     if let Some(ex_min) = constraints.exclusive_minimum {
+        let ex_min = numeric_bound(ex_min);
         stmts.push(quote! {
-            #support::check_exclusive_minimum(#accessor, (#ex_min) as f64, #label, #msg, &mut __salvo_errors);
+            #support::check_exclusive_minimum(#accessor, #support::Number::from(#ex_min), #label, #msg, &mut __salvo_errors);
         });
     }
     if let Some(ex_max) = constraints.exclusive_maximum {
+        let ex_max = numeric_bound(ex_max);
         stmts.push(quote! {
-            #support::check_exclusive_maximum(#accessor, (#ex_max) as f64, #label, #msg, &mut __salvo_errors);
+            #support::check_exclusive_maximum(#accessor, #support::Number::from(#ex_max), #label, #msg, &mut __salvo_errors);
         });
     }
     if let Some(mult) = constraints.multiple_of {
+        let mult = numeric_bound(mult);
         stmts.push(quote! {
-            #support::check_multiple_of(#accessor, (#mult) as f64, #label, #msg, &mut __salvo_errors);
+            #support::check_multiple_of(#accessor, #support::Number::from(#mult), #label, #msg, &mut __salvo_errors);
         });
     }
     if let Some(pattern) = constraints.pattern {

@@ -661,33 +661,109 @@ pub mod __macro_support {
         }
     }
 
-    /// Converts numeric fields to `f64` for OpenAPI numeric constraint checks.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Number {
+        Signed(i128),
+        Unsigned(u128),
+        Float(f64),
+    }
+
+    impl Display for Number {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Signed(n) => Display::fmt(n, f),
+                Self::Unsigned(n) => Display::fmt(n, f),
+                Self::Float(n) => Display::fmt(n, f),
+            }
+        }
+    }
+
+    impl Number {
+        // Sign and magnitude cover both i128::MIN and u128::MAX without narrowing.
+        fn integer(self) -> Option<(bool, u128)> {
+            match self {
+                Self::Signed(n) => Some((n < 0, n.unsigned_abs())),
+                Self::Unsigned(n) => Some((false, n)),
+                Self::Float(n) if n.fract() == 0.0 && n.abs() < 2.0_f64.powi(128) => {
+                    Some((n < 0.0, n.abs() as u128))
+                }
+                Self::Float(_) => None,
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        fn float(self) -> f64 {
+            match self {
+                Self::Signed(n) => n as f64,
+                Self::Unsigned(n) => n as f64,
+                Self::Float(n) => n,
+            }
+        }
+
+        fn compare(self, bound: Self) -> Option<std::cmp::Ordering> {
+            use std::cmp::Ordering;
+            match (self.integer(), bound.integer()) {
+                (Some((false, a)), Some((false, b))) => Some(a.cmp(&b)),
+                (Some((true, a)), Some((true, b))) => Some(b.cmp(&a)),
+                (Some((true, _)), Some(_)) => Some(Ordering::Less),
+                (Some(_), Some((true, _))) => Some(Ordering::Greater),
+                (Some(_), None) if bound.float().abs() >= 2.0_f64.powi(128) => {
+                    0.0_f64.partial_cmp(&bound.float())
+                }
+                (None, Some(_)) if self.float().abs() >= 2.0_f64.powi(128) => {
+                    self.float().partial_cmp(&0.0)
+                }
+                _ => self.float().partial_cmp(&bound.float()),
+            }
+        }
+
+        fn is_multiple_of(self, factor: Self) -> bool {
+            if let (Some((_, n)), Some((negative, divisor))) = (self.integer(), factor.integer()) {
+                return !negative && divisor != 0 && n.is_multiple_of(divisor);
+            }
+            let value = self.float();
+            let divisor = factor.float();
+            if !value.is_finite() || !divisor.is_finite() || divisor <= 0.0 {
+                return false;
+            }
+            let quotient = value / divisor;
+            let nearest = quotient.round();
+            if nearest == 0.0 {
+                return value == 0.0;
+            }
+            quotient.is_finite() && (quotient - nearest).abs() <= f64::EPSILON * quotient.abs()
+        }
+    }
+
     pub trait ValidateNumber {
-        fn as_f64(&self) -> Option<f64>;
+        fn number(&self) -> Option<Number>;
     }
 
     macro_rules! impl_validate_number {
-        ($($ty:ty),* $(,)?) => {
+        ($variant:ident, $repr:ty, $($ty:ty),* $(,)?) => {
             $(
+                impl From<$ty> for Number {
+                    fn from(value: $ty) -> Self {
+                        Self::$variant(value as $repr)
+                    }
+                }
+
                 impl ValidateNumber for $ty {
-                    #[inline]
-                    #[allow(clippy::cast_precision_loss)]
-                    fn as_f64(&self) -> Option<f64> {
-                        Some(*self as f64)
+                    fn number(&self) -> Option<Number> {
+                        Some(Number::from(*self))
                     }
                 }
             )*
         };
     }
 
-    impl_validate_number!(
-        i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
-    );
+    impl_validate_number!(Signed, i128, i8, i16, i32, i64, i128, isize);
+    impl_validate_number!(Unsigned, u128, u8, u16, u32, u64, u128, usize);
+    impl_validate_number!(Float, f64, f32, f64);
 
     impl<T: ValidateNumber> ValidateNumber for Option<T> {
-        #[inline]
-        fn as_f64(&self) -> Option<f64> {
-            self.as_ref().and_then(ValidateNumber::as_f64)
+        fn number(&self) -> Option<Number> {
+            self.as_ref().and_then(ValidateNumber::number)
         }
     }
 
@@ -853,13 +929,13 @@ pub mod __macro_support {
 
     pub fn check_minimum<T: ValidateNumber>(
         value: &T,
-        min: f64,
+        min: Number,
         field: &'static str,
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        if let Some(num) = value.as_f64()
-            && (num.is_nan() || num < min)
+        if let Some(num) = value.number()
+            && !num.compare(min).is_some_and(std::cmp::Ordering::is_ge)
         {
             let msg = custom_msg.map_or_else(
                 || Cow::Owned(format!("must be greater than or equal to {min}")),
@@ -871,13 +947,13 @@ pub mod __macro_support {
 
     pub fn check_maximum<T: ValidateNumber>(
         value: &T,
-        max: f64,
+        max: Number,
         field: &'static str,
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        if let Some(num) = value.as_f64()
-            && (num.is_nan() || num > max)
+        if let Some(num) = value.number()
+            && !num.compare(max).is_some_and(std::cmp::Ordering::is_le)
         {
             let msg = custom_msg.map_or_else(
                 || Cow::Owned(format!("must be less than or equal to {max}")),
@@ -889,13 +965,13 @@ pub mod __macro_support {
 
     pub fn check_exclusive_minimum<T: ValidateNumber>(
         value: &T,
-        min: f64,
+        min: Number,
         field: &'static str,
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        if let Some(num) = value.as_f64()
-            && (num.is_nan() || num <= min)
+        if let Some(num) = value.number()
+            && !num.compare(min).is_some_and(std::cmp::Ordering::is_gt)
         {
             let msg = custom_msg.map_or_else(
                 || Cow::Owned(format!("must be strictly greater than {min}")),
@@ -907,13 +983,13 @@ pub mod __macro_support {
 
     pub fn check_exclusive_maximum<T: ValidateNumber>(
         value: &T,
-        max: f64,
+        max: Number,
         field: &'static str,
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        if let Some(num) = value.as_f64()
-            && (num.is_nan() || num >= max)
+        if let Some(num) = value.number()
+            && !num.compare(max).is_some_and(std::cmp::Ordering::is_lt)
         {
             let msg = custom_msg.map_or_else(
                 || Cow::Owned(format!("must be strictly less than {max}")),
@@ -925,23 +1001,19 @@ pub mod __macro_support {
 
     pub fn check_multiple_of<T: ValidateNumber>(
         value: &T,
-        factor: f64,
+        factor: Number,
         field: &'static str,
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        if let Some(num) = value.as_f64() {
-            let valid = factor > 0.0 && {
-                let quotient = num / factor;
-                (quotient - quotient.round()).abs() <= 1e-9
-            };
-            if !valid {
-                let msg = custom_msg.map_or_else(
-                    || Cow::Owned(format!("must be a multiple of {factor}")),
-                    Cow::Borrowed,
-                );
-                errors.add_field(field, msg);
-            }
+        if let Some(num) = value.number()
+            && !num.is_multiple_of(factor)
+        {
+            let msg = custom_msg.map_or_else(
+                || Cow::Owned(format!("must be a multiple of {factor}")),
+                Cow::Borrowed,
+            );
+            errors.add_field(field, msg);
         }
     }
 

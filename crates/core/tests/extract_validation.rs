@@ -166,7 +166,7 @@ fn patterns_reject_invalid_input_on_first_use_and_cache_hits() {
             name: Some(name.to_owned()),
         }
         .validate()
-        .unwrap_err();
+        .expect_err("pattern mismatch");
         assert_eq!(err.fields()["name"], ["invalid tag"]);
     }
     assert!(
@@ -176,6 +176,52 @@ fn patterns_reject_invalid_input_on_first_use_and_cache_hits() {
         .validate()
         .is_ok()
     );
+}
+
+#[test]
+fn generic_schema_options_do_not_hide_constraints() {
+    #[derive(Validate)]
+    struct Input {
+        #[salvo(schema(value_type = Vec<String>, min_items = 1))]
+        tags: Vec<String>,
+    }
+    assert!(Input { tags: vec![] }.validate().is_err());
+}
+
+#[test]
+fn numeric_rules_keep_exact_integer_boundaries_and_reject_tiny_nonmultiples() {
+    #[derive(Validate)]
+    struct Input {
+        #[salvo(schema(maximum = 9007199254740992))]
+        max: u64,
+        #[salvo(validate(exclusive_minimum = 9007199254740992))]
+        above: u64,
+        #[salvo(validate(minimum = -9007199254740992))]
+        min: i64,
+        #[salvo(schema(multiple_of = 10000000000))]
+        count: u64,
+        #[salvo(validate(multiple_of = 0.1))]
+        ratio: f64,
+    }
+    let mut input = Input {
+        max: 9_007_199_254_740_992,
+        above: 9_007_199_254_740_993,
+        min: -9_007_199_254_740_992,
+        count: 10_000_000_000,
+        ratio: 0.3,
+    };
+    input
+        .validate()
+        .expect("adjacent integers and decimal multiple");
+    input.max += 1;
+    input.above -= 1;
+    input.min -= 1;
+    input.count = 1;
+    input.ratio = 1e-12;
+    let errors = input.validate().expect_err("invalid bounds and multiples");
+    for field in ["max", "above", "min", "count", "ratio"] {
+        assert!(errors.fields().contains_key(field), "{errors}");
+    }
 }
 
 #[test]
@@ -200,14 +246,14 @@ fn validates_optional_nested_data_and_collection_boundaries() {
         ids: vec![1, 2],
         weight: None,
     };
-    settings.validate().unwrap();
+    settings.validate().expect("valid collection sizes");
     settings.tag = Some(TagItem {
         label: "猫".to_owned(),
     });
     settings.labels.clear();
     settings.ids.clear();
     settings.weight = Some(0.0);
-    let errors = settings.validate().unwrap_err();
+    let errors = settings.validate().expect_err("lower bounds");
     for field in ["tag.label", "labels", "ids", "weight"] {
         assert!(errors.fields().contains_key(field), "{errors}");
     }
@@ -218,7 +264,7 @@ fn validates_optional_nested_data_and_collection_boundaries() {
     settings.labels = ["a", "b", "c"].map(|s| (s.to_owned(), true)).into();
     settings.ids = vec![1, 2, 3];
     settings.weight = Some(10.0);
-    let errors = settings.validate().unwrap_err();
+    let errors = settings.validate().expect_err("upper bounds");
     assert!(!errors.fields().contains_key("tag.label"));
     for field in ["labels", "ids", "weight"] {
         assert!(errors.fields().contains_key(field), "{errors}");
@@ -238,7 +284,7 @@ async fn optional_extractor_still_rejects_a_present_invalid_value() {
             .send(&service)
             .await;
         assert_eq!(res.status_code, Some(StatusCode::OK));
-        assert_eq!(res.take_string().await.unwrap(), expected);
+        assert_eq!(res.take_string().await.expect("filter result"), expected);
     }
     let res = TestClient::get("http://localhost/?limit=0")
         .send(&service)
