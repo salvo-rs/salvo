@@ -62,6 +62,51 @@ Multiple OpenAPI documentation UIs are available:
 | RapiDoc | `rapidoc` | Customizable API documentation |
 | ReDoc | `redoc` | Clean, responsive documentation |
 
+# Authentication & Swagger UI (`OAuth2` / Bearer JWT)
+
+Middleware authentication (such as `salvo::jwt_auth::JwtAuth`) and OpenAPI security metadata are
+configured explicitly so your runtime protection and generated Swagger UI "Authorize" dialog stay
+aligned:
+
+1. **Register a security scheme** on [`OpenApi`] via [`OpenApi::add_security_scheme`] (for example,
+   [`SecurityScheme::OAuth2`](security::SecurityScheme::OAuth2) with
+   [`Flow::Password`](security::Flow::Password) or
+   [`SecurityScheme::Http`](security::SecurityScheme::Http) Bearer JWT).
+2. **Attach security requirements** either across an entire middleware-protected router subtree
+   with [`RouterExt::oapi_security`] or on individual operations with
+   `#[endpoint(security(("scheme_name" = ["scope"])))]`.
+3. **Configure Swagger UI OAuth defaults** (optional) with
+   [`SwaggerUi::oauth`](swagger_ui::SwaggerUi::oauth).
+
+```ignore
+use salvo::oapi::security::{Flow, OAuth2, Password, Scopes, SecurityScheme};
+use salvo::oapi::swagger_ui::oauth;
+use salvo::oapi::{RouterExt as _, SecurityRequirement};
+use salvo::prelude::*;
+
+let protected_api = Router::with_path("api")
+    .hoop(jwt_auth)
+    .oapi_security(SecurityRequirement::new("oauth2_password", ["profile:read"]))
+    .push(Router::with_path("me").get(current_user));
+
+let router = Router::new()
+    .push(Router::with_path("oauth/token").post(issue_token))
+    .push(protected_api);
+
+let doc = OpenApi::new("My API", "1.0.0")
+    .add_security_scheme(
+        "oauth2_password",
+        SecurityScheme::OAuth2(OAuth2::new([Flow::Password(Password::new(
+            "/oauth/token",
+            Scopes::from_iter([("profile:read", "Read user profile")]),
+        ))])),
+    )
+    .merge_router(&router);
+
+let swagger = SwaggerUi::new("/api-doc/openapi.json")
+    .oauth(oauth::Config::new().client_id("my-client"));
+```
+
 # Crate Features
 
 - **`preset`** - Recommended batteries-included feature bundle (all UIs, YAML, `rfc9457`, `anyhow`, `jiff`, `uuid`, `ulid`, `url`, `decimal`, `smallvec`, `indexmap`, `compact_str`, `non-strict-integers`)
@@ -103,6 +148,7 @@ Browse the [examples directory](https://github.com/salvo-rs/salvo/tree/master/ex
 for comprehensive examples including:
 
 - `oapi-hello` - Basic OpenAPI setup
+- `oapi-oauth2-password` - OAuth2 Password Bearer + `JwtAuth` middleware integrated with Swagger UI
 - `oapi-todos` - CRUD API with documentation
 - `oapi-upload` - File upload documentation
 
