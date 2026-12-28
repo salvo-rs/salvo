@@ -57,7 +57,8 @@ fn record_path_if_unset(captured: &mut Option<String>, node: Option<&PathNode<'_
 /// Deserializes `T` from `de`, annotating any deserialization error with the
 /// dotted/indexed field path (such as ``field `user.items[1].id`: ...``) where failure occurred.
 ///
-/// On successful deserialization, path tracking uses only stack frames without heap allocation.
+/// Path nodes live on the stack. Keys that cannot be borrowed from the input
+/// (such as escaped JSON strings) use a reusable buffer per map.
 pub(crate) fn deserialize_with_path<'de, D, T>(de: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -982,12 +983,39 @@ where
     where
         V: Visitor<'de>,
     {
-        self.de.deserialize_enum(name, variants, visitor)
+        self.de.deserialize_enum(
+            name,
+            variants,
+            KeyCaptureVisitor {
+                visitor,
+                borrowed_key: self.borrowed_key,
+                owned_key: self.owned_key,
+                has_owned_key: self.has_owned_key,
+            },
+        )
     }
 
     #[inline]
     fn is_human_readable(&self) -> bool {
         self.de.is_human_readable()
+    }
+}
+
+// An enum map key is decoded through its variant seed, not visit_str on the key itself.
+impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for KeyCaptureDeserializer<'_, 'de, A> {
+    type Error = A::Error;
+    type Variant = A::Variant;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        self.de.variant_seed(KeyCaptureSeed {
+            seed,
+            borrowed_key: self.borrowed_key,
+            owned_key: self.owned_key,
+            has_owned_key: self.has_owned_key,
+        })
     }
 }
 
@@ -1056,6 +1084,25 @@ where
             self.set_owned(s);
         }
         self.visitor.visit_byte_buf(v)
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        self.visitor.visit_enum(KeyCaptureDeserializer {
+            de: data,
+            borrowed_key: self.borrowed_key,
+            owned_key: self.owned_key,
+            has_owned_key: self.has_owned_key,
+        })
+    }
+
+    fn visit_u128<E: DeError>(mut self, v: u128) -> Result<Self::Value, E> {
+        self.set_owned(v);
+        self.visitor.visit_u128(v)
+    }
+
+    fn visit_i128<E: DeError>(mut self, v: i128) -> Result<Self::Value, E> {
+        self.set_owned(v);
+        self.visitor.visit_i128(v)
     }
 
     #[inline]
@@ -1168,6 +1215,58 @@ mod tests {
             err.to_string().contains("field `items[1].quantity`:"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn preserves_enum_and_large_integer_map_keys() {
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+        enum Key {
+            Primary,
+        }
+
+        let map = from_json_slice_with_path::<BTreeMap<Key, u8>>(br#"{"Primary":3}"#).unwrap();
+        assert_eq!(map[&Key::Primary], 3);
+        let err =
+            from_json_slice_with_path::<BTreeMap<Key, u8>>(br#"{"Primary":false}"#).unwrap_err();
+        assert!(err.to_string().contains("field `Primary`"), "{err}");
+        let map = from_json_slice_with_path::<BTreeMap<u128, u8>>(br#"{"18446744073709551616":7}"#)
+            .unwrap();
+        assert_eq!(map[&(1_u128 << 64)], 7);
+        let err =
+            from_json_slice_with_path::<BTreeMap<i128, u8>>(br#"{"-18446744073709551616":false}"#)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("field `-18446744073709551616`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn tracks_variant_payloads_and_escaped_keys() {
+        #[allow(dead_code)]
+        #[derive(Debug, Deserialize)]
+        enum Change {
+            Add(OrderItem),
+            Move(u32, u32),
+            Update { quantity: Option<u32> },
+        }
+
+        for (json, path) in [
+            (r#"[{"Add":{"quantity":false}}]"#, "[0].Add.quantity"),
+            (r#"[{"Move":[1,false]}]"#, "[0].Move[1]"),
+            (
+                r#"[{"Upda\u0074e":{"quanti\u0074y":false}}]"#,
+                "[0].Update.quantity",
+            ),
+        ] {
+            let err = from_json_slice_with_path::<Vec<Change>>(json.as_bytes()).unwrap_err();
+            assert!(
+                err.to_string().starts_with(&format!("field `{path}`:")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
