@@ -64,15 +64,24 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
+    deserialize_tracked(de, attach_field_path)
+}
+
+fn deserialize_tracked<'de, D, T>(
+    de: D,
+    map_error: impl FnOnce(D::Error, Option<&str>) -> D::Error,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     let mut captured_path = None;
-    match T::deserialize(TrackedDeserializer {
+    T::deserialize(TrackedDeserializer {
         de,
         parent: None,
         captured_path: &mut captured_path,
-    }) {
-        Ok(value) => Ok(value),
-        Err(err) => Err(attach_field_path(err, captured_path.as_deref())),
-    }
+    })
+    .map_err(|err| map_error(err, captured_path.as_deref()))
 }
 
 fn attach_field_path<E: DeError>(err: E, path: Option<&str>) -> E {
@@ -81,7 +90,7 @@ fn attach_field_path<E: DeError>(err: E, path: Option<&str>) -> E {
     {
         let msg = err.to_string();
         if msg.starts_with("field `") {
-            E::custom(msg)
+            err
         } else {
             E::custom(format!("field `{path}`: {msg}"))
         }
@@ -1034,6 +1043,18 @@ impl<'a, 'de, V> KeyCaptureVisitor<'a, 'de, V> {
     }
 }
 
+macro_rules! capture_scalar_key {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(
+            #[inline]
+            fn $method<E: DeError>(mut self, v: $ty) -> Result<Self::Value, E> {
+                self.set_owned(v);
+                self.visitor.$method(v)
+            }
+        )*
+    };
+}
+
 impl<'a, 'de, V> Visitor<'de> for KeyCaptureVisitor<'a, 'de, V>
 where
     V: Visitor<'de>,
@@ -1095,33 +1116,22 @@ where
         })
     }
 
-    fn visit_u128<E: DeError>(mut self, v: u128) -> Result<Self::Value, E> {
-        self.set_owned(v);
-        self.visitor.visit_u128(v)
-    }
-
-    fn visit_i128<E: DeError>(mut self, v: i128) -> Result<Self::Value, E> {
-        self.set_owned(v);
-        self.visitor.visit_i128(v)
-    }
-
-    #[inline]
-    fn visit_u64<E: DeError>(mut self, v: u64) -> Result<Self::Value, E> {
-        self.set_owned(v);
-        self.visitor.visit_u64(v)
-    }
-
-    #[inline]
-    fn visit_i64<E: DeError>(mut self, v: i64) -> Result<Self::Value, E> {
-        self.set_owned(v);
-        self.visitor.visit_i64(v)
-    }
-
-    #[inline]
-    fn visit_bool<E: DeError>(mut self, v: bool) -> Result<Self::Value, E> {
-        self.set_owned(v);
-        self.visitor.visit_bool(v)
-    }
+    capture_scalar_key!(
+        visit_bool(bool),
+        visit_char(char),
+        visit_i8(i8),
+        visit_i16(i16),
+        visit_i32(i32),
+        visit_i64(i64),
+        visit_i128(i128),
+        visit_u8(u8),
+        visit_u16(u16),
+        visit_u32(u32),
+        visit_u64(u64),
+        visit_u128(u128),
+        visit_f32(f32),
+        visit_f64(f64),
+    );
 
     #[inline]
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -1158,7 +1168,15 @@ where
     T: Deserialize<'de>,
 {
     let mut de = serde_json::Deserializer::from_slice(slice);
-    let value = deserialize_with_path(&mut de)?;
+    let value = deserialize_tracked(&mut de, |err, path| {
+        // A custom serde_json error always has the Data category. Preserve parser
+        // errors verbatim so callers can still distinguish syntax errors from EOF.
+        if err.is_data() {
+            attach_field_path(err, path)
+        } else {
+            err
+        }
+    })?;
     de.end()?;
     Ok(value)
 }
@@ -1267,6 +1285,45 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn preserves_json_error_category_and_position_within_fields() {
+        for json in [r#"{"age":"bad"}"#, r#"{"age":}"#, "{\n  \"age\":"] {
+            let original = serde_json::from_str::<OrderUser>(json).unwrap_err();
+            let tracked = from_json_slice_with_path::<OrderUser>(json.as_bytes()).unwrap_err();
+            assert_eq!(tracked.classify(), original.classify(), "{json}");
+            assert_eq!(tracked.line(), original.line(), "{json}");
+            assert_eq!(tracked.column(), original.column(), "{json}");
+            if original.is_data() {
+                assert!(tracked.to_string().starts_with("field `age`:"), "{tracked}");
+            } else {
+                assert_eq!(tracked.to_string(), original.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn forwards_floating_point_keys_in_json_and_string_maps() {
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+        #[serde(from = "f64")]
+        struct Key(u64);
+
+        impl From<f64> for Key {
+            fn from(value: f64) -> Self {
+                Self(value.to_bits())
+            }
+        }
+
+        type Map = BTreeMap<Key, u8>;
+        let json = from_json_slice_with_path::<Map>(br#"{"1.5":7}"#).unwrap();
+        let form: Map = crate::serde::from_str_map([("1.5", "7")]).unwrap();
+        assert_eq!(json[&Key::from(1.5)], 7);
+        assert_eq!(form, json);
+        let err = from_json_slice_with_path::<Map>(br#"{"1.5":false}"#).unwrap_err();
+        assert!(err.to_string().contains("field `1.5`"), "{err}");
     }
 
     #[test]
