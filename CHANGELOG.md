@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-28
+
+### Fixed
+
+- Return `true` from `FlowCtrl::call_next` when a handler runs and takes or
+  replaces the controller.
+- Compare recursive OpenAPI schema names as string slices to fix a compilation
+  error when chrono enables rkyv support.
+
 ## [1.3.0] - 2026-12-07
 
 ### Added
