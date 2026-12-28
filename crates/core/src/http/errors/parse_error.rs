@@ -11,7 +11,11 @@ use crate::{BoxedError, Depot, Writer};
 /// Result type with `ParseError` as its error type.
 pub type ParseResult<T> = Result<T, ParseError>;
 
-/// Errors happened when read data from http request.
+/// Errors encountered while reading an HTTP request.
+///
+/// Deserialization diagnostics can include a field path such as `items[0].name`.
+/// A literal key containing path delimiters uses a quoted subscript, so
+/// `["user.age"]` identifies one key while `user.age` identifies a nested field.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum ParseError {

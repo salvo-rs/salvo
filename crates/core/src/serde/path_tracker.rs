@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use serde::de::{
@@ -17,6 +18,41 @@ struct PathNode<'a> {
     segment: PathSegment<'a>,
 }
 
+// Preserve familiar dotted paths for ordinary names. Quote keys that could
+// introduce another segment or break out of the surrounding diagnostic.
+fn write_field(out: &mut String, name: &str) {
+    if !name.is_empty()
+        && !name.chars().any(|c| {
+            matches!(
+                c,
+                '.' | '[' | ']' | '"' | '\\' | '`' | '\u{2028}' | '\u{2029}'
+            ) || c.is_control()
+        })
+    {
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(name);
+        return;
+    }
+
+    out.push_str("[\"");
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '`' | '\u{2028}' | '\u{2029}') => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push_str("\"]");
+}
+
 fn format_path(leaf: &PathNode<'_>) -> String {
     let mut segments = Vec::new();
     let mut cursor = Some(leaf);
@@ -29,12 +65,7 @@ fn format_path(leaf: &PathNode<'_>) -> String {
     let mut out = String::new();
     for segment in segments {
         match segment {
-            PathSegment::Field(name) => {
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                out.push_str(name);
-            }
+            PathSegment::Field(name) => write_field(&mut out, name),
             PathSegment::Index(idx) => {
                 let _ = write!(out, "[{idx}]");
             }
@@ -639,7 +670,7 @@ where
     A: EnumAccess<'de>,
 {
     type Error = A::Error;
-    type Variant = TrackedVariantAccess<'a, A::Variant>;
+    type Variant = TrackedVariantAccess<'a, 'de, A::Variant>;
 
     fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
     where
@@ -657,9 +688,9 @@ where
         match res {
             Ok((val, variant)) => {
                 let variant_name = if let Some(b) = borrowed_variant {
-                    Some(b.to_owned())
+                    Some(Cow::Borrowed(b))
                 } else if has_owned_variant {
-                    Some(owned_variant)
+                    Some(Cow::Owned(owned_variant))
                 } else {
                     None
                 };
@@ -681,14 +712,14 @@ where
     }
 }
 
-struct TrackedVariantAccess<'a, V> {
+struct TrackedVariantAccess<'a, 'de, V> {
     variant: V,
     parent: Option<&'a PathNode<'a>>,
     captured_path: &'a mut Option<String>,
-    variant_name: Option<String>,
+    variant_name: Option<Cow<'de, str>>,
 }
 
-impl<'a, 'de, V> VariantAccess<'de> for TrackedVariantAccess<'a, V>
+impl<'a, 'de, V> VariantAccess<'de> for TrackedVariantAccess<'a, 'de, V>
 where
     V: VariantAccess<'de>,
 {
@@ -709,7 +740,7 @@ where
         if let Some(ref name) = self.variant_name {
             let node = PathNode {
                 parent: self.parent,
-                segment: PathSegment::Field(name.as_str()),
+                segment: PathSegment::Field(name),
             };
             let res = self.variant.newtype_variant_seed(TrackedSeed {
                 seed,
@@ -736,7 +767,7 @@ where
         if let Some(ref name) = self.variant_name {
             let node = PathNode {
                 parent: self.parent,
-                segment: PathSegment::Field(name.as_str()),
+                segment: PathSegment::Field(name),
             };
             let res = self.variant.tuple_variant(
                 len,
@@ -775,7 +806,7 @@ where
         if let Some(ref name) = self.variant_name {
             let node = PathNode {
                 parent: self.parent,
-                segment: PathSegment::Field(name.as_str()),
+                segment: PathSegment::Field(name),
             };
             let res = self.variant.struct_variant(
                 fields,
@@ -1236,6 +1267,42 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_literal_keys_from_fields_and_indices() {
+        use std::collections::BTreeMap;
+
+        type Map = BTreeMap<String, u32>;
+        for (key, path) in [
+            ("user.age", r#"["user.age"]"#),
+            ("items[0]", r#"["items[0]"]"#),
+            ("", r#"[""]"#),
+            ("a\"b\\c", r#"["a\"b\\c"]"#),
+            ("a\nb", r#"["a\nb"]"#),
+            ("\0", r#"["\u0000"]"#),
+            ("行\u{2028}名", r#"["行\u2028名"]"#),
+            ("a`b", r#"["a\u0060b"]"#),
+            ("normal-key", "normal-key"),
+        ] {
+            let json = serde_json::json!({ (key): false }).to_string();
+            let err = from_json_slice_with_path::<Map>(json.as_bytes()).expect_err("invalid value");
+            let expected = format!("field `{path}`:");
+            assert!(err.to_string().starts_with(&expected), "{err}");
+            let err = crate::serde::from_str_map::<_, Map, _, _>([(key, "bad")])
+                .expect_err("invalid value");
+            assert!(err.to_string().starts_with(&expected), "{err}");
+        }
+
+        type Nested = BTreeMap<String, Vec<BTreeMap<String, OrderItem>>>;
+        let err =
+            from_json_slice_with_path::<Nested>(br#"{"orders":[{"item.id":{"quantity":false}}]}"#)
+                .expect_err("invalid quantity");
+        assert!(
+            err.to_string()
+                .starts_with(r#"field `orders[0]["item.id"].quantity`:"#),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn preserves_enum_and_large_integer_map_keys() {
         use std::collections::BTreeMap;
 
@@ -1267,12 +1334,20 @@ mod tests {
         #[derive(Debug, Deserialize)]
         enum Change {
             Add(OrderItem),
+            #[serde(rename = "item.add")]
+            AddNamed(OrderItem),
             Move(u32, u32),
-            Update { quantity: Option<u32> },
+            Update {
+                quantity: Option<u32>,
+            },
         }
 
         for (json, path) in [
             (r#"[{"Add":{"quantity":false}}]"#, "[0].Add.quantity"),
+            (
+                r#"[{"item.add":{"quantity":false}}]"#,
+                r#"[0]["item.add"].quantity"#,
+            ),
             (r#"[{"Move":[1,false]}]"#, "[0].Move[1]"),
             (
                 r#"[{"Upda\u0074e":{"quanti\u0074y":false}}]"#,
@@ -1323,7 +1398,7 @@ mod tests {
         assert_eq!(json[&Key::from(1.5)], 7);
         assert_eq!(form, json);
         let err = from_json_slice_with_path::<Map>(br#"{"1.5":false}"#).unwrap_err();
-        assert!(err.to_string().contains("field `1.5`"), "{err}");
+        assert!(err.to_string().contains(r#"field `["1.5"]`"#), "{err}");
     }
 
     #[test]
