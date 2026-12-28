@@ -75,7 +75,7 @@ pub use metadata::Metadata;
 mod parameter;
 #[cfg(feature = "cookie")]
 pub use parameter::CookieParam;
-pub use parameter::{HeaderParam, PathParam, QueryParam};
+pub use parameter::{DepotParam, HeaderParam, PathParam, QueryParam};
 mod payload;
 pub use payload::{FormBody, JsonBody};
 #[cfg(feature = "multipart")]

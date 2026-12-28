@@ -4,6 +4,8 @@
 mod cookie;
 #[cfg(feature = "cookie")]
 pub use cookie::CookieParam;
+mod depot;
+pub use depot::DepotParam;
 mod header;
 pub use header::HeaderParam;
 mod path;
