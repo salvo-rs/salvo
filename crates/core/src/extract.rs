@@ -85,6 +85,10 @@ mod case;
 use std::fmt::Debug;
 
 pub use case::RenameRule;
+mod validated;
+#[doc(hidden)]
+pub use validated::__macro_support;
+pub use validated::{Validate, Validated, ValidatedError, ValidationErrors};
 
 use crate::http::{ParseError, Request};
 use crate::{Depot, Writer};
@@ -122,21 +126,38 @@ pub trait Extractible<'ex> {
     }
 }
 
+fn classify_fatal_parse_error(parse_err: &ParseError) -> Option<ParseError> {
+    match parse_err {
+        ParseError::PayloadTooLarge => Some(ParseError::PayloadTooLarge),
+        ParseError::Io(e) => Some(ParseError::other(e.to_string())),
+        ParseError::Hyper(e) => Some(ParseError::other(e.to_string())),
+        #[cfg(feature = "multipart")]
+        ParseError::Multer(e) => Some(ParseError::other(e.to_string())),
+        ParseError::Utf8(e) => Some(ParseError::Utf8(*e)),
+        _ => None,
+    }
+}
+
 fn map_optional_extract<T, E: std::any::Any>(
     result: Result<T, E>,
 ) -> Result<Option<T>, ParseError> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(err) => {
-            if let Some(parse_err) = (&err as &dyn std::any::Any).downcast_ref::<ParseError>() {
-                match parse_err {
-                    ParseError::PayloadTooLarge => return Err(ParseError::PayloadTooLarge),
-                    ParseError::Io(e) => return Err(ParseError::other(e.to_string())),
-                    ParseError::Hyper(e) => return Err(ParseError::other(e.to_string())),
-                    #[cfg(feature = "multipart")]
-                    ParseError::Multer(e) => return Err(ParseError::other(e.to_string())),
-                    ParseError::Utf8(e) => return Err(ParseError::Utf8(*e)),
-                    _ => {}
+            let any_err = &err as &dyn std::any::Any;
+            if let Some(parse_err) = any_err.downcast_ref::<ParseError>()
+                && let Some(fatal) = classify_fatal_parse_error(parse_err)
+            {
+                return Err(fatal);
+            }
+            if let Some(validated_err) = any_err.downcast_ref::<ValidatedError>() {
+                if let Some(parse_err) = validated_err.inner_parse_error()
+                    && let Some(fatal) = classify_fatal_parse_error(parse_err)
+                {
+                    return Err(fatal);
+                }
+                if let Some(detail) = validated_err.validation_detail() {
+                    return Err(ParseError::other(detail.to_owned()));
                 }
             }
             Ok(None)

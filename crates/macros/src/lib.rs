@@ -18,6 +18,7 @@ mod attribute;
 mod extract;
 mod handler;
 mod shared;
+mod validate;
 
 pub(crate) use salvo_serde_util as serde_util;
 use shared::*;
@@ -158,6 +159,24 @@ pub fn handler(args: TokenStream, input: TokenStream) -> TokenStream {
 pub fn derive_extractible(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as DeriveInput);
     match extract::generate(args) {
+        Ok(stream) => stream.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Implements `salvo::extract::Validate` for a request data struct.
+///
+/// `#[derive(Validate)]` generates runtime validation checks from both
+/// `#[salvo(validate(...))]` and OpenAPI `#[salvo(schema(...))]` field attributes
+/// (`min_length`, `max_length`, `minimum`, `maximum`, `exclusive_minimum`,
+/// `exclusive_maximum`, `multiple_of`, `min_items`, `max_items`, `min_properties`,
+/// `max_properties`, `pattern`, plus `#[salvo(validate(nested))]`,
+/// `#[salvo(validate(custom = ...))]`, and `#[salvo(validate(message = "..."))]`),
+/// so OpenAPI schema constraints do not need to be written twice.
+#[proc_macro_derive(Validate, attributes(salvo))]
+pub fn derive_validate(input: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(input as DeriveInput);
+    match validate::generate(args) {
         Ok(stream) => stream.into(),
         Err(e) => e.to_compile_error().into(),
     }
