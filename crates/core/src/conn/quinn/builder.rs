@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 use std::future::{Future, pending};
-use std::io::{Error as IoError, Result as IoResult};
+use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -11,6 +11,7 @@ use bytes::Bytes;
 use futures_util::future::poll_fn;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use salvo_http3::ConnectionState;
+use salvo_http3::error::{Code, ConnectionError, LocalError, StreamError};
 use salvo_http3::ext::Protocol;
 use salvo_http3::server::RequestStream;
 use tokio::task::JoinSet;
@@ -190,7 +191,9 @@ impl Builder {
                         Ok(Some(resolver)) => resolving.push(resolver.resolve_request()),
                         Ok(None) => break,
                         Err(error) => {
-                            if !error.is_h3_no_error() {
+                            if is_benign_connection_close(&error) {
+                                tracing::debug!(%error, "HTTP/3 connection closed");
+                            } else {
                                 tracing::error!("Connection errored with {}", error);
                             }
                             return Ok(());
@@ -318,7 +321,11 @@ impl Builder {
                                 tokio::select! {
                                     result = process_request(request, stream, hyper_handler, length) => {
                                         if let Err(error) = result {
-                                            tracing::error!(?error, "process request failed");
+                                            if error.kind() == ErrorKind::ConnectionAborted {
+                                                tracing::debug!(?error, "HTTP/3 request cancelled or closed by peer");
+                                            } else {
+                                                tracing::error!(?error, "process request failed");
+                                            }
                                         }
                                     }
                                     _ = request_conn_ctrl.aborted() => {
@@ -332,7 +339,11 @@ impl Builder {
                     }
                 }
                 Err(error) => {
-                    tracing::error!("error resolving request: {error:?}");
+                    if is_benign_stream_close(&error) {
+                        tracing::debug!(?error, "HTTP/3 request stream closed before headers completed");
+                    } else {
+                        tracing::error!("error resolving request: {error:?}");
+                    }
                 }
             }
         }
@@ -413,7 +424,11 @@ async fn process_web_transport(
     if let Err(error) = send_response(&mut stream, response).await {
         // A rejected CONNECT response still owns the connection. A failure on
         // its stream must not discard it or interrupt sibling requests.
-        tracing::error!(?error, "unable to send WebTransport response");
+        if error.kind() == ErrorKind::ConnectionAborted {
+            tracing::debug!(?error, "WebTransport response cancelled or closed by peer");
+        } else {
+            tracing::error!(?error, "unable to send WebTransport response");
+        }
     }
 
     Ok(Some(conn))
@@ -461,10 +476,54 @@ where
     send_response(&mut tx, response).await
 }
 
+#[allow(clippy::unneeded_struct_pattern)]
+fn is_benign_connection_close(error: &ConnectionError) -> bool {
+    if error.is_h3_no_error() {
+        return true;
+    }
+    match error {
+        ConnectionError::Timeout { .. }
+        | ConnectionError::Local {
+            error: LocalError::Closing { .. },
+            ..
+        } => true,
+        ConnectionError::Remote(..) => error.to_string() == "Remote error: Timeout",
+        _ => false,
+    }
+}
+
+#[allow(clippy::unneeded_struct_pattern)]
+fn is_benign_stream_close(error: &StreamError) -> bool {
+    if error.is_h3_no_error() {
+        return true;
+    }
+    match error {
+        StreamError::RemoteTerminate {
+            code: Code::H3_REQUEST_CANCELLED | Code::H3_NO_ERROR,
+            ..
+        }
+        | StreamError::RemoteClosing { .. } => true,
+        // `StreamError::ConnectionError` is `#[non_exhaustive]`; `is_h3_no_error()`
+        // already covers `H3_NO_ERROR` / `QUIC_NO_ERROR`, and `Timeout` formats as
+        // `"Connection error: Timeout"` or `"Connection error: Remote error: Timeout"`.
+        StreamError::ConnectionError(..) => {
+            let text = error.to_string();
+            text == "Connection error: Timeout"
+                || text == "Connection error: Remote error: Timeout"
+        }
+        _ => false,
+    }
+}
+
 // Keep the response writer shared by ordinary requests and rejected
 // WebTransport CONNECT requests. This narrow interface also permits bounded I/O tests.
 trait ResponseStream {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    fn is_peer_cancelled(error: &Self::Error) -> bool {
+        let _ = error;
+        false
+    }
 
     fn send_response(
         &mut self,
@@ -477,13 +536,20 @@ trait ResponseStream {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn finish(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn stop_stream(&mut self);
+    fn cancel_stream(&mut self) {
+        self.stop_stream();
+    }
 }
 
 impl<S> ResponseStream for RequestStream<S, Bytes>
 where
     S: salvo_http3::quic::SendStream<Bytes> + Send,
 {
-    type Error = salvo_http3::error::StreamError;
+    type Error = StreamError;
+
+    fn is_peer_cancelled(error: &Self::Error) -> bool {
+        is_benign_stream_close(error)
+    }
 
     async fn send_response(&mut self, response: http::Response<()>) -> Result<(), Self::Error> {
         Self::send_response(self, response).await
@@ -502,8 +568,21 @@ where
     }
 
     fn stop_stream(&mut self) {
-        Self::stop_stream(self, salvo_http3::error::Code::H3_INTERNAL_ERROR);
+        Self::stop_stream(self, Code::H3_INTERNAL_ERROR);
     }
+
+    fn cancel_stream(&mut self) {
+        Self::stop_stream(self, Code::H3_REQUEST_CANCELLED);
+    }
+}
+
+fn wrap_stream_error<S: ResponseStream>(context: &'static str, error: S::Error) -> IoError {
+    let kind = if S::is_peer_cancelled(&error) {
+        ErrorKind::ConnectionAborted
+    } else {
+        ErrorKind::Other
+    };
+    IoError::new(kind, format!("{context}: {error}"))
 }
 
 async fn send_response<S: ResponseStream + Send>(
@@ -515,7 +594,7 @@ async fn send_response<S: ResponseStream + Send>(
         stream
             .send_response(http::Response::from_parts(parts, ()))
             .await
-            .map_err(|e| IoError::other(format!("failed to send response: {e}")))?;
+            .map_err(|e| wrap_stream_error::<S>("failed to send response", e))?;
         tracing::debug!("response to connection successful");
 
         while let Some(frame) = body.next().await {
@@ -524,24 +603,28 @@ async fn send_response<S: ResponseStream + Send>(
                 stream
                     .send_data(frame.into_data().unwrap_or_default())
                     .await
-                    .map_err(|e| IoError::other(format!("failed to send data: {e}")))?;
+                    .map_err(|e| wrap_stream_error::<S>("failed to send data", e))?;
             } else {
                 stream
                     .send_trailers(frame.into_trailers().unwrap_or_default())
                     .await
-                    .map_err(|e| IoError::other(format!("failed to send trailers: {e}")))?;
+                    .map_err(|e| wrap_stream_error::<S>("failed to send trailers", e))?;
             }
         }
         stream
             .finish()
             .await
-            .map_err(|e| IoError::other(format!("failed to finish stream: {e}")))
+            .map_err(|e| wrap_stream_error::<S>("failed to finish stream", e))
     }
     .await;
-    if result.is_err() {
+    if let Err(ref error) = result {
         // Do not signal a successful end for a truncated response. Reset only
         // this response stream, and release the body without polling it again.
-        stream.stop_stream();
+        if error.kind() == ErrorKind::ConnectionAborted {
+            stream.cancel_stream();
+        } else {
+            stream.stop_stream();
+        }
     }
     result
 }
@@ -585,6 +668,7 @@ mod tests {
     #[derive(Default)]
     struct MockResponseStream {
         fail_at: Option<&'static str>,
+        fail_kind: Option<ErrorKind>,
         events: Vec<&'static str>,
         data: Vec<Bytes>,
         trailers: Option<http::HeaderMap>,
@@ -594,7 +678,8 @@ mod tests {
         fn record(&mut self, operation: &'static str) -> IoResult<()> {
             self.events.push(operation);
             if self.fail_at == Some(operation) {
-                Err(IoError::other(format!("{operation} I/O error")))
+                let kind = self.fail_kind.unwrap_or(ErrorKind::Other);
+                Err(IoError::new(kind, format!("{operation} I/O error")))
             } else {
                 Ok(())
             }
@@ -603,6 +688,10 @@ mod tests {
 
     impl ResponseStream for MockResponseStream {
         type Error = IoError;
+
+        fn is_peer_cancelled(error: &Self::Error) -> bool {
+            error.kind() == ErrorKind::ConnectionAborted
+        }
 
         async fn send_response(&mut self, _: http::Response<()>) -> IoResult<()> {
             self.record("response")
@@ -624,6 +713,10 @@ mod tests {
 
         fn stop_stream(&mut self) {
             self.events.push("stop");
+        }
+
+        fn cancel_stream(&mut self) {
+            self.events.push("cancel");
         }
     }
 
@@ -753,6 +846,38 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.events, ["response", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn response_writer_cancels_stream_on_peer_abort_and_preserves_error_kind() {
+        for (operation, expected_polls, expected_events) in [
+            ("response", 0, vec!["response", "cancel"]),
+            ("data", 1, vec!["response", "data", "cancel"]),
+            (
+                "trailers",
+                3,
+                vec!["response", "data", "data", "trailers", "cancel"],
+            ),
+            (
+                "finish",
+                4,
+                vec!["response", "data", "data", "trailers", "finish", "cancel"],
+            ),
+        ] {
+            let mut stream = MockResponseStream {
+                fail_at: Some(operation),
+                fail_kind: Some(ErrorKind::ConnectionAborted),
+                ..Default::default()
+            };
+            let (response, polls, dropped) = tracked_response(complete_body());
+
+            let error = send_response(&mut stream, response).await.unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted, "{operation}");
+            assert_eq!(stream.events, expected_events, "{operation}");
+            assert_eq!(polls.load(Ordering::SeqCst), expected_polls, "{operation}");
+            assert!(dropped.load(Ordering::SeqCst), "{operation}");
+        }
     }
 
     #[derive(Debug, Eq, PartialEq)]
