@@ -56,16 +56,7 @@ impl FieldConstraints {
                     "max_items" => self.max_items = Some(nv.value),
                     "min_properties" => self.min_properties = Some(nv.value),
                     "max_properties" => self.max_properties = Some(nv.value),
-                    "pattern" => {
-                        if strict
-                            && let Expr::Lit(ref expr_lit) = nv.value
-                            && let syn::Lit::Str(ref lit_str) = expr_lit.lit
-                        {
-                            // Basic syntax sanity happens at runtime or via regex; keep literal.
-                            let _ = lit_str;
-                        }
-                        self.pattern = Some(nv.value);
-                    }
+                    "pattern" => self.pattern = Some(nv.value),
                     "custom" => {
                         let path = match nv.value {
                             Expr::Path(ep) => ep.path,

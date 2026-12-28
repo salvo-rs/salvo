@@ -137,6 +137,23 @@ impl Writer for ValidationErrors {
 /// Types can derive `Validate` (which automatically honors both `#[salvo(validate(...))]` and
 /// OpenAPI `#[salvo(schema(...))]` constraints without duplicating annotations) or implement this
 /// trait manually for custom domain rules or external validation crates.
+///
+/// A `pattern` constraint requires the default `routing-regex` feature. Without it,
+/// deriving a validator with a pattern fails at compile time.
+#[cfg_attr(
+    not(feature = "routing-regex"),
+    doc = r#"
+```compile_fail,E0425
+use salvo_core::prelude::*;
+
+#[derive(Validate)]
+struct Tag {
+    #[salvo(validate(pattern = "^[a-z]+$"))]
+    name: String,
+}
+```
+"#
+)]
 pub trait Validate {
     /// Error type returned when validation fails.
     type Error: Display + Send + Sync + 'static;
@@ -932,6 +949,7 @@ pub mod __macro_support {
     static PATTERN_CACHE: LazyLock<parking_lot::RwLock<HashMap<&'static str, regex::Regex>>> =
         LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
+    #[cfg(feature = "routing-regex")]
     pub fn check_pattern<T: ValidateChars>(
         value: &T,
         pattern: &'static str,
@@ -939,44 +957,34 @@ pub mod __macro_support {
         custom_msg: Option<&'static str>,
         errors: &mut ValidationErrors,
     ) {
-        #[cfg(feature = "routing-regex")]
-        {
-            let Some(s) = value.as_validation_str() else {
-                return;
-            };
-            if let Some(re) = PATTERN_CACHE.read().get(pattern) {
-                if !re.is_match(s) {
-                    let msg = custom_msg.map_or_else(
-                        || Cow::Owned(format!("does not match pattern `{pattern}`")),
-                        Cow::Borrowed,
-                    );
-                    errors.add_field(field, msg);
-                }
-                return;
-            }
-            match regex::Regex::new(pattern) {
+        let Some(s) = value.as_validation_str() else {
+            return;
+        };
+        // Release the read lock before compiling and inserting a new pattern.
+        let cached = PATTERN_CACHE.read().get(pattern).map(|re| re.is_match(s));
+        let matched = match cached {
+            Some(matched) => matched,
+            None => match regex::Regex::new(pattern) {
                 Ok(re) => {
                     let matched = re.is_match(s);
                     PATTERN_CACHE.write().insert(pattern, re);
-                    if !matched {
-                        let msg = custom_msg.map_or_else(
-                            || Cow::Owned(format!("does not match pattern `{pattern}`")),
-                            Cow::Borrowed,
-                        );
-                        errors.add_field(field, msg);
-                    }
+                    matched
                 }
                 Err(err) => {
                     errors.add_field(
                         field,
                         format!("invalid validation pattern `{pattern}`: {err}"),
                     );
+                    return;
                 }
-            }
-        }
-        #[cfg(not(feature = "routing-regex"))]
-        {
-            let _ = (value, pattern, field, custom_msg, errors);
+            },
+        };
+        if !matched {
+            let msg = custom_msg.map_or_else(
+                || Cow::Owned(format!("does not match pattern `{pattern}`")),
+                Cow::Borrowed,
+            );
+            errors.add_field(field, msg);
         }
     }
 

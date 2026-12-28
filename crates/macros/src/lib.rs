@@ -173,6 +173,8 @@ pub fn derive_extractible(input: TokenStream) -> TokenStream {
 /// `max_properties`, `pattern`, plus `#[salvo(validate(nested))]`,
 /// `#[salvo(validate(custom = ...))]`, and `#[salvo(validate(message = "..."))]`),
 /// so OpenAPI schema constraints do not need to be written twice.
+///
+/// Deriving a `pattern` constraint requires the default `routing-regex` feature.
 #[proc_macro_derive(Validate, attributes(salvo))]
 pub fn derive_validate(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as DeriveInput);

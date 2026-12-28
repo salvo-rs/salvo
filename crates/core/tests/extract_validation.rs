@@ -24,7 +24,8 @@ struct TagItem {
 
 #[derive(Debug, Deserialize, Validate)]
 struct GroupInput {
-    #[salvo(schema(min_length = 2, max_length = 20, pattern = "^[a-z0-9 ]+$"))]
+    #[salvo(schema(min_length = 2, max_length = 20))]
+    #[cfg_attr(feature = "routing-regex", salvo(schema(pattern = "^[a-z0-9 ]+$")))]
     #[salvo(validate(custom = disallow_reserved))]
     new_name: Option<String>,
     #[salvo(schema(minimum = 1, maximum = 100, multiple_of = 5))]
@@ -109,10 +110,10 @@ async fn derive_validate_enforces_schema_and_validate_rules() {
     assert_eq!(ok.status_code, Some(StatusCode::OK));
     assert_eq!(ok.take_string().await.expect("text"), "dev team:25:rust");
 
-    // Multiple violations (pattern, range/multiple_of, nested Vec item length) are all reported.
+    // Multiple violations (length, range/multiple_of, nested Vec item length) are all reported.
     let mut bad = TestClient::post("http://localhost/groups")
         .add_header("content-type", "application/json", true)
-        .body(r#"{"new_name":"A!","quota":103,"tags":[{"label":"x"}]}"#)
+        .body(r#"{"new_name":"A","quota":103,"tags":[{"label":"x"}]}"#)
         .send(&service)
         .await;
     assert_eq!(bad.status_code, Some(StatusCode::BAD_REQUEST));
@@ -148,4 +149,99 @@ async fn derive_validate_enforces_schema_and_validate_rules() {
     assert_eq!(bad_code.status_code, Some(StatusCode::BAD_REQUEST));
     let text = bad_code.take_string().await.expect("error text");
     assert!(text.contains("code must start with `OK-`"), "{text}");
+}
+
+#[cfg(feature = "routing-regex")]
+#[test]
+fn patterns_reject_invalid_input_on_first_use_and_cache_hits() {
+    #[derive(Validate)]
+    struct Tag {
+        #[salvo(validate(pattern = "^[a-z]{3}$", message = "invalid tag"))]
+        name: Option<String>,
+    }
+
+    assert!(Tag { name: None }.validate().is_ok());
+    for name in ["ABC", "123"] {
+        let err = Tag {
+            name: Some(name.to_owned()),
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.fields()["name"], ["invalid tag"]);
+    }
+    assert!(
+        Tag {
+            name: Some("abc".to_owned())
+        }
+        .validate()
+        .is_ok()
+    );
+}
+
+#[test]
+fn validates_optional_nested_data_and_collection_boundaries() {
+    use std::collections::BTreeMap;
+
+    #[derive(Validate)]
+    struct Settings {
+        #[salvo(validate(nested))]
+        tag: Option<TagItem>,
+        #[salvo(schema(min_properties = 1, max_properties = 2))]
+        labels: BTreeMap<String, bool>,
+        #[salvo(validate(min_items = 1, max_items = 2))]
+        ids: Vec<u32>,
+        #[salvo(validate(exclusive_minimum = 0, exclusive_maximum = 10))]
+        weight: Option<f64>,
+    }
+
+    let mut settings = Settings {
+        tag: None,
+        labels: BTreeMap::from([("a".to_owned(), true)]),
+        ids: vec![1, 2],
+        weight: None,
+    };
+    settings.validate().unwrap();
+    settings.tag = Some(TagItem {
+        label: "猫".to_owned(),
+    });
+    settings.labels.clear();
+    settings.ids.clear();
+    settings.weight = Some(0.0);
+    let errors = settings.validate().unwrap_err();
+    for field in ["tag.label", "labels", "ids", "weight"] {
+        assert!(errors.fields().contains_key(field), "{errors}");
+    }
+
+    settings.tag = Some(TagItem {
+        label: "猫猫".to_owned(),
+    });
+    settings.labels = ["a", "b", "c"].map(|s| (s.to_owned(), true)).into();
+    settings.ids = vec![1, 2, 3];
+    settings.weight = Some(10.0);
+    let errors = settings.validate().unwrap_err();
+    assert!(!errors.fields().contains_key("tag.label"));
+    for field in ["labels", "ids", "weight"] {
+        assert!(errors.fields().contains_key(field), "{errors}");
+    }
+}
+
+#[tokio::test]
+async fn optional_extractor_still_rejects_a_present_invalid_value() {
+    #[handler]
+    async fn optional_filter(filter: Option<Validated<PageFilter>>) -> String {
+        filter.map_or_else(|| "absent".to_owned(), |f| f.limit.to_string())
+    }
+
+    let service = Service::new(Router::new().get(optional_filter));
+    for (query, expected) in [("", "absent"), ("?limit=5", "5")] {
+        let mut res = TestClient::get(format!("http://localhost/{query}"))
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), expected);
+    }
+    let res = TestClient::get("http://localhost/?limit=0")
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
 }
