@@ -175,15 +175,17 @@ fn build_app() -> Router {
         JwtAuth::new(ConstDecoder::from_secret(SECRET_KEY).expect("demo secret must not be empty"))
             .finders(vec![Box::new(HeaderFinder::new())]);
 
-    // Protect `/api/*` with `JwtAuth` middleware and attach matching router-level
-    // OpenAPI security metadata so every route under `/api` shows the lock icon in Swagger UI.
+    // Share authentication across /api, but document each route's scope separately.
     let protected_api = Router::with_path("api")
         .hoop(jwt_auth)
-        .oapi_security(SecurityRequirement::new(
-            SECURITY_SCHEME_NAME,
-            ["profile:read"],
-        ))
-        .push(Router::with_path("me").get(current_user))
+        .push(
+            Router::with_path("me")
+                .oapi_security(SecurityRequirement::new(
+                    SECURITY_SCHEME_NAME,
+                    ["profile:read"],
+                ))
+                .get(current_user),
+        )
         .push(Router::with_path("announcements").post(publish_announcement));
 
     let api_router = Router::new()
@@ -258,13 +260,10 @@ mod tests {
             serde_json::json!([{ "oauth2_password": ["profile:read"] }])
         );
 
-        // Endpoint-level `#[endpoint(security(...))]` adds `admin:write` on `/api/announcements`.
-        let admin_sec = doc["paths"]["/api/announcements"]["post"]["security"]
-            .as_array()
-            .expect("security requirements array");
-        assert!(
-            admin_sec.contains(&serde_json::json!({ "oauth2_password": ["admin:write"] })),
-            "unexpected security metadata: {admin_sec:?}"
+        // A second entry would let clients treat profile:read as an alternative.
+        assert_eq!(
+            doc["paths"]["/api/announcements"]["post"]["security"],
+            serde_json::json!([{ "oauth2_password": ["admin:write"] }])
         );
     }
 
@@ -312,13 +311,23 @@ mod tests {
             .await;
         assert_eq!(forbidden.status_code, Some(StatusCode::FORBIDDEN));
 
-        // `admin` obtains a token with `admin:write` and succeeds.
+        // An admin-only token can publish without profile access.
         let mut admin_token_res = TestClient::post("http://localhost/oauth/token")
-            .raw_form("grant_type=password&username=admin&password=admin123")
+            .raw_form("grant_type=password&username=admin&password=admin123&scope=admin%3Awrite")
             .send(&service)
             .await;
         assert_eq!(admin_token_res.status_code, Some(StatusCode::OK));
         let admin_token: TokenResponse = admin_token_res.take_json().await.expect("token JSON");
+        assert_eq!(admin_token.scope, "admin:write");
+        let forbidden = TestClient::get("http://localhost/api/me")
+            .add_header(
+                "authorization",
+                format!("Bearer {}", admin_token.access_token),
+                true,
+            )
+            .send(&service)
+            .await;
+        assert_eq!(forbidden.status_code, Some(StatusCode::FORBIDDEN));
 
         let mut publish_res = TestClient::post("http://localhost/api/announcements")
             .add_header(

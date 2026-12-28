@@ -74,7 +74,10 @@ aligned:
    [`SecurityScheme::Http`](security::SecurityScheme::Http) Bearer JWT).
 2. **Attach security requirements** either across an entire middleware-protected router subtree
    with [`RouterExt::oapi_security`] or on individual operations with
-   `#[endpoint(security(("scheme_name" = ["scope"])))]`.
+   `#[endpoint(security(("scheme_name" = ["scope"])))]`. OpenAPI treats separate
+   security requirements as alternatives. When sibling routes require different scopes,
+   put each requirement on its own route. An endpoint requirement is added to any
+   inherited requirements.
 3. **Configure Swagger UI OAuth defaults** (optional) with
    [`SwaggerUi::oauth`](swagger_ui::SwaggerUi::oauth).
 
@@ -86,8 +89,13 @@ use salvo::prelude::*;
 
 let protected_api = Router::with_path("api")
     .hoop(jwt_auth)
-    .oapi_security(SecurityRequirement::new("oauth2_password", ["profile:read"]))
-    .push(Router::with_path("me").get(current_user));
+    .push(
+        Router::with_path("me")
+            .oapi_security(SecurityRequirement::new("oauth2_password", ["profile:read"]))
+            .get(current_user),
+    )
+    // publish_announcement declares admin:write with #[endpoint(security(...))].
+    .push(Router::with_path("announcements").post(publish_announcement));
 
 let router = Router::new()
     .push(Router::with_path("oauth/token").post(issue_token))
@@ -98,7 +106,10 @@ let doc = OpenApi::new("My API", "1.0.0")
         "oauth2_password",
         SecurityScheme::OAuth2(OAuth2::new([Flow::Password(Password::new(
             "/oauth/token",
-            Scopes::from_iter([("profile:read", "Read user profile")]),
+            Scopes::from_iter([
+                ("profile:read", "Read user profile"),
+                ("admin:write", "Publish announcements"),
+            ]),
         ))])),
     )
     .merge_router(&router);
