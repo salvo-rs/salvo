@@ -44,6 +44,17 @@ impl HandlerChain {
 /// [`FlowCtrl::call_next`] also ends the flow. Call [`FlowCtrl::call_next`]
 /// explicitly when setting a successful status ahead of downstream handlers.
 ///
+/// # Replacing a controller
+///
+/// Delegation state belongs to the controller. Replacing `*ctrl` also replaces
+/// that state. A call to [`FlowCtrl::call_next`] on the old controller does
+/// not carry over, and a saved controller can bring its own delegation state.
+/// Running a separate local chain does not delegate on the supplied controller.
+///
+/// To run pending handlers after setting a successful status, install the
+/// replacement first, then call [`FlowCtrl::call_next`] on it. To discard
+/// the remaining handlers explicitly, call [`FlowCtrl::skip_rest`] on it.
+///
 /// # Example
 ///
 /// ```
@@ -72,7 +83,7 @@ pub struct FlowCtrl {
     baseline_status: Option<StatusCode>,
     is_ceased: bool,
     is_skipped: bool,
-    call_next_count: u64,
+    delegated: bool,
     pub(crate) cursor: usize,
     pub(crate) handlers: HandlerChain,
     conn: ConnCtrl,
@@ -105,7 +116,7 @@ impl FlowCtrl {
             baseline_status: None,
             is_ceased: false,
             is_skipped: false,
-            call_next_count: 0,
+            delegated: false,
             cursor: 0,
             handlers: HandlerChain::Owned(handlers),
             conn,
@@ -121,7 +132,7 @@ impl FlowCtrl {
             baseline_status: None,
             is_ceased: false,
             is_skipped: false,
-            call_next_count: 0,
+            delegated: false,
             cursor: 0,
             handlers: HandlerChain::Shared(chain),
             conn,
@@ -137,7 +148,7 @@ impl FlowCtrl {
             baseline_status: None,
             is_ceased: false,
             is_skipped: false,
-            call_next_count: 0,
+            delegated: false,
             cursor: 0,
             handlers: HandlerChain::Owned(handlers),
             conn,
@@ -158,7 +169,7 @@ impl FlowCtrl {
             baseline_status: Some(baseline),
             is_ceased: false,
             is_skipped: false,
-            call_next_count: 0,
+            delegated: false,
             cursor: 0,
             handlers: HandlerChain::Shared(chain),
             conn,
@@ -222,10 +233,12 @@ impl FlowCtrl {
 
         let previous_status = res.status_code;
         let previous_status_modified = std::mem::take(&mut res.status_modified);
-        let previous_call_next_count = self.call_next_count;
+        let previous_delegated = std::mem::take(&mut self.delegated);
         handler.handle(req, depot, res, self).await;
         let status_modified = res.status_modified || res.status_code != previous_status;
-        let called_next = self.call_next_count != previous_call_next_count;
+        let called_next = self.delegated;
+        // Check this handler in isolation, then propagate delegation to enclosing tuples.
+        self.delegated |= previous_delegated;
         res.status_modified |= previous_status_modified;
 
         if self.should_skip_after_handler(res, called_next, status_modified) {
@@ -256,8 +269,8 @@ impl FlowCtrl {
 
     /// Runs the next handler in the chain.
     ///
-    /// Returns `true` if at least one handler ran, and `false` if there was no
-    /// remaining handler to dispatch to.
+    /// Returns `true` if this call ran at least one handler, even if a handler
+    /// moved or replaced the controller. Returns `false` if no handler ran.
     ///
     /// **NOTE**: If the response is already in a terminal state (an error or
     /// redirection status code, as reported by [`Response::is_stamped`]) when this
@@ -274,7 +287,7 @@ impl FlowCtrl {
         depot: &mut Depot,
         res: &mut Response,
     ) -> bool {
-        self.call_next_count = self.call_next_count.wrapping_add(1);
+        self.delegated = true;
         if self.catching.is_none() {
             self.catching = Some(res.is_stamped());
         }
@@ -282,15 +295,16 @@ impl FlowCtrl {
             self.skip_rest();
             return false;
         }
-        let start = self.cursor;
+        let mut ran = false;
         while self.cursor < self.handlers.len() {
             let handler = self.handlers.as_slice()[self.cursor].clone();
             self.cursor += 1;
+            ran = true;
             if self.call_handler(handler.as_ref(), req, depot, res).await {
-                return true;
+                break;
             }
         }
-        self.cursor > start
+        ran
     }
 
     /// Skip all remaining handlers.
@@ -338,6 +352,133 @@ mod tests {
     use crate::prelude::*;
     use crate::routing::FlowCtrl;
     use crate::{Depot, Handler, Request, Response};
+
+    #[handler]
+    async fn stash(depot: &mut Depot, ctrl: &mut FlowCtrl) {
+        depot.insert_typed(std::mem::take(ctrl));
+    }
+
+    #[tokio::test]
+    async fn call_next_reports_a_handler_that_takes_the_controller() {
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(stash)]);
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+
+        assert!(ctrl.call_next(&mut req, &mut depot, &mut res).await);
+        assert!(depot.remove_typed::<FlowCtrl>().is_ok());
+        assert!(!ctrl.call_next(&mut req, &mut depot, &mut res).await);
+    }
+
+    #[tokio::test]
+    async fn successful_status_uses_the_replacement_controllers_delegation_state() {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Delegate {
+            Never,
+            BeforeReplacement,
+            AfterReplacement,
+        }
+
+        #[handler]
+        async fn around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        #[handler]
+        async fn tail(res: &mut Response) {
+            res.status_code(StatusCode::CREATED);
+        }
+
+        #[handler]
+        async fn replace(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            let (inner, delegate) = *depot.get_typed::<(usize, Delegate)>().unwrap();
+            let mut handlers = vec![Arc::new(around) as Arc<dyn Handler>; inner];
+            handlers.push(Arc::new(stash));
+            handlers.push(Arc::new(tail));
+            let mut local = FlowCtrl::new(handlers);
+            assert!(local.call_next(req, depot, res).await);
+
+            if delegate == Delegate::BeforeReplacement {
+                // Delegation on the exhausted original chain must not run the new tail.
+                assert!(!ctrl.call_next(req, depot, res).await);
+            }
+            tokio::task::yield_now().await;
+            *ctrl = depot.remove_typed::<FlowCtrl>().ok().unwrap();
+            assert!(ctrl.has_next());
+            res.status_code(StatusCode::OK);
+            if delegate == Delegate::AfterReplacement {
+                assert!(ctrl.call_next(req, depot, res).await);
+            }
+        }
+
+        for inner in 0..5usize {
+            for outer in 0..4 {
+                for (delegate, expected) in [
+                    (Delegate::Never, StatusCode::OK),
+                    (Delegate::BeforeReplacement, StatusCode::OK),
+                    (Delegate::AfterReplacement, StatusCode::CREATED),
+                ] {
+                    let mut handlers = vec![Arc::new(around) as Arc<dyn Handler>; outer];
+                    handlers.push(Arc::new(replace));
+                    let mut ctrl = FlowCtrl::new(handlers);
+                    let mut depot = Depot::new();
+                    depot.insert_typed((inner, delegate));
+                    let mut res = Response::new();
+                    assert!(
+                        ctrl.call_next(&mut Request::new(), &mut depot, &mut res)
+                            .await
+                    );
+                    assert_eq!(
+                        res.status_code,
+                        Some(expected),
+                        "inner={inner}, outer={outer}, delegate={delegate:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tuple_members_do_not_inherit_delegation_from_siblings() {
+        #[handler]
+        async fn around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            res.status_code(StatusCode::OK);
+            assert!(!ctrl.call_next(req, depot, res).await);
+        }
+
+        #[handler]
+        async fn finish() -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        #[handler]
+        async fn unexpected() {
+            panic!("the next tuple member must be skipped after a non-delegating 204");
+        }
+
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(((around, finish), unexpected))]);
+        let mut res = Response::new();
+        assert!(
+            ctrl.call_next(&mut Request::new(), &mut Depot::new(), &mut res)
+                .await
+        );
+        assert_eq!(res.status_code, Some(StatusCode::NO_CONTENT));
+    }
 
     #[tokio::test]
     async fn test_reentrant_call_next() {
