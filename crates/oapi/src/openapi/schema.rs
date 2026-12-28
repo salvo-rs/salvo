@@ -860,7 +860,7 @@ pub fn compose_schema<T: ?Sized>(
                     .composition
                     .active
                     .iter()
-                    .any(|entry| entry.reference.as_deref() == Some(&name))
+                    .any(|entry| entry.reference.as_deref() == Some(name.as_str()))
             {
                 counter += 1;
                 name = format!("{base}_{counter}");
