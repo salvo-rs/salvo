@@ -66,15 +66,41 @@ enum Stop {
     HandlerAbort,
 }
 
-async fn requests_are_released(stop: Stop) {
-    let server_config = RustlsConfig::new(
+fn endpoints(idle_timeout: Option<Duration>) -> (quinn::Endpoint, quinn::Endpoint) {
+    let mut server_config = RustlsConfig::new(
         Keycert::new()
             .cert(include_bytes!("../certs/cert.pem").as_slice())
             .key(include_bytes!("../certs/key.pem").as_slice()),
     )
     .build_quinn_config()
     .unwrap();
+    if let Some(duration) = idle_timeout {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(duration.try_into().expect("valid idle timeout")));
+        server_config.transport_config(Arc::new(transport));
+    }
     let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(include_bytes!("../certs/chain.pem")) {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(config);
+    (endpoint, client)
+}
+
+async fn requests_are_released(stop: Stop) {
+    let (endpoint, client) = endpoints(None);
     let address = endpoint.local_addr().unwrap();
     let server = Server::new(QuinnAcceptor::new(
         endpoint,
@@ -92,21 +118,6 @@ async fn requests_are_released(stop: Stop) {
         abort: matches!(stop, Stop::HandlerAbort),
     })));
 
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in CertificateDer::pem_slice_iter(include_bytes!("../certs/chain.pem")) {
-        roots.add(certificate.unwrap()).unwrap();
-    }
-    let mut tls = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(config);
     let connection = timeout(DEADLINE, client.connect(address, "testserver.com").unwrap())
         .await
         .unwrap()
@@ -213,6 +224,75 @@ async fn requests_are_released(stop: Stop) {
         .unwrap();
     connection.close(0u32.into(), b"test complete");
     driver_task.abort();
+}
+
+#[tokio::test]
+async fn first_request_on_a_new_connection_succeeds_after_idle_timeout() {
+    #[handler]
+    async fn hello() -> &'static str {
+        "ok"
+    }
+
+    let (endpoint, client) = endpoints(Some(Duration::from_secs(1)));
+    let address = endpoint.local_addr().expect("bound endpoint");
+    let server = Server::new(QuinnAcceptor::new(
+        endpoint,
+        address,
+        CancellationToken::new(),
+    ));
+    let handle = server.handle();
+    let task = tokio::spawn(server.try_serve(Router::new().get(hello)));
+
+    for round in 0..2 {
+        let (connection, driver_task, _sender) = timeout(DEADLINE, async {
+            let connection = client
+                .connect(address, "testserver.com")
+                .expect("connect")
+                .await
+                .expect("QUIC handshake");
+            let (mut driver, mut sender) =
+                salvo_http3::client::new(salvo_http3::quinn::Connection::new(connection.clone()))
+                    .await
+                    .expect("HTTP/3 handshake");
+            let driver_task = tokio::spawn(async move { driver.wait_idle().await });
+            let request = http::Request::get("https://testserver.com/")
+                .body(())
+                .expect("request");
+            let mut stream = sender.send_request(request).await.expect("first request");
+            stream.finish().await.expect("finish request");
+            let response = stream.recv_response().await.expect("response headers");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = Vec::new();
+            while let Some(mut data) = stream.recv_data().await.expect("response body") {
+                body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+            }
+            assert_eq!(body, b"ok");
+            (connection, driver_task, sender)
+        })
+        .await
+        .expect("first response before deadline");
+
+        // Keep the sender alive until QUIC reports expiry. Dropping it here
+        // would initiate a clean HTTP/3 shutdown instead of an idle timeout.
+        if round == 0 {
+            let reason = timeout(DEADLINE, connection.closed())
+                .await
+                .expect("idle timeout");
+            assert!(
+                matches!(reason, quinn::ConnectionError::TimedOut),
+                "{reason:?}"
+            );
+        } else {
+            connection.close(0u32.into(), b"test complete");
+        }
+        driver_task.abort();
+    }
+    handle.stop_forceful();
+    timeout(DEADLINE, task)
+        .await
+        .expect("server shutdown")
+        .expect("server task")
+        .expect("serve");
 }
 
 #[tokio::test]

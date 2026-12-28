@@ -140,11 +140,14 @@ impl Builder {
         if let Some(tls_info) = crate::conn::TlsInfo::from_quinn(&raw_conn) {
             conn_ctrl.set_tls_info(tls_info);
         }
-        let mut conn = self
+        let mut conn = match self
             .inner
             .build::<salvo_http3::quinn::Connection, bytes::Bytes>(inner)
             .await
-            .map_err(|e| IoError::other(format!("invalid connection: {e}")))?;
+        {
+            Ok(conn) => conn,
+            Err(error) => return finish_connection("invalid connection", error),
+        };
 
         // Own every request task for the connection's entire lifetime. Dropping
         // this future (including a server force-stop) or aborting the connection
@@ -226,7 +229,9 @@ impl Builder {
                             // graceful shutdown to an abort, which must still close promptly.
                             tokio::select! {
                                 result = conn.shutdown(0) => {
-                                    result.map_err(|e| IoError::other(format!("failed to shutdown HTTP/3 connection: {e}")))?;
+                                    if let Err(error) = result {
+                                        return finish_connection("failed to shutdown HTTP/3 connection", error);
+                                    }
                                     shutting_down = true;
                                 }
                                 _ = conn_ctrl.aborted() => {
@@ -251,7 +256,9 @@ impl Builder {
                     // must still tear the connection down immediately.
                     tokio::select! {
                         result = conn.shutdown(0) => {
-                            result.map_err(|e| IoError::other(format!("failed to shutdown HTTP/3 connection: {e}")))?;
+                            if let Err(error) = result {
+                                return finish_connection("failed to shutdown HTTP/3 connection", error);
+                            }
                             shutting_down = true;
                         }
                         _ = conn_ctrl.aborted() => {
@@ -475,6 +482,17 @@ where
         .map_err(|e| IoError::other(format!("failed to call hyper service : {e}")))?;
 
     send_response(&mut tx, response).await
+}
+
+// The peer can close the transport while we send SETTINGS or GOAWAY, before
+// the accept loop has a chance to observe the same connection error.
+fn finish_connection(context: &'static str, error: ConnectionError) -> IoResult<()> {
+    if is_benign_connection_close(&error) {
+        tracing::debug!(%error, context, "HTTP/3 connection closed");
+        Ok(())
+    } else {
+        Err(IoError::other(format!("{context}: {error}")))
+    }
 }
 
 #[allow(clippy::unneeded_struct_pattern)] // LocalError::Closing is non-exhaustive.
@@ -829,6 +847,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.events, ["response", "finish"]);
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn setup_and_shutdown_preserve_protocol_errors_but_accept_idle_close() {
+        finish_connection("setup", ConnectionError::Timeout).expect("idle close");
+        finish_connection("shutdown", ConnectionError::Remote(ConnectionErrorIncoming::Timeout))
+            .expect("peer timeout");
+        assert!(logs_contain("HTTP/3 connection closed"));
+
+        let error = finish_connection(
+            "shutdown",
+            ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                error_code: Code::H3_INTERNAL_ERROR.value(),
+            }),
+        ).expect_err("protocol failure");
+        assert!(error.to_string().starts_with("shutdown: "));
     }
 
     #[test]
