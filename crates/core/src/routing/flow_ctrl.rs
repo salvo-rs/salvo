@@ -182,11 +182,13 @@ impl FlowCtrl {
             self.skip_rest();
             return false;
         }
-        let start = self.cursor;
+        // A handler can move or replace the controller, including its cursor.
+        let mut ran = false;
         while self.cursor < self.handlers.len() {
             let handler = self.handlers[self.cursor].take();
             self.cursor += 1;
             if let Some(handler) = handler {
+                ran = true;
                 handler.handle(req, depot, res, self).await;
                 if self.should_skip_stamped(res) {
                     self.skip_rest();
@@ -194,7 +196,7 @@ impl FlowCtrl {
                 }
             }
         }
-        self.cursor > start
+        ran
     }
 
     /// Skip all remaining handlers.
@@ -241,6 +243,23 @@ mod tests {
     use crate::prelude::*;
     use crate::routing::FlowCtrl;
     use crate::{Depot, Handler, Request, Response};
+
+    #[tokio::test]
+    async fn call_next_reports_a_handler_that_takes_the_controller() {
+        #[handler]
+        async fn stash(depot: &mut Depot, ctrl: &mut FlowCtrl) {
+            depot.insert_typed(std::mem::take(ctrl));
+        }
+
+        let mut ctrl = FlowCtrl::new(vec![Arc::new(stash)]);
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+
+        assert!(ctrl.call_next(&mut req, &mut depot, &mut res).await);
+        assert!(depot.remove_typed::<FlowCtrl>().is_ok());
+        assert!(!ctrl.call_next(&mut req, &mut depot, &mut res).await);
+    }
 
     #[tokio::test]
     async fn test_reentrant_call_next() {
