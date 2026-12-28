@@ -13,6 +13,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use salvo_http3::ConnectionState;
 use salvo_http3::error::{Code, ConnectionError, LocalError, StreamError};
 use salvo_http3::ext::Protocol;
+use salvo_http3::quic::ConnectionErrorIncoming;
 use salvo_http3::server::RequestStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -476,42 +477,29 @@ where
     send_response(&mut tx, response).await
 }
 
-#[allow(clippy::unneeded_struct_pattern)]
+#[allow(clippy::unneeded_struct_pattern)] // LocalError::Closing is non-exhaustive.
 fn is_benign_connection_close(error: &ConnectionError) -> bool {
-    if error.is_h3_no_error() {
-        return true;
-    }
-    match error {
-        ConnectionError::Timeout { .. }
-        | ConnectionError::Local {
-            error: LocalError::Closing { .. },
-            ..
-        } => true,
-        ConnectionError::Remote(..) => error.to_string() == "Remote error: Timeout",
-        _ => false,
-    }
+    error.is_h3_no_error()
+        || matches!(
+            error,
+            ConnectionError::Timeout
+                | ConnectionError::Remote(ConnectionErrorIncoming::Timeout)
+                | ConnectionError::Local {
+                    error: LocalError::Closing { .. },
+                    ..
+                }
+        )
 }
 
-#[allow(clippy::unneeded_struct_pattern)]
 fn is_benign_stream_close(error: &StreamError) -> bool {
-    if error.is_h3_no_error() {
-        return true;
-    }
     match error {
+        StreamError::ConnectionError(error) => is_benign_connection_close(error),
         StreamError::RemoteTerminate {
-            code: Code::H3_REQUEST_CANCELLED | Code::H3_NO_ERROR,
+            code: Code::H3_REQUEST_CANCELLED,
             ..
         }
-        | StreamError::RemoteClosing { .. } => true,
-        // `StreamError::ConnectionError` is `#[non_exhaustive]`; `is_h3_no_error()`
-        // already covers `H3_NO_ERROR` / `QUIC_NO_ERROR`, and `Timeout` formats as
-        // `"Connection error: Timeout"` or `"Connection error: Remote error: Timeout"`.
-        StreamError::ConnectionError(..) => {
-            let text = error.to_string();
-            text == "Connection error: Timeout"
-                || text == "Connection error: Remote error: Timeout"
-        }
-        _ => false,
+        | StreamError::RemoteClosing => true,
+        _ => error.is_h3_no_error(),
     }
 }
 
@@ -520,10 +508,7 @@ fn is_benign_stream_close(error: &StreamError) -> bool {
 trait ResponseStream {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    fn is_peer_cancelled(error: &Self::Error) -> bool {
-        let _ = error;
-        false
-    }
+    fn is_peer_cancelled(error: &Self::Error) -> bool;
 
     fn send_response(
         &mut self,
@@ -536,9 +521,7 @@ trait ResponseStream {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn finish(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn stop_stream(&mut self);
-    fn cancel_stream(&mut self) {
-        self.stop_stream();
-    }
+    fn cancel_stream(&mut self);
 }
 
 impl<S> ResponseStream for RequestStream<S, Bytes>
@@ -846,6 +829,50 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.events, ["response", "finish"]);
+    }
+
+    #[test]
+    fn connection_and_stream_errors_share_the_same_close_policy() {
+        for (error, benign) in [
+            (ConnectionError::Timeout, true),
+            (
+                ConnectionError::Remote(ConnectionErrorIncoming::Timeout),
+                true,
+            ),
+            (
+                ConnectionError::Remote(ConnectionErrorIncoming::ConnectionClosed {
+                    error_code: 0,
+                }),
+                true,
+            ),
+            (
+                ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                    error_code: Code::H3_INTERNAL_ERROR.value(),
+                }),
+                false,
+            ),
+        ] {
+            assert_eq!(is_benign_connection_close(&error), benign);
+            assert_eq!(
+                is_benign_stream_close(&StreamError::ConnectionError(error)),
+                benign
+            );
+        }
+    }
+
+    #[test]
+    fn remote_stream_reset_distinguishes_cancellation_from_protocol_errors() {
+        assert!(is_benign_stream_close(&StreamError::RemoteClosing));
+        for (code, benign) in [
+            (Code::H3_NO_ERROR, true),
+            (Code::H3_REQUEST_CANCELLED, true),
+            (Code::H3_INTERNAL_ERROR, false),
+        ] {
+            assert_eq!(
+                is_benign_stream_close(&StreamError::RemoteTerminate { code }),
+                benign
+            );
+        }
     }
 
     #[tokio::test]
