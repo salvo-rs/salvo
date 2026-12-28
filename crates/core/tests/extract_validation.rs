@@ -189,6 +189,39 @@ fn generic_schema_options_do_not_hide_constraints() {
 }
 
 #[test]
+fn decimal_multiples_respect_the_precision_of_both_operands() {
+    #[derive(Validate)]
+    struct Input {
+        #[salvo(validate(multiple_of = 0.1))]
+        single: f32,
+        #[salvo(validate(multiple_of = 0.1_f32))]
+        single_factor: f32,
+        #[salvo(validate(multiple_of = 0.1))]
+        double: f64,
+    }
+
+    for value in [0.3, -0.3, 0.9, 0.0] {
+        Input {
+            single: value,
+            single_factor: value,
+            double: 0.3,
+        }
+        .validate()
+        .expect("decimal multiples should survive rounding");
+    }
+    for value in [0.31, 1e-12, 500_000.06, f32::INFINITY, f32::NAN] {
+        let errors = Input {
+            single: value,
+            single_factor: value,
+            double: 0.300000001,
+        }
+        .validate()
+        .expect_err("reject nonmultiples at each precision");
+        assert_eq!(errors.fields().len(), 3, "{errors}");
+    }
+}
+
+#[test]
 fn numeric_rules_keep_exact_integer_boundaries_and_reject_tiny_nonmultiples() {
     #[derive(Validate)]
     struct Input {

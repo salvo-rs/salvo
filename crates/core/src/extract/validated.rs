@@ -665,6 +665,7 @@ pub mod __macro_support {
     pub enum Number {
         Signed(i128),
         Unsigned(u128),
+        Float32(f32),
         Float(f64),
     }
 
@@ -673,6 +674,7 @@ pub mod __macro_support {
             match self {
                 Self::Signed(n) => Display::fmt(n, f),
                 Self::Unsigned(n) => Display::fmt(n, f),
+                Self::Float32(n) => Display::fmt(n, f),
                 Self::Float(n) => Display::fmt(n, f),
             }
         }
@@ -684,6 +686,7 @@ pub mod __macro_support {
             match self {
                 Self::Signed(n) => Some((n < 0, n.unsigned_abs())),
                 Self::Unsigned(n) => Some((false, n)),
+                Self::Float32(n) => Self::Float(f64::from(n)).integer(),
                 Self::Float(n) if n.fract() == 0.0 && n.abs() < 2.0_f64.powi(128) => {
                     Some((n < 0.0, n.abs() as u128))
                 }
@@ -696,6 +699,7 @@ pub mod __macro_support {
             match self {
                 Self::Signed(n) => n as f64,
                 Self::Unsigned(n) => n as f64,
+                Self::Float32(n) => f64::from(n),
                 Self::Float(n) => n,
             }
         }
@@ -717,6 +721,21 @@ pub mod __macro_support {
             }
         }
 
+        // Widening to f64 cannot recover the precision lost when an operand was
+        // rounded to f32. Allow half the distance to the adjacent f32 value.
+        fn f32_roundoff(self) -> f64 {
+            let Self::Float32(n) = self else {
+                return 0.0;
+            };
+            let n = n.abs();
+            let spacing = if n == f32::MAX {
+                n - n.next_down()
+            } else {
+                n.next_up() - n
+            };
+            f64::from(spacing) / 2.0
+        }
+
         fn is_multiple_of(self, factor: Self) -> bool {
             if let (Some((_, n)), Some((negative, divisor))) = (self.integer(), factor.integer()) {
                 return !negative && divisor != 0 && n.is_multiple_of(divisor);
@@ -727,11 +746,18 @@ pub mod __macro_support {
                 return false;
             }
             let quotient = value / divisor;
+            if !quotient.is_finite() {
+                return false;
+            }
             let nearest = quotient.round();
             if nearest == 0.0 {
                 return value == 0.0;
             }
-            quotient.is_finite() && (quotient - nearest).abs() <= f64::EPSILON * quotient.abs()
+            let input_error = nearest
+                .abs()
+                .mul_add(factor.f32_roundoff(), self.f32_roundoff());
+            let tolerance = f64::EPSILON.mul_add(quotient.abs(), input_error / divisor);
+            (quotient - nearest).abs() <= tolerance
         }
     }
 
@@ -759,7 +785,8 @@ pub mod __macro_support {
 
     impl_validate_number!(Signed, i128, i8, i16, i32, i64, i128, isize);
     impl_validate_number!(Unsigned, u128, u8, u16, u32, u64, u128, usize);
-    impl_validate_number!(Float, f64, f32, f64);
+    impl_validate_number!(Float32, f32, f32);
+    impl_validate_number!(Float, f64, f64);
 
     impl<T: ValidateNumber> ValidateNumber for Option<T> {
         fn number(&self) -> Option<Number> {
