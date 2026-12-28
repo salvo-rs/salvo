@@ -1944,7 +1944,8 @@ impl Request {
                     } else {
                         payload.as_ref()
                     };
-                    serde_json::from_slice::<T>(payload).map_err(ParseError::SerdeJson)
+                    crate::serde::from_json_slice_with_path::<T>(payload)
+                        .map_err(ParseError::SerdeJson)
                 })
         } else {
             Err(ParseError::InvalidContentType)
@@ -2028,7 +2029,8 @@ impl Request {
                 .map_err(ParseError::Deserialize);
             } else if is_json_content_type(&ctype) {
                 return self.payload_with_max_size(max_size).await.and_then(|body| {
-                    serde_json::from_slice::<T>(body).map_err(ParseError::SerdeJson)
+                    crate::serde::from_json_slice_with_path::<T>(body)
+                        .map_err(ParseError::SerdeJson)
                 });
             }
         }

@@ -10,6 +10,8 @@ use serde::de::{
     DeserializeSeed, EnumAccess, Error as DeError, IntoDeserializer, VariantAccess, Visitor,
 };
 
+mod path_tracker;
+pub(crate) use path_tracker::{deserialize_with_path, from_json_slice_with_path};
 mod request;
 pub use request::from_request;
 mod cow_value;
@@ -30,7 +32,7 @@ where
     let iter = input
         .into_iter()
         .map(|(k, v)| (CowValue(k.into()), CowValue(v.into())));
-    T::deserialize(MapDeserializer::new(iter))
+    deserialize_with_path(MapDeserializer::new(iter))
 }
 
 #[inline]
@@ -48,7 +50,7 @@ where
             VecValue::new(v.into_iter().map(|v| CowValue(v.into()))),
         )
     });
-    T::deserialize(MapDeserializer::new(iter))
+    deserialize_with_path(MapDeserializer::new(iter))
 }
 
 pub(crate) fn from_str_multi_val<'de, I, T, C>(input: I) -> Result<T, ValError>
