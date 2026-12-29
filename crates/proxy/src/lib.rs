@@ -78,6 +78,106 @@ cfg_feature! {
 type HyperRequest = hyper::Request<ReqBody>;
 type HyperResponse = hyper::Response<ResBody>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrustedUnixSocketPath(pub(crate) Result<Option<String>, String>);
+
+pub(crate) fn extract_trusted_unix_socket_path(
+    upstream_base: &str,
+) -> Result<Option<String>, String> {
+    let upstream_path = if let Some((_, rest)) = upstream_base.split_once("://") {
+        match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => return Ok(None),
+        }
+    } else if upstream_base.starts_with('/') {
+        upstream_base
+    } else {
+        return Ok(None);
+    };
+
+    let Some((sock_end_index, _)) = upstream_path.match_indices(".sock").find(|(index, _)| {
+        let remainder = &upstream_path[index + ".sock".len()..];
+        remainder.is_empty() || remainder.starts_with('/')
+    }) else {
+        return Ok(None);
+    };
+
+    let sock_path = &upstream_path[..sock_end_index + ".sock".len()];
+    if contains_parent_dir_component(sock_path) {
+        return Err("Invalid socket path: directory traversal ('..') is not allowed.".into());
+    }
+    Ok(Some(sock_path.to_owned()))
+}
+
+#[cfg(any(test, all(unix, feature = "unix-sock-client")))]
+pub(crate) fn extract_unix_paths_from_uri(uri: &Uri) -> Result<(String, String), Error> {
+    let full_path = uri.path();
+    let Some((sock_end_index, _)) = full_path.match_indices(".sock").find(|(index, _)| {
+        let remainder = &full_path[index + ".sock".len()..];
+        remainder.is_empty() || remainder.starts_with('/')
+    }) else {
+        return Err(Error::other(
+            "Could not find a .sock file in the URI path to determine the unix socket path.",
+        ));
+    };
+    let sock_path_end = sock_end_index + ".sock".len();
+    let sock_path_str = full_path.get(..sock_path_end).ok_or_else(|| {
+        Error::other("Invalid URI path: socket path boundary is not valid UTF-8.")
+    })?;
+    if contains_parent_dir_component(sock_path_str) {
+        return Err(Error::other(
+            "Invalid socket path: directory traversal ('..') is not allowed.",
+        ));
+    }
+    let mut request_path = full_path
+        .get(sock_path_end..)
+        .ok_or_else(|| Error::other("Invalid URI path: request path boundary is not valid UTF-8."))?
+        .to_owned();
+    if request_path.is_empty() {
+        request_path = "/".to_owned();
+    }
+    if let Some(query) = uri.query() {
+        request_path.push('?');
+        request_path.push_str(query);
+    }
+    Ok((sock_path_str.to_owned(), request_path))
+}
+
+#[cfg(any(test, all(unix, feature = "unix-sock-client")))]
+pub(crate) fn resolve_unix_target(
+    uri: &Uri,
+    trusted: Option<&TrustedUnixSocketPath>,
+) -> Result<(String, String), Error> {
+    match trusted {
+        Some(TrustedUnixSocketPath(Err(message))) => Err(Error::other(message.clone())),
+        Some(TrustedUnixSocketPath(Ok(None))) => Err(Error::other(
+            "Upstream URI does not specify a trusted .sock path; client request paths cannot select a Unix socket.",
+        )),
+        Some(TrustedUnixSocketPath(Ok(Some(sock_path)))) => {
+            let full_path = uri.path();
+            let remainder = full_path.strip_prefix(sock_path.as_str()).ok_or_else(|| {
+                Error::other("Proxied URI path does not match the trusted Unix socket prefix.")
+            })?;
+            if !remainder.is_empty() && !remainder.starts_with('/') {
+                return Err(Error::other(
+                    "Proxied URI path altered the trusted Unix socket boundary.",
+                ));
+            }
+            let mut request_path = if remainder.is_empty() {
+                "/".to_owned()
+            } else {
+                remainder.to_owned()
+            };
+            if let Some(query) = uri.query() {
+                request_path.push('?');
+                request_path.push_str(query);
+            }
+            Ok((sock_path.clone(), request_path))
+        }
+        None => extract_unix_paths_from_uri(uri),
+    }
+}
+
 /// Inspect the final forwarded headers before a shared transport can acquire a connection.
 #[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
 fn reject_connection_bound_auth(headers: &HeaderMap) -> Option<HyperResponse> {
@@ -712,6 +812,7 @@ where
         let (upstream, fixed_query) = upstream
             .split_once('?')
             .map_or((upstream, None), |(base, query)| (base, Some(query)));
+        let trusted_unix_socket = TrustedUnixSocketPath(extract_trusted_unix_socket_path(upstream));
         let path_and_query = if let Some(query) = query {
             if let Some(stripped) = query.strip_prefix('?') {
                 format!("{path}?{}", utf8_percent_encode(stripped, QUERY_ENCODE_SET))
@@ -750,7 +851,8 @@ where
         let forward_url: Uri = TryFrom::try_from(forward_url).map_err(Error::other)?;
         let mut request_builder = hyper::Request::builder()
             .method(req.method())
-            .uri(&forward_url);
+            .uri(&forward_url)
+            .extension(trusted_unix_socket);
         let had_content_length = req.headers().contains_key(CONTENT_LENGTH);
         let connection_headers = connection_header_names(req.headers());
         let upgrade_type = get_upgrade_type(req.headers());
@@ -2401,6 +2503,75 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                 Some(&HeaderValue::from_static("0")),
                 "{method} should still include Content-Length: 0"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_socket_target_requires_sock_boundary_in_trusted_upstream() {
+        let depot = Depot::new();
+
+        // Client paths containing `.sock` against non-socket upstreams must NEVER select a socket.
+        for non_sock_upstream in [
+            "",
+            "http://localhost",
+            "http://localhost/",
+            "http://unix",
+            "http://unix/var/run",
+        ] {
+            let proxy = Proxy::new(non_sock_upstream, HyperClient::default());
+            let mut req =
+                salvo_core::test::TestClient::get("http://local.example/var/run/docker.sock/x")
+                    .build();
+            req.params_mut()
+                .insert("**rest", "var/run/docker.sock/x".to_owned());
+            match proxy.build_proxied_request(&mut req, &depot).await {
+                Err(_) => {
+                    // Empty upstream fails directly in `build_proxied_request`.
+                    assert!(non_sock_upstream.is_empty());
+                }
+                Ok(proxied) => {
+                    let trusted = proxied.extensions().get::<TrustedUnixSocketPath>();
+                    assert!(
+                        resolve_unix_target(proxied.uri(), trusted).is_err(),
+                        "client path must not inject a .sock target for upstream {non_sock_upstream:?}"
+                    );
+                }
+            }
+        }
+
+        // Legitimate socket upstreams preserve the trusted `.sock` path even when the client path
+        // itself also contains `.sock` segments.
+        for (upstream, client_tail, expected_sock, expected_target) in [
+            (
+                "/path/to/server.sock",
+                "api/items",
+                "/path/to/server.sock",
+                "/api/items?q=1",
+            ),
+            (
+                "http://unix/run/app.sock.d/server.sock",
+                "var/run/docker.sock/info",
+                "/run/app.sock.d/server.sock",
+                "/var/run/docker.sock/info?q=1",
+            ),
+            (
+                "http://unix/run/server.sock/v1",
+                "users",
+                "/run/server.sock",
+                "/v1/users?q=1",
+            ),
+        ] {
+            let proxy = Proxy::new(upstream, HyperClient::default());
+            let mut req = salvo_core::test::TestClient::get(format!(
+                "http://local.example/{client_tail}?q=1"
+            ))
+            .build();
+            req.params_mut().insert("**rest", client_tail.to_owned());
+            let proxied = proxy.build_proxied_request(&mut req, &depot).await.unwrap();
+            let trusted = proxied.extensions().get::<TrustedUnixSocketPath>();
+            let (sock_path, target_path) = resolve_unix_target(proxied.uri(), trusted).unwrap();
+            assert_eq!(sock_path, expected_sock);
+            assert_eq!(target_path, expected_target);
         }
     }
 }

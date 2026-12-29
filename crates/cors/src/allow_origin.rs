@@ -89,12 +89,39 @@ impl AllowOrigin {
         )))
     }
 
-    /// Allow any origin, by mirroring the request origin.
+    /// Allow any non-`null` origin by mirroring the request `Origin` header.
+    ///
+    /// Requests with `Origin: null` (for example from sandboxed `<iframe>`s, `data:` URLs, or
+    /// `file:` documents) are not reflected, because reflecting `null` alongside
+    /// `Access-Control-Allow-Credentials: true` allows any origin to bypass CORS checks via a
+    /// sandboxed iframe. If you explicitly need to reflect `Origin: null`, use
+    /// [`Self::mirror_request_including_null`].
     ///
     /// See [`Cors::allow_origin`] for more details.
     ///
     /// [`Cors::allow_origin`]: super::Cors::allow_origin
     pub fn mirror_request() -> Self {
+        Self::dynamic(|v, _, _| {
+            v.filter(|origin| !origin.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null"))
+                .cloned()
+        })
+    }
+
+    /// Allow any origin — **including `Origin: null`** — by mirroring the request `Origin` header.
+    ///
+    /// # Security Warning
+    ///
+    /// Reflecting `Origin: null` is dangerous, especially when combined with
+    /// `allow_credentials(true)`: any third-party website can create an
+    /// `<iframe sandbox="allow-scripts">` whose requests carry `Origin: null`, allowing it to
+    /// make credentialed cross-origin requests and read sensitive responses. Prefer
+    /// [`Self::mirror_request`] unless you specifically need to support `null` origins on
+    /// unauthenticated endpoints.
+    ///
+    /// See [`Cors::allow_origin`] for more details.
+    ///
+    /// [`Cors::allow_origin`]: super::Cors::allow_origin
+    pub fn mirror_request_including_null() -> Self {
         Self::dynamic(|v, _, _| v.cloned())
     }
 
@@ -207,5 +234,41 @@ mod tests {
     #[should_panic]
     fn test_list_with_wildcard() {
         let _: AllowOrigin = vec![WILDCARD.clone()].into();
+    }
+
+    #[tokio::test]
+    async fn mirror_request_rejects_null_origin_by_default() {
+        use salvo_core::http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+        use salvo_core::{Depot, Request};
+
+        let mirror = AllowOrigin::mirror_request();
+        let req = Request::new();
+        let depot = Depot::new();
+
+        let normal = HeaderValue::from_static("https://app.example.com");
+        assert_eq!(
+            mirror.to_header(Some(&normal), &req, &depot).await,
+            Some((ACCESS_CONTROL_ALLOW_ORIGIN, normal.clone()))
+        );
+
+        for null_val in ["null", "NULL", "Null", " null "] {
+            let null_header = HeaderValue::from_static(null_val);
+            assert!(
+                mirror
+                    .to_header(Some(&null_header), &req, &depot)
+                    .await
+                    .is_none(),
+                "mirror_request() must not reflect Origin: {null_val:?}"
+            );
+        }
+
+        let mirror_with_null = AllowOrigin::mirror_request_including_null();
+        let null_header = HeaderValue::from_static("null");
+        assert_eq!(
+            mirror_with_null
+                .to_header(Some(&null_header), &req, &depot)
+                .await,
+            Some((ACCESS_CONTROL_ALLOW_ORIGIN, null_header))
+        );
     }
 }

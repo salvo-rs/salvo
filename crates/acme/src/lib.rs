@@ -156,17 +156,35 @@ pub enum ChallengeType {
 // HTTP-01 challenge handler (Salvo Handler implementation)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Default)]
+pub(crate) struct DistributedHttp01 {
+    pub(crate) storage: Option<Arc<dyn Storage>>,
+    pub(crate) issuer_prefixes: Vec<String>,
+}
+
 /// Handler for HTTP-01 ACME challenges.
 ///
 /// Reads challenge tokens from a shared map that is populated by the ACME
-/// issuance flow. This handler should be registered on the router at
+/// issuance flow, falling back to distributed [`Storage`] when configured.
+/// This handler should be registered on the router at
 /// `/.well-known/acme-challenge/{token}`.
 pub struct Http01Handler {
     pub(crate) keys: Arc<RwLock<HashMap<String, String>>>,
+    pub(crate) distributed: Arc<std::sync::RwLock<DistributedHttp01>>,
 }
 impl std::fmt::Debug for Http01Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Http01Handler").finish()
+    }
+}
+
+impl Http01Handler {
+    fn request_host(req: &Request) -> Option<&str> {
+        req.uri().authority().map(|a| a.as_str()).or_else(|| {
+            req.headers()
+                .get(salvo_core::http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+        })
     }
 }
 
@@ -192,6 +210,46 @@ impl Handler for Http01Handler {
             if let Some(value) = certon::solvers::get_active_challenge(token) {
                 res.render(value.as_bytes());
                 return;
+            }
+
+            // Fall back to shared certon storage for distributed HTTP-01 challenges.
+            let distributed = self
+                .distributed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let (Some(storage), Some(host)) = (distributed.storage, Self::request_host(req)) {
+                let challenge_path = format!("{WELL_KNOWN_PATH}/{token}");
+                let prefixes = if distributed.issuer_prefixes.is_empty() {
+                    vec![String::new()]
+                } else {
+                    distributed.issuer_prefixes
+                };
+                for prefix in prefixes {
+                    let lookup = certon::http_handler::HttpChallengeHandler::with_prefix(
+                        self.keys.clone(),
+                        Some(storage.clone()),
+                        prefix,
+                    );
+                    match lookup
+                        .try_handle_http_request(req.method().as_str(), host, &challenge_path)
+                        .await
+                    {
+                        Ok(Some((200, value))) => {
+                            res.render(value.as_bytes());
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                error = ?error,
+                                "distributed ACME HTTP-01 challenge storage lookup failed"
+                            );
+                            res.render(StatusError::service_unavailable());
+                            return;
+                        }
+                    }
+                }
             }
 
             // Log only the length, not the token itself, so log/APM/SIEM
@@ -239,7 +297,10 @@ mod tests {
             "known".to_owned(),
             "key-authorization".to_owned(),
         )])));
-        let handler = Http01Handler { keys };
+        let handler = Http01Handler {
+            keys,
+            distributed: Default::default(),
+        };
         let router = Router::with_path(format!("{WELL_KNOWN_PATH}/{{token}}")).goal(handler);
 
         let mut response = TestClient::get("http://127.0.0.1/.well-known/acme-challenge/known")
@@ -258,6 +319,7 @@ mod tests {
     async fn http01_handler_rejects_unknown_token() {
         let handler = Http01Handler {
             keys: Arc::new(RwLock::new(HashMap::new())),
+            distributed: Default::default(),
         };
         let router = Router::with_path(format!("{WELL_KNOWN_PATH}/{{token}}")).goal(handler);
 
@@ -266,5 +328,77 @@ mod tests {
             .await;
 
         assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn http01_handler_loads_distributed_challenge_from_shared_storage() {
+        struct NoopLocalSolver;
+        #[async_trait]
+        impl Solver for NoopLocalSolver {
+            async fn present(&self, _: &str, _: &str, _: &str) -> certon::Result<()> {
+                Ok(())
+            }
+            async fn cleanup(&self, _: &str, _: &str, _: &str) -> certon::Result<()> {
+                Ok(())
+            }
+        }
+
+        let shared_storage: Arc<dyn Storage> = Arc::new(memory_storage::MemoryStorage::default());
+        let ca_url = "https://acme-cluster.example/directory";
+
+        // Configure listener on node B: call `http01_challenge` BEFORE `.storage(...)` and
+        // `.directory(...)` to ensure builder order does not prevent distributed lookups.
+        let mut challenge_router = Router::new();
+        let _listener_b = TcpListener::new("127.0.0.1:0")
+            .acme()
+            .http01_challenge(&mut challenge_router)
+            .directory("cluster_ca", ca_url)
+            .storage(shared_storage.clone())
+            .add_domain("cluster.example.com");
+
+        // Node A presents an HTTP-01 challenge into the shared storage via DistributedSolver.
+        let prefix = certon::storage::issuer_key(ca_url);
+        let distributed_solver = DistributedSolver::with_prefix(
+            Box::new(NoopLocalSolver),
+            shared_storage.clone(),
+            prefix,
+        );
+        let token = "distToken_123";
+        let key_auth = "distToken_123.accountThumbprint_456";
+        distributed_solver
+            .present("cluster.example.com", token, key_auth)
+            .await
+            .unwrap();
+
+        let service = Service::new(challenge_router);
+
+        // Matching domain serves the key authorization from shared storage.
+        let mut ok_res = TestClient::get(format!(
+            "http://cluster.example.com/.well-known/acme-challenge/{token}"
+        ))
+        .send(&service)
+        .await;
+        assert_eq!(ok_res.status_code, Some(StatusCode::OK));
+        assert_eq!(ok_res.take_string().await.unwrap(), key_auth);
+
+        // Mismatched Host header must not leak another domain's distributed challenge token.
+        let wrong_host = TestClient::get(format!(
+            "http://other.example.com/.well-known/acme-challenge/{token}"
+        ))
+        .send(&service)
+        .await;
+        assert_eq!(wrong_host.status_code, Some(StatusCode::NOT_FOUND));
+
+        // After cleanup on node A, node B returns 404.
+        distributed_solver
+            .cleanup("cluster.example.com", token, key_auth)
+            .await
+            .unwrap();
+        let cleaned_res = TestClient::get(format!(
+            "http://cluster.example.com/.well-known/acme-challenge/{token}"
+        ))
+        .send(&service)
+        .await;
+        assert_eq!(cleaned_res.status_code, Some(StatusCode::NOT_FOUND));
     }
 }

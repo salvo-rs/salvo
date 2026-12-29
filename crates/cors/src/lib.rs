@@ -1288,4 +1288,70 @@ mod tests {
         );
         assert!(!disallowed.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
     }
+
+    #[tokio::test]
+    async fn mirror_request_does_not_reflect_null_origin_with_credentials() {
+        #[handler]
+        async fn secret() -> &'static str {
+            "secret"
+        }
+
+        let default_mirror = Service::new(Router::new().get(secret)).hoop(
+            Cors::new()
+                .allow_origin(AllowOrigin::mirror_request())
+                .allow_credentials(true)
+                .allow_methods([Method::GET])
+                .into_handler(),
+        );
+
+        for null_origin in ["null", "NULL"] {
+            let get_res = TestClient::get("http://localhost/")
+                .add_header(ORIGIN, null_origin, true)
+                .send(&default_mirror)
+                .await;
+            assert!(
+                !get_res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+                "Origin: {null_origin} must not be reflected on GET"
+            );
+            assert!(
+                !get_res
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS),
+                "Allow-Credentials must not be sent when Origin: {null_origin} is rejected"
+            );
+
+            let preflight_res = TestClient::options("http://localhost/")
+                .add_header(ORIGIN, null_origin, true)
+                .add_header(ACCESS_CONTROL_REQUEST_METHOD, "GET", true)
+                .send(&default_mirror)
+                .await;
+            assert!(
+                !preflight_res
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+            assert!(
+                !preflight_res
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+            assert!(
+                !preflight_res
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_ALLOW_METHODS)
+            );
+        }
+
+        let explicit_null_mirror = Service::new(Router::new().get(secret)).hoop(
+            Cors::new()
+                .allow_origin(AllowOrigin::mirror_request_including_null())
+                .allow_methods([Method::GET])
+                .into_handler(),
+        );
+        let opted_in = TestClient::get("http://localhost/")
+            .add_header(ORIGIN, "null", true)
+            .send(&explicit_null_mirror)
+            .await;
+        assert_eq!(opted_in.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+    }
 }

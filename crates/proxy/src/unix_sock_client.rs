@@ -28,7 +28,7 @@ where
 {
     /// Create a new `Proxy` that tunnels connections to a Unix socket.
     pub fn use_unix_sock_tunnel(upstreams: U) -> Self {
-        Self::new(upstreams, UnixSockClient)
+        Self::new(upstreams, UnixSockClient).response_timeout(Some(Duration::from_secs(30)))
     }
 }
 
@@ -40,8 +40,18 @@ impl Client for UnixSockClient {
         proxied_request: HyperRequest,
         request_upgraded: Option<OnUpgrade>,
     ) -> Result<HyperResponse, Self::Error> {
-        let (unix_sock_path, request_path) = extract_unix_paths(proxied_request.uri())?;
-        execute_unix(proxied_request, request_upgraded, unix_sock_path.into(), request_path).await
+        let trusted = proxied_request
+            .extensions()
+            .get::<crate::TrustedUnixSocketPath>();
+        let (unix_sock_path, request_path) =
+            crate::resolve_unix_target(proxied_request.uri(), trusted)?;
+        execute_unix(
+            proxied_request,
+            request_upgraded,
+            unix_sock_path.into(),
+            request_path,
+        )
+        .await
     }
 }
 
@@ -80,7 +90,12 @@ async fn execute_unix(
             UnixStream::connect(socket_path),
         )
         .await
-        .map_err(|_| Error::other("Connection to unix socket timed out"))?
+        .map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Connection to unix socket timed out",
+            ))
+        })?
         .map_err(|e| Error::other(format!("Failed to connect to unix socket: {e}")))?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) = handshake::<_, ReqBody>(io).await.map_err(Error::other)?;
@@ -92,10 +107,9 @@ async fn execute_unix(
         let (mut parts, body) = proxied_request.into_parts();
         parts.uri = request_path.parse().map_err(Error::other)?;
         let final_request = HyperRequest::from_parts(parts, body);
-        let response_future = sender.send_request(final_request);
-        let mut response = timeout(Duration::from_secs(30), response_future)
+        let mut response = sender
+            .send_request(final_request)
             .await
-            .map_err(|_| Error::other("Request to unix socket timed out"))?
             .map_err(Error::other)?;
         if response.status() == salvo_core::http::StatusCode::SWITCHING_PROTOCOLS {
             let selected = crate::get_upgrade_type(response.headers());
@@ -120,61 +134,45 @@ async fn execute_unix(
         Ok(response.map(ResBody::from))
 }
 
-fn extract_unix_paths(uri: &hyper::Uri) -> Result<(String, String), Error> {
-    let full_path = uri.path();
-    // Assume the path contains a unix socket path ending with ".sock"
-    if let Some((sock_end_index, _)) = full_path.match_indices(".sock").find(|(index, _)| {
-        let remainder = &full_path[index + ".sock".len()..];
-        remainder.is_empty() || remainder.starts_with('/')
-    }) {
-        let sock_path_end = sock_end_index + ".sock".len();
-        let sock_path_str = full_path.get(..sock_path_end).ok_or_else(|| {
-            Error::other("Invalid URI path: socket path boundary is not valid UTF-8.")
-        })?;
-        let sock_path = PathBuf::from(sock_path_str);
-        if sock_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Err(Error::other(
-                "Invalid socket path: directory traversal ('..') is not allowed.",
-            ));
-        }
-        let mut request_path = full_path
-            .get(sock_path_end..)
-            .ok_or_else(|| {
-                Error::other("Invalid URI path: request path boundary is not valid UTF-8.")
-            })?
-            .to_owned();
-        if request_path.is_empty() {
-            request_path = "/".to_owned();
-        }
-        if let Some(query) = uri.query() {
-            request_path.push('?');
-            request_path.push_str(query);
-        }
-        Ok((sock_path_str.to_owned(), request_path))
-    } else {
-        Err(Error::other(
-            "Could not find a .sock file in the URI path to determine the unix socket path.",
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use salvo_core::http::StatusCode;
+    use salvo_core::prelude::*;
+    use salvo_core::test::TestClient;
+
     use super::*;
 
     #[test]
     fn socket_suffix_is_a_complete_path_component() {
-        let uri = "http://unix/run/app.sock.d/server.sock/api?q=1".parse().unwrap();
-        assert_eq!(extract_unix_paths(&uri).unwrap(), ("/run/app.sock.d/server.sock".into(), "/api?q=1".into()));
+        let uri = "http://unix/run/app.sock.d/server.sock/api?q=1"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            crate::extract_unix_paths_from_uri(&uri).unwrap(),
+            ("/run/app.sock.d/server.sock".into(), "/api?q=1".into())
+        );
     }
 
     #[test]
     fn test_proxy_creation() {
         let upstreams = vec!["http://unix:/var/run/my.sock"];
-        let proxy = Proxy::new(upstreams.clone(), UnixSockClient);
+        let proxy = Proxy::new(upstreams, UnixSockClient);
         assert_eq!(proxy.upstreams().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn client_path_cannot_inject_unix_socket_path() {
+        for (upstream, expected) in [
+            ("", StatusCode::BAD_REQUEST),
+            ("http://localhost", StatusCode::BAD_GATEWAY),
+            ("http://unix/var/run", StatusCode::BAD_GATEWAY),
+        ] {
+            let router =
+                Router::with_path("{**rest}").goal(Proxy::new(upstream, UnixSockClient));
+            let res = TestClient::get("http://local.example/var/run/docker.sock/x")
+                .send(router)
+                .await;
+            assert_eq!(res.status_code, Some(expected), "upstream={upstream:?}");
+        }
     }
 }
