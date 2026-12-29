@@ -33,6 +33,9 @@ The output directory must stay in this checkout. The runner creates detached
 before/after worktrees inside it, copies the **same fixture** into both, resolves
 one dependency lock and builds both with its external dependencies pinned. Local
 path package entries are refreshed offline to match each revision's versions.
+The fixture declares smallvec 2 as an inactive optional dependency so that
+comparisons spanning the migration from smallvec 1 resolve both versions up
+front. Each revision of Salvo still builds with its own declared dependencies.
 Cargo may prune unused optional dependencies; removed packages are recorded in
 `summary.json` and the comparison report. New external packages or changes to
 any remaining external lock entry (including version, source, checksum and
