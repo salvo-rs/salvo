@@ -456,7 +456,7 @@ impl Compression {
         // (`is_accepted` / `is_rejected` / client-preference) then never have
         // to call `.parse::<CompressionAlgo>()` again. Entries keep the order
         // produced by the parser (descending q-value).
-        let parsed: smallvec::SmallVec<[(CompressionAlgo, u16); 4]> = accept_list
+        let parsed: smallvec::SmallVec<(CompressionAlgo, u16), 4> = accept_list
             .iter()
             .filter(|(name, _)| name != "*")
             .filter_map(|(name, q)| name.parse::<CompressionAlgo>().ok().map(|algo| (algo, *q)))

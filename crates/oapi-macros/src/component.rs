@@ -133,17 +133,6 @@ impl ComponentSchema {
                     inline_type,
                 )?
             }
-            #[cfg(feature = "smallvec")]
-            Some(GenericType::SmallVec) => Self::vec_to_tokens(
-                &mut tokens,
-                features,
-                type_tree,
-                object_name,
-                description,
-                deprecated_stream,
-                compose_context,
-                inline_type,
-            )?,
             Some(GenericType::Option) => {
                 // Add nullable feature if not already exists. Option is always nullable
                 // UNLESS we are in a parameter context where Option means "not required".
@@ -389,56 +378,9 @@ impl ComponentSchema {
                 )
             })?;
 
-        #[cfg(feature = "smallvec")]
-        let opaque_storage =
-            type_tree.generic_type == Some(GenericType::SmallVec) && child.array_len.is_none();
-        #[cfg(feature = "smallvec")]
-        let child = if type_tree.generic_type == Some(GenericType::SmallVec) && !opaque_storage {
-            child
-                .children
-                .as_ref()
-                .and_then(|children| children.first())
-                .unwrap_or(child)
-        } else {
-            child
-        };
-
         let unique = matches!(type_tree.generic_type, Some(GenericType::Set));
 
         let inline_child = inline_type.and_then(|ty| inline_child_type(ty, 0));
-        #[cfg(feature = "smallvec")]
-        let inline_child = if type_tree.generic_type == Some(GenericType::SmallVec) {
-            inline_child.and_then(|ty| inline_child_type(ty, 0))
-        } else {
-            inline_child
-        };
-
-        #[cfg(feature = "smallvec")]
-        let opaque_item = if opaque_storage {
-            let path = type_tree.path.as_ref().expect("SmallVec type path");
-            let item = quote!(<#path as ::std::iter::IntoIterator>::Item);
-            let inline = features.is_inline();
-            let no_recursion = pop_feature!(features => Feature::NoRecursion(_)).is_some();
-            let _ = pop_feature!(features => Feature::Inline(_));
-            let schema = if no_recursion {
-                quote! {{
-                    let name = components.assign_name::<#item>(#oapi::oapi::naming::NameRule::Auto);
-                    #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(name))
-                }}
-            } else if inline {
-                quote!(<#item as #oapi::oapi::ComposeSchema>::compose(components, ::std::vec::Vec::new()))
-            } else {
-                quote!(<#item as #oapi::oapi::ToSchema>::to_schema(components))
-            };
-            let annotations = features.try_to_token_stream()?;
-            Some(
-                quote!(#oapi::oapi::schema::annotate_schema((#schema).into(),
-                #oapi::oapi::Object::new().schema_type(#oapi::oapi::SchemaType::AnyValue) #annotations)),
-            )
-        } else {
-            None
-        };
-
         let component_schema = Self::new_inner(
             ComponentSchemaProps {
                 type_tree: child,
@@ -452,8 +394,6 @@ impl ComponentSchema {
             inline_child,
         )?
         .to_token_stream();
-        #[cfg(feature = "smallvec")]
-        let component_schema = opaque_item.unwrap_or(component_schema);
 
         let unique = match unique {
             true => quote! {

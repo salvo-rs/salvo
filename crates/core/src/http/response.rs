@@ -101,7 +101,7 @@ pub struct Response {
     #[cfg(feature = "cookie")]
     pub(crate) cookies: OnceLock<CookieJar>,
     #[cfg(feature = "cookie")]
-    original_cookie_headers: SmallVec<[HeaderValue; 1]>,
+    original_cookie_headers: SmallVec<HeaderValue, 1>,
     /// The HTTP body.
     pub body: ResBody,
     /// Used to store extra data derived from the underlying protocol.
@@ -252,7 +252,7 @@ impl Response {
     #[inline]
     #[must_use]
     pub(crate) fn with_cookie_headers(request_headers: &HeaderMap) -> Self {
-        let original_cookie_headers: SmallVec<[HeaderValue; 1]> = request_headers
+        let original_cookie_headers: SmallVec<HeaderValue, 1> = request_headers
             .get_all(http::header::COOKIE)
             .iter()
             .cloned()

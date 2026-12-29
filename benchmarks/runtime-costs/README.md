@@ -33,6 +33,9 @@ The output directory must stay in this checkout. The runner creates detached
 before/after worktrees inside it, copies the **same fixture** into both, resolves
 one dependency lock and builds both with its external dependencies pinned. Local
 path package entries are refreshed offline to match each revision's versions.
+The fixture declares smallvec 2 as an inactive optional dependency so that
+comparisons spanning the migration from smallvec 1 resolve both versions up
+front. Each revision of Salvo still builds with its own declared dependencies.
 Cargo may prune unused optional dependencies; removed packages are recorded in
 `summary.json` and the comparison report. New external packages or changes to
 any remaining external lock entry (including version, source, checksum and
@@ -99,7 +102,7 @@ a Router, so linker dead stripping means its size is not a representative
 full-feature application size. Build costs include compilation of enabled
 libraries even when the smoke binary does not call them.
 
-CI uses Ubuntu 24.04/Rust 1.95.0, runs the complete comparison and feature matrix,
+CI uses Ubuntu 24.04 with stable Rust, runs the complete comparison and feature matrix,
 and archives evidence for 30 days. It excludes the nested revision worktrees and
 their large targets from uploads. Shared-runner timing is informational; correctness
 or profiling failures fail CI, noisy throughput alone does not.

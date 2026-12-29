@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use super::PathParams;
 use super::path_params::CapturedPath;
 
-type PathParts = SmallVec<[PathPart; 8]>;
+type PathParts = SmallVec<PathPart, 8>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PathPart {

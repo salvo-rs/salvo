@@ -1,8 +1,8 @@
 # Clippy policy
 
 CI runs Clippy (rather than only installing the component) on the full workspace,
-all targets and all features on Rust 1.99.1. The separate MSRV job remains responsible
-for Rust 1.95 compatibility. Update the lint toolchain deliberately so new compiler
+all targets and all features on Rust 1.100.0. The separate MSRV job remains responsible
+for Rust 1.100 compatibility. Update the lint toolchain deliberately so new compiler
 diagnostics can be reviewed together with the existing warning baseline.
 
 The hard gate enforces all zero-baseline correctness, concurrency, safety, and

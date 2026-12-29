@@ -2,7 +2,7 @@
 name = "salvo-runtime-costs"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 publish = false
 
 [workspace]
@@ -11,6 +11,9 @@ publish = false
 salvo_core = { path = "../../crates/core", default-features = false, features = ["server", "server-handle", "http1", "test", "cookie"] }
 salvo_extra = { path = "../../crates/extra", default-features = false, features = ["tower-compat"] }
 serde = { version = "1", features = ["derive"] }
+# Resolve smallvec 2 in both locks when comparing against pre-migration Salvo.
+# Leave it disabled so only salvo_core decides which version gets compiled.
+smallvec = { version = "2", optional = true }
 stats_alloc = "0.1.10"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util"] }
 tower = { version = "0.5", features = ["util"] }

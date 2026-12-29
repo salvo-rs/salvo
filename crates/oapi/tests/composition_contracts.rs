@@ -442,37 +442,32 @@ async fn skipped_headers_are_not_decoded_but_serialize_only_skips_are_extracted(
 #[cfg(feature = "smallvec")]
 #[test]
 fn smallvec_array_capacity_is_not_a_json_element_or_length_constraint() {
-    type Storage = [u8; 4];
-    type ChildStorage = [Child; 2];
+    type Byte = u8;
     #[derive(Serialize, ToSchema)]
     struct Values {
-        values: smallvec::SmallVec<[u8; 4]>,
-        aliases: smallvec::SmallVec<Storage>,
+        values: smallvec::SmallVec<Byte, 4>,
         #[salvo(schema(inline))]
-        children: smallvec::SmallVec<[Child; 2]>,
-        #[salvo(schema(inline))]
-        child_aliases: smallvec::SmallVec<ChildStorage>,
+        children: smallvec::SmallVec<Child, 2>,
+        pairs: smallvec::SmallVec<[u16; 2], 4>,
     }
-    let direct = schema::<smallvec::SmallVec<[u8; 4]>>();
-    let composed = json!(smallvec::SmallVec::<[u8; 4]>::compose(
+    let direct = schema::<smallvec::SmallVec<u8, 4>>();
+    let composed = json!(smallvec::SmallVec::<u8, 4>::compose(
         &mut Components::new(),
         vec![]
     ));
     let derived = schema::<Values>();
-    for result in [
-        &direct,
-        &composed,
-        &derived["properties"]["values"],
-        &derived["properties"]["aliases"],
-    ] {
+    for result in [&direct, &composed, &derived["properties"]["values"]] {
+        assert_eq!(result["type"], "array");
         assert_eq!(result["items"]["type"], "integer");
+        assert!(result.get("minItems").is_none());
         assert!(result.get("maxItems").is_none());
     }
     assert_eq!(derived["properties"]["children"]["items"]["type"], "object");
-    assert_eq!(
-        derived["properties"]["child_aliases"]["items"]["type"],
-        "object"
-    );
+    let pairs = &derived["properties"]["pairs"];
+    assert!(pairs.get("maxItems").is_none());
+    assert_eq!(pairs["items"]["minItems"], 2);
+    assert_eq!(pairs["items"]["maxItems"], 2);
+    assert_eq!(pairs["items"]["items"]["type"], "integer");
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
