@@ -444,7 +444,9 @@ async fn process_web_transport(
 
 fn valid_webtransport_target(uri: &http::Uri) -> bool {
     uri.scheme() == Some(&http::uri::Scheme::HTTPS)
-        && uri.authority().is_some()
+        && uri
+            .authority()
+            .is_some_and(crate::http::request::is_valid_http_authority)
         && uri.path().starts_with('/')
 }
 
@@ -643,11 +645,22 @@ mod tests {
 
     #[test]
     fn webtransport_requires_an_absolute_https_target() {
-        for target in ["/chat", "example.org:443", "http://example.org/chat"] {
+        for target in [
+            "/chat",
+            "example.org:443",
+            "http://example.org/chat",
+            "https://user@example.org/chat",
+            "https://example.org:65536/chat",
+            "https://example.org:99999/chat",
+            "https://example.org:/chat",
+        ] {
             assert!(!valid_webtransport_target(&target.parse().unwrap()));
         }
         assert!(valid_webtransport_target(
             &"https://example.org/chat".parse().unwrap()
+        ));
+        assert!(valid_webtransport_target(
+            &"https://example.org:443/chat".parse().unwrap()
         ));
     }
 

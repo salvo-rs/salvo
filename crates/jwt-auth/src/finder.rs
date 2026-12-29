@@ -149,6 +149,33 @@ mod tests {
 
         assert_eq!(finder.find_token(&mut req).await.as_deref(), Some("token"));
     }
+
+    #[tokio::test]
+    async fn cookie_finder_prefers_first_duplicate_and_skips_blank_shadow() {
+        let finder = CookieFinder::new("token");
+
+        let mut req = Request::new();
+        req.headers_mut().insert(
+            salvo_core::http::header::COOKIE,
+            "token=valid_specific; token=injected_parent"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            finder.find_token(&mut req).await.as_deref(),
+            Some("valid_specific")
+        );
+
+        let mut blank_shadow = Request::new();
+        blank_shadow.headers_mut().insert(
+            salvo_core::http::header::COOKIE,
+            "token=; token=valid_token".parse().unwrap(),
+        );
+        assert_eq!(
+            finder.find_token(&mut blank_shadow).await.as_deref(),
+            Some("valid_token")
+        );
+    }
 }
 
 /// Extracts JWT tokens from request form data.
@@ -364,10 +391,78 @@ impl CookieFinder {
 impl JwtTokenFinder for CookieFinder {
     #[inline]
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        if allows_method(self.allowed_methods.as_deref(), req.method()) {
-            non_blank(req.cookie(&self.cookie_name).map(|c| c.value().to_owned()))
+        if !allows_method(self.allowed_methods.as_deref(), req.method()) {
+            return None;
+        }
+        let has_delta = req
+            .cookies()
+            .delta()
+            .any(|cookie| cookie.name() == self.cookie_name);
+        if has_delta || !req.headers().contains_key(salvo_core::http::header::COOKIE) {
+            return non_blank(req.cookie(&self.cookie_name).map(|c| c.value().to_owned()));
+        }
+
+        // Follow Salvo's deterministic First-Wins `CookieJar` policy while skipping
+        // blank leading duplicates (and honoring upstream `CookieJar` mutations).
+        // Per RFC 6265 §4.2.2, servers should not rely on RFC 6265 §5.4 serialization
+        // order alone for security isolation; use `__Host-` cookie prefixes or
+        // distinct cookie names/signing keys across security boundaries.
+        let mut first_header_value: Option<String> = None;
+        let mut first_non_blank: Option<String> = None;
+        for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
+            let Ok(header) = header.to_str() else {
+                continue;
+            };
+            for pair in header.split(';').map(str::trim) {
+                let Ok(cookie) = salvo_core::http::cookie::Cookie::parse(pair) else {
+                    continue;
+                };
+                if cookie.name() != self.cookie_name {
+                    continue;
+                }
+                let decoded = if cookie.value().contains('%') {
+                    let Ok(decoded) = percent_decode_utf8(cookie.value()) else {
+                        continue;
+                    };
+                    decoded
+                } else {
+                    cookie.value().to_owned()
+                };
+                if first_header_value.is_none() {
+                    first_header_value = Some(decoded.clone());
+                }
+                if first_non_blank.is_none() && !decoded.trim().is_empty() {
+                    first_non_blank = Some(decoded);
+                }
+            }
+        }
+
+        let jar_value = req.cookie(&self.cookie_name).map(|c| c.value());
+        if jar_value != first_header_value.as_deref() {
+            return non_blank(jar_value.map(str::to_owned));
+        }
+        first_non_blank
+    }
+}
+
+fn percent_decode_utf8(value: &str) -> Result<String, std::string::FromUtf8Error> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
         } else {
-            None
+            out.push(bytes[i]);
+            i += 1;
         }
     }
+    String::from_utf8(out)
 }

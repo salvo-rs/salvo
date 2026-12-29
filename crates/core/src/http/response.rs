@@ -271,6 +271,8 @@ impl Response {
 
     #[cfg(feature = "cookie")]
     fn parse_original_cookie_headers(headers: &[HeaderValue]) -> CookieJar {
+        // Match `Request`'s deterministic First-Wins `CookieJar` policy
+        // (see `cookies_from_headers` and RFC 6265 §4.2.2 / §5.4).
         let mut cookies = CookieJar::new();
         for header in headers {
             if let Ok(header) = header.to_str() {
@@ -278,7 +280,9 @@ impl Response {
                     let Some(cookie) = crate::http::parse_cookie_with_raw_name(pair) else {
                         continue;
                     };
-                    cookies.add_original(cookie);
+                    if cookies.get(cookie.name()).is_none() {
+                        cookies.add_original(cookie);
+                    }
                 }
             }
         }

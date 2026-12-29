@@ -681,7 +681,7 @@ where
         }
 
         let mut candidates = Vec::new();
-        let mut last_header_value: Option<String> = None;
+        let mut first_header_value: Option<String> = None;
         for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
             let Ok(header) = header.to_str() else {
                 continue;
@@ -701,15 +701,19 @@ where
                 if candidates.len() < MAX_SIGNATURE_CHECKS {
                     candidates.push(decoded_value.clone());
                 }
-                last_header_value = Some(decoded_value);
+                if first_header_value.is_none() {
+                    first_header_value = Some(decoded_value);
+                }
             }
         }
 
         // Respect upstream middleware edits to `req.cookies_mut()` (such as clearing
-        // the jar or replacing the original cookie) whenever the jar diverges from
-        // the parsed wire `Cookie` header state.
+        // the jar or replacing the original cookie) whenever Salvo's deterministic
+        // First-Wins `CookieJar` diverges from the first wire `Cookie` value.
+        // Otherwise verify bounded wire candidates in order so forged duplicates
+        // cannot shadow a valid signed session cookie (RFC 6265 §4.2.2 / §5.4).
         let jar_value = req.cookies().get(&self.cookie_name).map(Cookie::value);
-        if jar_value != last_header_value.as_deref() {
+        if jar_value != first_header_value.as_deref() {
             let cookie_value = jar_value.and_then(|val| self.verify_signature(val).ok());
             return self.load(cookie_value).await;
         }

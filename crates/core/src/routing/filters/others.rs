@@ -221,59 +221,86 @@ impl HostFilter {
     }
 }
 
-/// Split an authority into its host and optional port.
-///
-/// Handles bracketed IPv6 literals such as `[::1]` and `[::1]:8080` correctly; a
-/// naive `rsplit_once(':')` would split inside the address.
-fn split_host_port(authority: &str) -> (&str, Option<&str>) {
-    if authority.starts_with('[') {
-        // IPv6 literal: the host ends at the closing bracket.
-        if let Some(close) = authority.find(']') {
-            let host = &authority[..=close];
-            let port = authority[close + 1..]
-                .strip_prefix(':')
-                .filter(|p| !p.is_empty());
-            return (host, port);
-        }
+pub(crate) enum HostLookup<'a> {
+    Present(std::borrow::Cow<'a, str>),
+    Absent,
+    Invalid,
+}
+
+enum RequestAuthority<'a> {
+    Borrowed(&'a crate::http::uri::Authority),
+    #[cfg(not(feature = "fix-http1-request-uri"))]
+    Parsed(crate::http::uri::Authority),
+    Absent,
+    Invalid,
+}
+
+fn request_authority(req: &Request) -> RequestAuthority<'_> {
+    if let Some(authority) = req.uri().authority() {
+        return if crate::http::request::is_valid_http_authority(authority) {
+            RequestAuthority::Borrowed(authority)
+        } else {
+            RequestAuthority::Invalid
+        };
     }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
+    // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
+    // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
+    #[cfg(not(feature = "fix-http1-request-uri"))]
+    if let Some(raw) = req.headers().get(crate::http::header::HOST) {
+        return if raw.is_empty() {
+            RequestAuthority::Absent
+        } else {
+            match crate::http::request::parse_valid_host_header(raw) {
+                Some(authority) => RequestAuthority::Parsed(authority),
+                None => RequestAuthority::Invalid,
+            }
+        };
     }
+    #[cfg(feature = "fix-http1-request-uri")]
+    if req.has_pending_http1_host() {
+        return if req.pending_http1_host_is_empty() {
+            RequestAuthority::Absent
+        } else {
+            RequestAuthority::Invalid
+        };
+    }
+    RequestAuthority::Absent
 }
 
 impl HostFilter {
-    #[inline]
-    pub(crate) fn request_host(req: &Request) -> Option<&str> {
-        // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
-        // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
-        #[cfg(feature = "fix-http1-request-uri")]
-        let host = req.uri().authority().map(|a| a.as_str());
-        #[cfg(not(feature = "fix-http1-request-uri"))]
-        let host = req.uri().authority().map(|a| a.as_str()).or_else(|| {
-            req.headers()
-                .get(crate::http::header::HOST)
-                .and_then(|h| h.to_str().ok())
-        });
-        host.map(|h| split_host_port(h).0)
-    }
-
-    pub(crate) fn lookup_key(req: &Request) -> Option<std::borrow::Cow<'_, str>> {
-        Self::request_host(req).map(|host| {
-            if host.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(host.to_ascii_lowercase())
-            } else {
-                std::borrow::Cow::Borrowed(host)
+    pub(crate) fn lookup_key(req: &Request) -> HostLookup<'_> {
+        match request_authority(req) {
+            RequestAuthority::Borrowed(authority) => {
+                let host = authority.host();
+                if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                    HostLookup::Present(std::borrow::Cow::Owned(host.to_ascii_lowercase()))
+                } else {
+                    HostLookup::Present(std::borrow::Cow::Borrowed(host))
+                }
             }
-        })
+            #[cfg(not(feature = "fix-http1-request-uri"))]
+            RequestAuthority::Parsed(authority) => HostLookup::Present(std::borrow::Cow::Owned(
+                authority.host().to_ascii_lowercase(),
+            )),
+            RequestAuthority::Absent => HostLookup::Absent,
+            RequestAuthority::Invalid => HostLookup::Invalid,
+        }
     }
 
     #[inline]
     fn matches_request(&self, req: &Request) -> bool {
         // Host names are case-insensitive (RFC 9110 section 4.2.3).
-        Self::request_host(req)
-            .map(|h| h.eq_ignore_ascii_case(&self.host))
-            .unwrap_or(self.fallback)
+        match request_authority(req) {
+            RequestAuthority::Borrowed(authority) => {
+                authority.host().eq_ignore_ascii_case(&self.host)
+            }
+            #[cfg(not(feature = "fix-http1-request-uri"))]
+            RequestAuthority::Parsed(authority) => {
+                authority.host().eq_ignore_ascii_case(&self.host)
+            }
+            RequestAuthority::Absent => self.fallback,
+            RequestAuthority::Invalid => false,
+        }
     }
 }
 
@@ -370,20 +397,19 @@ impl PortFilter {
 impl PortFilter {
     #[inline]
     fn matches_request(&self, req: &Request) -> bool {
-        // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
-        // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
-        #[cfg(feature = "fix-http1-request-uri")]
-        let host = req.uri().authority().map(|a| a.as_str());
-        #[cfg(not(feature = "fix-http1-request-uri"))]
-        let host = req.uri().authority().map(|a| a.as_str()).or_else(|| {
-            req.headers()
-                .get(crate::http::header::HOST)
-                .and_then(|h| h.to_str().ok())
-        });
-        host.and_then(|h| split_host_port(h).1)
-            .and_then(|p| p.parse::<u16>().ok())
-            .map(|p| p == self.port)
-            .unwrap_or(self.fallback)
+        match request_authority(req) {
+            RequestAuthority::Borrowed(authority) => authority
+                .port_u16()
+                .map(|p| p == self.port)
+                .unwrap_or(self.fallback),
+            #[cfg(not(feature = "fix-http1-request-uri"))]
+            RequestAuthority::Parsed(authority) => authority
+                .port_u16()
+                .map(|p| p == self.port)
+                .unwrap_or(self.fallback),
+            RequestAuthority::Absent => self.fallback,
+            RequestAuthority::Invalid => false,
+        }
     }
 }
 
@@ -443,20 +469,64 @@ impl Debug for PortFilter {
 mod tests {
     use super::*;
 
-    #[test]
-    fn split_host_port_handles_ipv4_and_ipv6() {
-        assert_eq!(split_host_port("example.com"), ("example.com", None));
-        assert_eq!(
-            split_host_port("example.com:8080"),
-            ("example.com", Some("8080"))
-        );
-        // IPv6 literals must not be split inside the address.
-        assert_eq!(split_host_port("[::1]"), ("[::1]", None));
-        assert_eq!(split_host_port("[::1]:8080"), ("[::1]", Some("8080")));
-        assert_eq!(
-            split_host_port("[2001:db8::1]:443"),
-            ("[2001:db8::1]", Some("443"))
-        );
+    #[tokio::test]
+    async fn host_and_port_filters_handle_ipv6_and_reject_userinfo() {
+        for (uri, expected_host, expected_port) in [
+            ("http://example.com/", Some("example.com"), None),
+            ("http://example.com:8080/", Some("example.com"), Some(8080)),
+            ("http://[::1]/", Some("[::1]"), None),
+            ("http://[::1]:8080/", Some("[::1]"), Some(8080)),
+            (
+                "https://[2001:db8::1]:443/",
+                Some("[2001:db8::1]"),
+                Some(443),
+            ),
+            ("http://admin.internal:x@evil.com/secret", None, None),
+            (
+                "http://admin.internal:8080@evil.com:9090/secret",
+                None,
+                None,
+            ),
+            ("http://user@[::1]:8080/", None, None),
+        ] {
+            let mut req = Request::new();
+            *req.uri_mut() = uri.parse().unwrap();
+            let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+            if let Some(host) = expected_host {
+                assert!(
+                    HostFilter::new(host).filter(&mut req, &mut state).await,
+                    "expected host {host} to match {uri}"
+                );
+            } else {
+                for candidate in ["admin.internal", "evil.com", "[::1]"] {
+                    assert!(
+                        !HostFilter::new(candidate)
+                            .fallback(true)
+                            .filter(&mut req, &mut state)
+                            .await,
+                        "userinfo URI {uri} must not match host {candidate} or fallback"
+                    );
+                }
+            }
+
+            if let Some(port) = expected_port {
+                assert!(
+                    PortFilter::new(port).filter(&mut req, &mut state).await,
+                    "expected port {port} to match {uri}"
+                );
+            } else if expected_host.is_none() {
+                for port in [80, 443, 8080, 9090] {
+                    assert!(
+                        !PortFilter::new(port)
+                            .fallback(true)
+                            .filter(&mut req, &mut state)
+                            .await,
+                        "userinfo URI {uri} must not match port {port} or fallback"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -540,6 +610,100 @@ mod tests {
         assert!(
             SchemeFilter::new(Scheme::HTTP)
                 .filter(&mut req, &mut state)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn overflowing_or_empty_colon_ports_do_not_match_host_or_port_fallback() {
+        use crate::http::ReqBody;
+
+        // 1. Explicit URI authorities with overflowing u16 ports or empty colon `:`.
+        for bad_uri in [
+            "http://example.com:65536/",
+            "http://example.com:99999/",
+            "http://example.com:00000099999/",
+            "http://example.com:/",
+            "http://example.com:+8080/",
+            "http://[::1]:65536/",
+            "http://[::1]:99999/",
+            "http://[::1]:/",
+        ] {
+            let mut req = Request::new();
+            *req.uri_mut() = bad_uri.parse().unwrap();
+            let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+            assert!(
+                !PortFilter::new(8080)
+                    .fallback(true)
+                    .filter(&mut req, &mut state)
+                    .await,
+                "invalid port in {bad_uri} must not trigger PortFilter::fallback(true)"
+            );
+            for host in ["example.com", "[::1]"] {
+                assert!(
+                    !HostFilter::new(host)
+                        .fallback(true)
+                        .filter(&mut req, &mut state)
+                        .await,
+                    "invalid port in {bad_uri} must not match HostFilter({host}) or fallback"
+                );
+            }
+        }
+
+        // 2. Origin-form HTTP/1 requests carrying malformed `Host` ports.
+        for bad_host in [
+            "example.com:65536",
+            "example.com:99999",
+            "example.com:00000099999",
+            "example.com:",
+            "example.com:+8080",
+            "[::1]:65536",
+            "[::1]:99999",
+            "[::1]:",
+        ] {
+            let hyper_req = hyper::Request::builder()
+                .uri("/check")
+                .header(crate::http::header::HOST, bad_host)
+                .body(ReqBody::None)
+                .unwrap();
+            let mut req = Request::from_hyper(hyper_req, Scheme::HTTP);
+            #[cfg(feature = "fix-http1-request-uri")]
+            req.defer_http1_uri_fix();
+            let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+            assert!(
+                !PortFilter::new(8080)
+                    .fallback(true)
+                    .filter(&mut req, &mut state)
+                    .await,
+                "invalid Host {bad_host} must not trigger PortFilter::fallback(true)"
+            );
+            for host in ["example.com", "[::1]"] {
+                assert!(
+                    !HostFilter::new(host)
+                        .fallback(true)
+                        .filter(&mut req, &mut state)
+                        .await,
+                    "invalid Host {bad_host} must not match HostFilter({host}) or fallback"
+                );
+            }
+        }
+
+        // 3. Valid portless authority still honors `PortFilter::fallback(true)`.
+        let mut valid_portless = Request::new();
+        *valid_portless.uri_mut() = "http://example.com/".parse().unwrap();
+        let mut state = PathState::from_owned_path("/".to_owned());
+        assert!(
+            PortFilter::new(8080)
+                .fallback(true)
+                .filter(&mut valid_portless, &mut state)
+                .await
+        );
+        assert!(
+            !PortFilter::new(8080)
+                .fallback(false)
+                .filter(&mut valid_portless, &mut state)
                 .await
         );
     }

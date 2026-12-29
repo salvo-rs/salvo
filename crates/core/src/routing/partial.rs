@@ -8,6 +8,7 @@ use std::sync::Arc;
 use http::Method;
 
 use super::compiled::service_chain;
+use super::filters::HostLookup;
 use super::{CompiledRouter, HostFilter, MethodFilter, PathFilter, PathState, Router};
 use crate::{Handler, Request};
 
@@ -222,12 +223,14 @@ impl ChildIndex {
         };
         consider(&self.other);
         if !self.hosts.is_empty() {
-            if let Some(host) = HostFilter::lookup_key(req) {
-                if let Some(list) = self.hosts.get(host.as_ref()) {
-                    consider(list);
+            match HostFilter::lookup_key(req) {
+                HostLookup::Present(host) => {
+                    if let Some(list) = self.hosts.get(host.as_ref()) {
+                        consider(list);
+                    }
                 }
-            } else {
-                consider(&self.missing_host);
+                HostLookup::Absent => consider(&self.missing_host),
+                HostLookup::Invalid => {}
             }
         }
         let mut node = &self.paths;
