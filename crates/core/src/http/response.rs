@@ -278,7 +278,9 @@ impl Response {
                     let Some(cookie) = crate::http::parse_cookie_with_raw_name(pair) else {
                         continue;
                     };
-                    cookies.add_original(cookie);
+                    if cookies.get(cookie.name()).is_none() {
+                        cookies.add_original(cookie);
+                    }
                 }
             }
         }

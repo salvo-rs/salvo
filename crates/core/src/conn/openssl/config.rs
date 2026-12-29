@@ -41,7 +41,9 @@ impl Keycert {
     #[inline]
     pub fn key_from_path(mut self, path: impl AsRef<Path>) -> IoResult<Self> {
         let mut file = File::open(path.as_ref())?;
-        file.read_to_end(&mut self.key)?;
+        let mut key = Vec::new();
+        file.read_to_end(&mut key)?;
+        self.key = key;
         Ok(self)
     }
 
@@ -57,7 +59,9 @@ impl Keycert {
     #[inline]
     pub fn cert_from_path(mut self, path: impl AsRef<Path>) -> IoResult<Self> {
         let mut file = File::open(path.as_ref())?;
-        file.read_to_end(&mut self.cert)?;
+        let mut cert = Vec::new();
+        file.read_to_end(&mut cert)?;
+        self.cert = cert;
         Ok(self)
     }
 
@@ -245,5 +249,24 @@ mod tests {
         assert_eq!(client_protocol(b"\x04xh2y", b"h2"), None);
         assert_eq!(client_protocol(b"\x03h2", b"h2"), None);
         assert_eq!(client_protocol(b"\x00", b""), None);
+    }
+
+    #[test]
+    fn key_and_cert_from_path_replace_previous_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.pem");
+        let cert_path = dir.path().join("cert.pem");
+        std::fs::write(&key_path, b"new-key").unwrap();
+        std::fs::write(&cert_path, b"new-cert").unwrap();
+
+        let mut kc = Keycert::new()
+            .with_key(b"stale-key".to_vec())
+            .with_cert(b"stale-cert".to_vec())
+            .key_from_path(&key_path)
+            .unwrap()
+            .cert_from_path(&cert_path)
+            .unwrap();
+        assert_eq!(kc.key().unwrap(), b"new-key");
+        assert_eq!(kc.cert().unwrap(), b"new-cert");
     }
 }

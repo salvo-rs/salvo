@@ -309,13 +309,28 @@ pub(crate) struct HyperHandlerState {
 }
 
 enum RouteMiss {
+    InvalidAuthority,
     InvalidPath,
     NotFound,
     MethodNotAllowed(Vec<Method>),
 }
 
+fn has_userinfo_authority(req: &Request) -> bool {
+    req.raw_uri()
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+        || req
+            .headers()
+            .get_all(http::header::HOST)
+            .iter()
+            .any(|host| host.as_bytes().contains(&b'@'))
+}
+
 impl HyperHandlerState {
     async fn route(&self, req: &mut Request, conn: &ConnCtrl) -> Result<FlowCtrl, RouteMiss> {
+        if has_userinfo_authority(req) {
+            return Err(RouteMiss::InvalidAuthority);
+        }
         let (result, mut params) = match &self.compiled_router {
             RoutingPlan::Full(compiled) => {
                 let mut path_state =
@@ -510,12 +525,15 @@ impl HyperHandler {
                     res.status_code.get_or_insert(StatusCode::OK);
                 }
                 Err(miss) => {
-                    let status = match miss {
-                        RouteMiss::InvalidPath => StatusCode::BAD_REQUEST,
-                        RouteMiss::NotFound => StatusCode::NOT_FOUND,
+                    let (status, bad_request_brief) = match miss {
+                        RouteMiss::InvalidAuthority => {
+                            (StatusCode::BAD_REQUEST, "invalid request authority")
+                        }
+                        RouteMiss::InvalidPath => (StatusCode::BAD_REQUEST, "invalid request path"),
+                        RouteMiss::NotFound => (StatusCode::NOT_FOUND, ""),
                         RouteMiss::MethodNotAllowed(methods) => {
                             allowed = methods;
-                            StatusCode::METHOD_NOT_ALLOWED
+                            (StatusCode::METHOD_NOT_ALLOWED, "")
                         }
                     };
                     res.status_code = Some(status);
@@ -532,7 +550,7 @@ impl HyperHandler {
                         && res.status_code == Some(status)
                         && res.body.is_none()
                     {
-                        res.render(StatusError::bad_request().brief("invalid request path"));
+                        res.render(StatusError::bad_request().brief(bad_request_brief));
                     }
                 }
             }
@@ -693,11 +711,15 @@ fn reconcile_host(request: &mut Request) {
     let Some(authority) = request.raw_uri().authority() else {
         return;
     };
+    // Requests containing deprecated URI userinfo are rejected with 400 Bad Request
+    // before routing (RFC 9110 §4.2.4); never rewrite Host by stripping userinfo.
+    if authority.as_str().contains('@') {
+        return;
+    }
     if !request.headers().contains_key(HOST) {
         return;
     }
-    // User information must never become part of a Host field.
-    let host = authority.as_str().rsplit('@').next().unwrap_or_default();
+    let host = authority.as_str();
     let mut values = request.headers().get_all(HOST).iter();
     if values
         .next()
@@ -750,6 +772,10 @@ mod tests {
             ("https://example.org:8443/path", "example.org:8443"),
             ("https://[::1]:8443/path", "[::1]:8443"),
             ("/relative", "original.example"),
+            (
+                "http://admin.internal:x@evil.com/secret",
+                "original.example",
+            ),
         ] {
             let mut req = Request::new();
             req.set_uri(target.parse().unwrap());
@@ -758,6 +784,135 @@ mod tests {
             super::reconcile_host(&mut req);
             assert_eq!(req.headers()[HOST], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn userinfo_in_authority_or_host_is_rejected_with_400() {
+        use hyper::service::Service as _;
+
+        #[handler]
+        async fn unreachable_admin() -> &'static str {
+            panic!("userinfo authority must never reach a host-filtered route");
+        }
+
+        #[handler]
+        async fn ok_ipv6() -> &'static str {
+            "ipv6-ok"
+        }
+
+        for dynamic in [false, true] {
+            let mut router = Router::new()
+                .push(
+                    Router::with_host("admin.internal")
+                        .path("secret")
+                        .get(unreachable_admin),
+                )
+                .push(
+                    Router::with_host("evil.com")
+                        .path("secret")
+                        .get(unreachable_admin),
+                )
+                .push(
+                    Router::with_host("[::1]")
+                        .port(8080)
+                        .path("ok")
+                        .get(ok_ipv6),
+                );
+            if dynamic {
+                router = router.push(Router::new().filter_fn(|_, _| false));
+            }
+            let service = Service::new(router);
+
+            // Valid bracketed IPv6 with port continues to route normally.
+            let mut res = TestClient::get("http://[::1]:8080/ok").send(&service).await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(res.take_string().await.unwrap(), "ipv6-ok");
+
+            let handler = service.hyper_handler(
+                crate::conn::SocketAddr::Unknown,
+                crate::conn::SocketAddr::Unknown,
+                http::uri::Scheme::HTTP,
+                None,
+                crate::ConnCtrl::new(),
+                None,
+            );
+
+            // HTTP/1 absolute-form & HTTP/2 / HTTP/3 `:authority` containing `userinfo@`.
+            for (uri, host_header) in [
+                ("http://admin.internal:x@evil.com/secret", Some("evil.com")),
+                ("http://user@[::1]:8080/ok", Some("[::1]:8080")),
+                ("https://admin.internal:x@evil.com/secret", None),
+                ("/secret", Some("admin.internal:x@evil.com")),
+                ("/ok", Some("user@[::1]:8080")),
+            ] {
+                let mut builder = hyper::Request::builder().method(http::Method::GET).uri(uri);
+                if let Some(host) = host_header {
+                    builder = builder.header(http::header::HOST, host);
+                }
+                let hyper_req = builder.body(crate::http::ReqBody::None).unwrap();
+                let hyper_res = handler.call(hyper_req).await.unwrap();
+                assert_eq!(
+                    hyper_res.status(),
+                    StatusCode::BAD_REQUEST,
+                    "dynamic={dynamic} uri={uri} host={host_header:?}"
+                );
+                assert!(!hyper_res.headers().contains_key(http::header::ALLOW));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(all(feature = "server", feature = "http1"))]
+    async fn http1_userinfo_requests_are_rejected_over_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::conn::Acceptor;
+
+        #[handler]
+        async fn unreachable_goal() {
+            panic!("a userinfo request reached the router goal");
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server = Server::new(acceptor);
+        let router = Router::new()
+            .push(
+                Router::with_host("admin.internal")
+                    .path("{**rest}")
+                    .goal(unreachable_goal),
+            )
+            .push(Router::with_path("{**rest}").goal(unreachable_goal));
+        let task = tokio::spawn(server.try_serve(router));
+
+        for raw_request in [
+            "GET http://admin.internal:x@evil.com/secret HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+            "GET /secret HTTP/1.1\r\nHost: admin.internal:x@evil.com\r\nConnection: close\r\n\r\n",
+            "GET http://user@[::1]:8080/secret HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n",
+        ] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(raw_request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_to_end(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let response = String::from_utf8(response).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 400 "),
+                "{raw_request:?}: {response}"
+            );
+        }
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
     }
 
     #[handler]

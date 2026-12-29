@@ -85,7 +85,9 @@ pub(crate) fn cookies_from_headers(headers: &HeaderMap) -> CookieJar {
                 let Some(cookie) = crate::http::parse_cookie_with_raw_name(pair) else {
                     continue;
                 };
-                cookies.add_original(cookie);
+                if cookies.get(cookie.name()).is_none() {
+                    cookies.add_original(cookie);
+                }
             }
         }
     }
@@ -556,6 +558,12 @@ impl Request {
         }
     }
 
+    #[cfg(feature = "fix-http1-request-uri")]
+    #[inline]
+    pub(crate) fn has_pending_http1_host(&self) -> bool {
+        self.pending_http1_host.is_some()
+    }
+
     /// Returns a reference to the associated URI.
     ///
     /// # Examples
@@ -573,6 +581,7 @@ impl Request {
                 if let Some(host) = host
                     .to_str()
                     .ok()
+                    .filter(|host| !host.contains('@'))
                     .and_then(|host| host.parse::<http::uri::Authority>().ok())
                 {
                     let mut uri_parts = self.uri.clone().into_parts();
@@ -1631,6 +1640,11 @@ impl Request {
             }
         } else {
             self.ensure_body_available()?;
+            if hyper::body::Body::size_hint(&self.body).lower() > max_size as u64 {
+                self.body = ReqBody::None;
+                self.body_failure = Some(BodyReadFailure::TooLarge);
+                return Err(ParseError::PayloadTooLarge);
+            }
             self.body_failure = Some(BodyReadFailure::Consumed);
             let body = std::mem::replace(&mut self.body, ReqBody::None);
             match Limited::new(body, max_size).collect().await {
@@ -1774,6 +1788,11 @@ impl Request {
                     return self.cache_form_result(result, true);
                 }
                 self.ensure_body_available()?;
+                if hyper::body::Body::size_hint(&self.body).lower() > max_size as u64 {
+                    self.body = ReqBody::None;
+                    self.body_failure = Some(BodyReadFailure::TooLarge);
+                    return Err(ParseError::PayloadTooLarge);
+                }
                 self.body_failure = Some(BodyReadFailure::Consumed);
                 let body = std::mem::replace(&mut self.body, ReqBody::None);
                 let limited = Limited::new(body, max_size);
@@ -3052,5 +3071,140 @@ Hello World\r\n\
             Err(ParseError::PayloadTooLarge)
         ));
         assert!(req.take_body_for_forwarding().is_err());
+    }
+
+    #[cfg(feature = "cookie")]
+    #[test]
+    fn duplicate_cookie_names_preserve_first_occurrence() {
+        let req = TestClient::get("https://app.example.com/admin")
+            .add_header(
+                "cookie",
+                "token=valid_specific; other=1; token=injected_parent",
+                true,
+            )
+            .add_header("cookie", "token=trailing_header; extra=2", false)
+            .build();
+
+        assert_eq!(req.cookie("token").unwrap().value(), "valid_specific");
+        assert_eq!(req.cookie("other").unwrap().value(), "1");
+        assert_eq!(req.cookie("extra").unwrap().value(), "2");
+
+        let res = Response::with_request_cookies(
+            &TestClient::get("https://app.example.com/admin")
+                .add_header(
+                    "cookie",
+                    "token=valid_specific; token=injected_parent",
+                    true,
+                )
+                .build(),
+        );
+        assert_eq!(res.cookie("token").unwrap().value(), "valid_specific");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_size_hint_fails_immediately_without_polling() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use hyper::body::{Body, Frame, SizeHint};
+
+        struct UnpolledOversizedBody {
+            announced: u64,
+        }
+
+        impl Body for UnpolledOversizedBody {
+            type Data = Bytes;
+            type Error = crate::BoxedError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                panic!("oversized body with known size_hint().lower() must not be polled");
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                SizeHint::with_exact(self.announced)
+            }
+        }
+
+        for content_type in [
+            "application/x-www-form-urlencoded",
+            #[cfg(feature = "multipart")]
+            "multipart/form-data; boundary=b",
+        ] {
+            for parse_form in [false, true] {
+                let mut req = TestClient::post("http://localhost/upload")
+                    .add_header("content-type", content_type, true)
+                    .build();
+                req.replace_body(ReqBody::Boxed {
+                    inner: Box::pin(UnpolledOversizedBody { announced: 1025 }),
+                    fuse_config: None,
+                });
+                let err = if parse_form {
+                    req.form_data_max_size(1024).await.unwrap_err()
+                } else {
+                    req.payload_with_max_size(1024).await.unwrap_err()
+                };
+                assert!(matches!(err, ParseError::PayloadTooLarge));
+                assert_consumed_body_cannot_be_retried(&mut req, true).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(all(feature = "server", feature = "http1", feature = "multipart"))]
+    async fn http1_oversized_content_length_rejects_multipart_before_reading_stream_or_tempdir() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::conn::Acceptor;
+        use crate::prelude::*;
+
+        #[handler]
+        async fn upload(req: &mut Request) -> Result<&'static str, ParseError> {
+            req.form_data_max_size(128).await?;
+            Ok("uploaded")
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server = Server::new(acceptor);
+        let task = tokio::spawn(server.try_serve(Router::with_path("upload").post(upload)));
+
+        // Declare Content-Length: 1048576 (> 128) and write only the first file part prefix,
+        // keeping the socket open without finishing the body. Without fast-fail, `form_data`
+        // would create a TempDir and block waiting for more body bytes.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /upload HTTP/1.1\r\n\
+Host: localhost\r\n\
+Content-Type: multipart/form-data; boundary=b\r\n\
+Content-Length: 1048576\r\n\
+\r\n\
+--b\r\n\
+Content-Disposition: form-data; name=\"f\"; filename=\"huge.bin\"\r\n\r\n\
+partial",
+            )
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("oversized Content-Length should fail immediately without waiting for body")
+            .unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response.starts_with("HTTP/1.1 413 "),
+            "expected 413 Payload Too Large, got: {response}"
+        );
+
+        task.abort();
+        let _ = task.await;
     }
 }

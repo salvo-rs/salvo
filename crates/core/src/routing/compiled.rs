@@ -5,7 +5,7 @@ use std::sync::Arc;
 use http::Method;
 use smallvec::SmallVec;
 
-use super::filters::{HostFilter, MethodFilter, PathFilter};
+use super::filters::{HostFilter, HostLookup, MethodFilter, PathFilter};
 use super::{FilterInfo, PathState, Router};
 use crate::{Handler, Request};
 
@@ -367,10 +367,12 @@ impl CompiledRouter {
         // order. A later exact HEAD still beats an earlier GET fallback.
         let host_root = if self.hosts.is_empty() {
             None
-        } else if let Some(key) = HostFilter::lookup_key(req) {
-            self.hosts.get(key.as_ref())
         } else {
-            self.missing_host.as_deref()
+            match HostFilter::lookup_key(req) {
+                HostLookup::Present(key) => self.hosts.get(key.as_ref()),
+                HostLookup::Absent => self.missing_host.as_deref(),
+                HostLookup::Invalid => None,
+            }
         };
         for root in host_root.into_iter().chain(std::iter::once(&self.root)) {
             self.search_node(

@@ -50,6 +50,7 @@ impl NativeTlsConfig {
     #[inline]
     #[must_use]
     pub fn pkcs12_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.pkcs12.clear();
         self.pkcs12_path = Some(path.as_ref().into());
         self
     }
@@ -58,6 +59,7 @@ impl NativeTlsConfig {
     #[inline]
     #[must_use]
     pub fn pkcs12(mut self, pkcs12: impl Into<Vec<u8>>) -> Self {
+        self.pkcs12_path = None;
         self.pkcs12 = pkcs12.into();
         self
     }
@@ -69,15 +71,23 @@ impl NativeTlsConfig {
         self
     }
 
-    /// Build identity
-    pub fn build_identity(mut self) -> IoResult<Identity> {
+    fn resolve_pkcs12(&mut self) -> IoResult<&[u8]> {
         if self.pkcs12.is_empty()
             && let Some(path) = &self.pkcs12_path
         {
             let mut file = File::open(path)?;
-            file.read_to_end(&mut self.pkcs12)?;
+            let mut pkcs12 = Vec::new();
+            file.read_to_end(&mut pkcs12)?;
+            self.pkcs12 = pkcs12;
         }
-        Identity::from_pkcs12(&self.pkcs12, &self.password).map_err(IoError::other)
+        Ok(&self.pkcs12)
+    }
+
+    /// Build identity
+    pub fn build_identity(mut self) -> IoResult<Identity> {
+        let password = self.password.clone();
+        let pkcs12 = self.resolve_pkcs12()?;
+        Identity::from_pkcs12(pkcs12, &password).map_err(IoError::other)
     }
 }
 
@@ -115,5 +125,34 @@ where
 
     fn into_stream(self) -> Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkcs12_and_pkcs12_path_replace_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let p12_path = dir.path().join("identity.p12");
+        std::fs::write(&p12_path, b"path-p12").unwrap();
+
+        let mut from_path = NativeTlsConfig::new()
+            .pkcs12(b"stale-inline".to_vec())
+            .pkcs12_path(&p12_path);
+        assert_eq!(from_path.resolve_pkcs12().unwrap(), b"path-p12");
+
+        let mut from_bytes = NativeTlsConfig::new()
+            .pkcs12_path(&p12_path)
+            .pkcs12(b"fresh-inline".to_vec());
+        assert!(from_bytes.pkcs12_path.is_none());
+        assert_eq!(from_bytes.resolve_pkcs12().unwrap(), b"fresh-inline");
+
+        let mut empty_override = NativeTlsConfig::new()
+            .pkcs12_path(&p12_path)
+            .pkcs12(Vec::new());
+        assert!(empty_override.pkcs12_path.is_none());
+        assert!(empty_override.resolve_pkcs12().unwrap().is_empty());
     }
 }
