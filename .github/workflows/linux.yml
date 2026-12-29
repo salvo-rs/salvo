@@ -18,6 +18,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
+env:
+  # nightly-2026-12-29 fails to compile asn1-rs 0.7.2 (E0308 in oid.rs).
+  # Return to rolling nightly once the dependency builds again.
+  CHECK_NIGHTLY: nightly-2026-12-28
+
 jobs:
   typos:
     name: Typos
@@ -37,7 +42,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.CHECK_NIGHTLY }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-udeps
@@ -112,7 +117,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.CHECK_NIGHTLY }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-hack
