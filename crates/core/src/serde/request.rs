@@ -83,10 +83,11 @@ where
     {
         match from_json_slice_with_path::<T>(data) {
             Ok(value) => return Ok(value),
-            // A type error can occur before Serde reaches a later value for
-            // the same key. Retry data errors through the last-value-wins map.
-            Err(err) if err.is_data() => {}
-            Err(err) => return Err(ParseError::SerdeJson(err)),
+            Err(err) if err.is_eof() || err.is_io() => return Err(ParseError::SerdeJson(err)),
+            // Retry data errors as well as syntax-classified conversion errors
+            // (such as `NumberOutOfRange` or invalid numeric/float map keys on
+            // an earlier duplicate member) through the `RawValue` last-value-wins map.
+            Err(_) => {}
         }
     }
     let deserializer = RequestDeserializer::new(req, depot, metadata)?;
@@ -322,6 +323,11 @@ impl<'de> RequestDeserializer<'de> {
                             return Err(unknown_field_parse_error(key, &allowed_body));
                         }
                     }
+                }
+                Payload::JsonStr(_) if allowed_body.is_empty() => {
+                    return Err(ParseError::Deserialize(ValError::custom(
+                        "expected an empty JSON object for strict empty body extractor",
+                    )));
                 }
                 Payload::JsonStr(_) => {}
             }
@@ -872,7 +878,7 @@ fn collect_denied_sources(
             }
         }
     }
-    if active_deny && metadata.fields.is_empty() {
+    if active_deny && !metadata.has_leaf_fields() {
         for source in &metadata.default_sources {
             match source.from {
                 SourceFrom::Body => *deny_body = true,
@@ -1676,13 +1682,31 @@ mod tests {
 
     #[tokio::test]
     async fn json_body_extraction_uses_last_duplicate_field() {
+        use std::collections::HashMap;
+
         #[derive(Deserialize, Extractible)]
         #[salvo(extract(default_source(from = "body", parse = "json")))]
         struct BodyOnly {
             id: i64,
         }
 
-        for body in [r#"{"id":1,"id":2}"#, r#"{"id":"ignored","id":2}"#] {
+        #[derive(Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct FloatBodyOnly {
+            id: f64,
+        }
+
+        #[derive(Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct NumericMapBodyOnly {
+            counts: HashMap<u32, u32>,
+        }
+
+        for body in [
+            r#"{"id":1,"id":2}"#,
+            r#"{"id":"ignored","id":2}"#,
+            r#"{"id":18446744073709551616,"id":2}"#,
+        ] {
             let mut req = TestClient::post("http://127.0.0.1:8698/items")
                 .add_header("content-type", "application/json", true)
                 .body(body)
@@ -1691,6 +1715,135 @@ mod tests {
             let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
             assert_eq!(extracted.id, 2);
         }
+
+        // `serde_json` classifies `NumberOutOfRange` (e.g. `1e400` for `f64`) as
+        // `Category::Syntax`, while `RawValue` retains the raw token and lets a
+        // later duplicate key overwrite it.
+        let mut float_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1e400,"id":2}"#)
+            .build();
+        let float_extracted: FloatBodyOnly = float_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(float_extracted.id, 2.0);
+
+        // Non-numeric map keys also produce a syntax-classified error in `serde_json`
+        // that must still be recoverable when overwritten by a later duplicate key.
+        let mut map_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"counts":{"not_u32":1},"counts":{"7":9}}"#)
+            .build();
+        let map_extracted: NumericMapBodyOnly = map_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(map_extracted.counts.get(&7), Some(&9));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::empty_enums)]
+    async fn empty_strict_body_extractor_parses_and_rejects_unexpected_fields() {
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[salvo(extract(default_source(from = "body")))]
+        struct EmptyStrictBody {}
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body")))]
+        struct EmptyBodyChild {}
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        struct FlattenedStrictChildParent {
+            #[salvo(extract(source(from = "query")))]
+            page: u32,
+            #[salvo(extract(flatten))]
+            guard: EmptyStrictBody,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        struct StrictParentFlatteningEmptyChild {
+            #[salvo(extract(source(from = "query")))]
+            page: u32,
+            #[salvo(extract(flatten))]
+            child: EmptyBodyChild,
+        }
+
+        let mut ok_empty_obj = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body("{}")
+            .build();
+        assert_eq!(
+            ok_empty_obj
+                .extract::<EmptyStrictBody>(&mut Depot::new())
+                .await
+                .unwrap(),
+            EmptyStrictBody {}
+        );
+
+        let mut bad_json = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"unexpected":1}"#)
+            .build();
+        let json_err = bad_json
+            .extract::<EmptyStrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            json_err.to_string().contains("field `unexpected`:"),
+            "unexpected json error: {json_err}"
+        );
+        assert!(
+            json_err.to_string().contains("there are no fields"),
+            "unexpected json error: {json_err}"
+        );
+
+        let mut bad_form = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/x-www-form-urlencoded", true)
+            .body("unexpected=1")
+            .build();
+        let form_err = bad_form
+            .extract::<EmptyStrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            form_err.to_string().contains("field `unexpected`:"),
+            "unexpected form error: {form_err}"
+        );
+
+        let mut bad_non_obj = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body("[1,2]")
+            .build();
+        assert!(
+            bad_non_obj
+                .extract::<EmptyStrictBody>(&mut Depot::new())
+                .await
+                .is_err()
+        );
+
+        let mut bad_flattened_child =
+            TestClient::post("http://127.0.0.1:8698/items?page=1&extra_query=allowed")
+                .add_header("content-type", "application/json", true)
+                .body(r#"{"unexpected":1}"#)
+                .build();
+        let child_err = bad_flattened_child
+            .extract::<FlattenedStrictChildParent>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            child_err.to_string().contains("field `unexpected`:"),
+            "unexpected child error: {child_err}"
+        );
+
+        let mut bad_inherited_parent = TestClient::post("http://127.0.0.1:8698/items?page=1")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"unexpected":1}"#)
+            .build();
+        let inherited_err = bad_inherited_parent
+            .extract::<StrictParentFlatteningEmptyChild>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            inherited_err.to_string().contains("field `unexpected`:"),
+            "unexpected inherited error: {inherited_err}"
+        );
     }
 
     #[tokio::test]

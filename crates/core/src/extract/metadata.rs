@@ -188,10 +188,34 @@ impl Metadata {
             })
     }
 
+    pub(crate) fn has_leaf_fields(&self) -> bool {
+        self.fields.iter().any(|field| {
+            if field.flatten {
+                field.metadata.is_some_and(Self::has_leaf_fields)
+            } else {
+                true
+            }
+        })
+    }
+
     /// Check is this type has body required.
     pub(crate) fn has_body_required(&self) -> bool {
+        self.has_body_required_with_deny(false)
+    }
+
+    fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
+        let active_deny = inherited_deny || self.deny_unknown_fields;
+        if active_deny
+            && !self.has_leaf_fields()
+            && self
+                .default_sources
+                .iter()
+                .any(|source| source.from == SourceFrom::Body)
+        {
+            return true;
+        }
         self.fields.iter().any(|field| {
-            field.has_body_required()
+            field.has_body_required_with_deny(active_deny)
                 || (field.sources.is_empty()
                     && !field.flatten
                     && self
@@ -312,11 +336,14 @@ impl Field {
     }
 
     /// Check is this field has body required.
-    pub(crate) fn has_body_required(&self) -> bool {
+    pub(crate) fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
         self.sources.iter().any(|s| s.from == SourceFrom::Body)
             // Flattened fields deserialize from the same request payload, so their
             // descendants must participate in deciding whether to read the body.
-            || (self.flatten && self.metadata.is_some_and(Metadata::has_body_required))
+            || (self.flatten
+                && self
+                    .metadata
+                    .is_some_and(|metadata| metadata.has_body_required_with_deny(inherited_deny)))
     }
 }
 
