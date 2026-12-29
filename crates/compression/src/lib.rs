@@ -2075,4 +2075,97 @@ mod tests {
             .await;
         assert_eq!(res.headers()[CONTENT_ENCODING], "gzip");
     }
+
+    #[tokio::test]
+    async fn e2e_chunks_lookahead_overflow_preserves_full_payload_across_algorithms() {
+        use std::collections::VecDeque;
+        use std::io::Read;
+
+        use bytes::Bytes;
+
+        #[handler]
+        async fn two_10k_chunks(res: &mut Response) {
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            res.body(ResBody::Chunks(VecDeque::from([
+                Bytes::from(vec![b'a'; 10 * 1024]),
+                Bytes::from(vec![b'b'; 10 * 1024]),
+            ])));
+        }
+
+        #[handler]
+        async fn three_coalesced_chunks(res: &mut Response) {
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            res.body(ResBody::Chunks(VecDeque::from([
+                Bytes::from(vec![b'a'; 10 * 1024]),
+                Bytes::from(vec![b'b'; 5 * 1024]),
+                Bytes::from(vec![b'c'; 10 * 1024]),
+            ])));
+        }
+
+        let mut expected_two = vec![b'a'; 10 * 1024];
+        expected_two.extend_from_slice(&vec![b'b'; 10 * 1024]);
+
+        let mut expected_three = vec![b'a'; 10 * 1024];
+        expected_three.extend_from_slice(&vec![b'b'; 5 * 1024]);
+        expected_three.extend_from_slice(&vec![b'c'; 10 * 1024]);
+
+        let encodings: &[(&str, fn(&[u8]) -> Vec<u8>)] = &[
+            #[cfg(feature = "gzip")]
+            ("gzip", |raw| {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(raw)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "brotli")]
+            ("br", |raw| {
+                let mut out = Vec::new();
+                brotli::Decompressor::new(raw, 4096)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "deflate")]
+            ("deflate", |raw| {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(raw)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "zstd")]
+            ("zstd", |raw| zstd::stream::decode_all(raw).unwrap()),
+        ];
+
+        let service = salvo_core::Service::new(
+            Router::with_hoop(Compression::new())
+                .push(Router::with_path("two").get(two_10k_chunks))
+                .push(Router::with_path("three").get(three_coalesced_chunks)),
+        );
+
+        for &(encoding, decompress) in encodings {
+            let mut res_two = TestClient::get("http://127.0.0.1:5801/two")
+                .add_header(ACCEPT_ENCODING, encoding, true)
+                .send(&service)
+                .await;
+            assert_eq!(res_two.headers()[CONTENT_ENCODING], encoding);
+            let body_two = res_two.take_bytes(None).await.unwrap();
+            let decoded_two = decompress(&body_two);
+            assert_eq!(decoded_two.len(), 20 * 1024, "encoding={encoding}");
+            assert_eq!(decoded_two, expected_two, "encoding={encoding}");
+
+            let mut res_three = TestClient::get("http://127.0.0.1:5801/three")
+                .add_header(ACCEPT_ENCODING, encoding, true)
+                .send(&service)
+                .await;
+            assert_eq!(res_three.headers()[CONTENT_ENCODING], encoding);
+            let body_three = res_three.take_bytes(None).await.unwrap();
+            let decoded_three = decompress(&body_three);
+            assert_eq!(decoded_three.len(), 25 * 1024, "encoding={encoding}");
+            assert_eq!(decoded_three, expected_three, "encoding={encoding}");
+        }
+    }
 }
