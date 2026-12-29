@@ -96,6 +96,8 @@ use crate::utils::normalize_path;
 mod handlers;
 mod method_override;
 
+/// Pure-Rust TUS `checksum` extension algorithms and `Upload-Checksum` parsing.
+pub mod checksum;
 /// Error types returned by the tus implementation.
 pub mod error;
 /// Lock abstractions used to serialize upload access.
@@ -107,6 +109,7 @@ pub mod stores;
 /// Utility helpers for tus headers, paths, and upload IDs.
 pub mod utils;
 
+pub use checksum::{ChecksumAlgorithm, SUPPORTED_CHECKSUM_ALGORITHMS, UploadChecksum};
 pub use error::{ProtocolError, TusError, TusResult};
 pub use handlers::{GenerateUrlCtx, Metadata};
 pub use lockers::memory_locker::MemoryLocker;
@@ -124,6 +127,8 @@ pub const H_TUS_VERSION: &str = "tus-version";
 pub const H_TUS_EXTENSION: &str = "tus-extension";
 /// `Tus-Max-Size` header name.
 pub const H_TUS_MAX_SIZE: &str = "tus-max-size";
+/// `Tus-Checksum-Algorithm` header name.
+pub const H_TUS_CHECKSUM_ALGORITHM: &str = "tus-checksum-algorithm";
 
 /// `Access-Control-Allow-Methods` header name.
 pub const H_ACCESS_CONTROL_ALLOW_METHODS: &str = "access-control-allow-methods";
@@ -146,6 +151,8 @@ pub const H_UPLOAD_CONCAT: &str = "upload-concat";
 pub const H_UPLOAD_DEFER_LENGTH: &str = "upload-defer-length";
 /// `Upload-Expires` header name.
 pub const H_UPLOAD_EXPIRES: &str = "upload-expires";
+/// `Upload-Checksum` header name.
+pub const H_UPLOAD_CHECKSUM: &str = "upload-checksum";
 
 /// `Content-Type` header name.
 pub const H_CONTENT_TYPE: &str = "content-type";
@@ -410,6 +417,17 @@ impl Tus {
         self
     }
 
+    /// Controls whether the `GET /{id}` download endpoint is enabled.
+    ///
+    /// Enabled (`true`) by default. When set to `false`, `GET` requests for
+    /// uploads are disabled (`405 Method Not Allowed`) and `GET` is omitted
+    /// from `Access-Control-Allow-Methods` on `OPTIONS` responses.
+    #[must_use]
+    pub fn enable_download(mut self, yes: bool) -> Self {
+        self.options.enable_download = yes;
+        self
+    }
+
     /// Sets the [`DataStore`] used to persist uploads.
     #[must_use]
     pub fn store(mut self, store: impl DataStore) -> Self {
@@ -470,17 +488,20 @@ impl Tus {
                  Set Tus::absolute_location(\"https://your.host\") to pin the origin."
             );
         }
+        let enable_download = self.options.enable_download;
         let state = Arc::new(self);
 
-        Router::with_path(base_path)
+        let mut router = Router::with_path(base_path)
             .hoop(TusStateHoop { state })
             .push(handlers::options_handler())
             .push(handlers::post_handler())
             .push(handlers::head_handler())
             .push(handlers::patch_handler())
-            .push(handlers::delete_handler())
-            .push(handlers::get_handler())
-            .push(method_override::invalid_override_router())
+            .push(handlers::delete_handler());
+        if enable_download {
+            router = router.push(handlers::get_handler());
+        }
+        router.push(method_override::invalid_override_router())
     }
 }
 

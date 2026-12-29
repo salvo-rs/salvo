@@ -4,9 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use salvo_core::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tokio::io::{self, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{self, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::warn;
 
+use crate::checksum::is_upload_checksum_mismatch_error;
 use crate::error::{TusError, TusResult};
 use crate::handlers::Metadata;
 use crate::stores::{
@@ -681,6 +682,7 @@ impl DataStore for DiskStore {
         support_extensions.insert(Extension::CreationDeferLength);
         support_extensions.insert(Extension::CreationWithUpload);
         support_extensions.insert(Extension::Termination);
+        support_extensions.insert(Extension::Checksum);
         if self.expiration.is_some() {
             support_extensions.insert(Extension::Expiration);
         }
@@ -790,6 +792,8 @@ impl DataStore for DiskStore {
                 let chunk = item.map_err(|e| {
                     if is_upload_size_limit_error(&e) {
                         TusError::PayloadTooLarge
+                    } else if is_upload_checksum_mismatch_error(&e) {
+                        TusError::ChecksumMismatch
                     } else {
                         TusError::Internal(e.to_string())
                     }
@@ -839,6 +843,39 @@ impl DataStore for DiskStore {
         self.try_finalize_if_complete(&mut meta).await;
 
         Ok(written)
+    }
+
+    async fn get_reader(&self, id: &str) -> TusResult<Option<ByteStream>> {
+        use bytes::Bytes;
+        use futures_util::stream;
+
+        Self::ensure_safe_upload_id(id)?;
+        self.ensure_root().await?;
+        let mut meta = self.read_meta(id).await?;
+        let committed_len = meta.offset;
+        let path = self.resolve_meta_data_path(&mut meta).await?;
+        let file = fs::File::open(path).await.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => TusError::NotFound,
+            _ => TusError::Internal(e.to_string()),
+        })?;
+
+        let reader_stream =
+            stream::unfold((file, committed_len), |(mut file, remaining)| async move {
+                if remaining == 0 {
+                    return None;
+                }
+                let to_read = remaining.min(64 * 1024) as usize;
+                let mut buf = vec![0u8; to_read];
+                match file.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok(Bytes::from(buf)), (file, remaining - n as u64)))
+                    }
+                    Err(err) => Some((Err(err), (file, 0))),
+                }
+            });
+        Ok(Some(Box::pin(reader_stream)))
     }
 
     async fn get_upload_file_info(&self, id: &str) -> TusResult<UploadInfo> {

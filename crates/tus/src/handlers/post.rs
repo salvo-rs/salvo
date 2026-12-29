@@ -1,13 +1,15 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::StreamExt;
 use salvo_core::http::{HeaderValue, Method, StatusCode};
 use salvo_core::{Depot, Request, Response, Router, handler};
 
+use crate::checksum::{UploadChecksum, wrap_checksum_stream};
 use crate::error::{ProtocolError, TusError};
 use crate::handlers::{Metadata, apply_common_headers, finish_upload, upload_expiration};
 use crate::method_override::TusMethodFilter;
-use crate::stores::{Extension, UploadInfo};
+use crate::stores::{ByteStream, Extension, UploadInfo};
 use crate::utils::{check_tus_version, is_safe_upload_id, parse_u64, validate_header};
 use crate::{
     CT_OFFSET_OCTET_STREAM, CancellationContext, H_CONTENT_LENGTH, H_CONTENT_TYPE, H_TUS_RESUMABLE,
@@ -81,6 +83,25 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             TusError::Protocol(ProtocolError::UnsupportedCreationWithUploadExtension).status(),
         );
         return;
+    }
+
+    let upload_checksum = match UploadChecksum::parse_header(req.headers()) {
+        Ok(checksum) => checksum,
+        Err(e) => {
+            res.status_code = Some(TusError::Protocol(e).status());
+            return;
+        }
+    };
+    if upload_checksum.is_some() {
+        if !creation_with_upload {
+            res.status_code = Some(TusError::Protocol(ProtocolError::InvalidChecksum).status());
+            return;
+        }
+        if !store.has_extension(Extension::Checksum) {
+            res.status_code =
+                Some(TusError::Protocol(ProtocolError::UnsupportedChecksumExtension).status());
+            return;
+        }
     }
 
     // Retrieve and parse metadata
@@ -232,9 +253,17 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
         if creation_with_upload {
             let body = req.take_body();
-            let stream = body.map(|frame| frame.map(|frame| frame.into_data().unwrap_or_default()));
+            let checksum_mismatch = Arc::new(AtomicBool::new(false));
+            let base_stream: ByteStream = Box::pin(
+                body.map(|frame| frame.map(|frame| frame.into_data().unwrap_or_default())),
+            );
+            let stream: ByteStream = if let Some(checksum) = upload_checksum {
+                wrap_checksum_stream(base_stream, checksum, checksum_mismatch.clone())
+            } else {
+                base_stream
+            };
             let written = match store
-                .write_limited(&upload_id, 0, Box::pin(stream), max_allowed)
+                .write_limited(&upload_id, 0, stream, max_allowed)
                 .await
             {
                 Ok(written) => written,
@@ -244,7 +273,12 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                     if let Err(cleanup_error) = store.remove(&upload_id).await {
                         tracing::warn!(id = %upload_id, error = %cleanup_error, "failed to remove rejected upload");
                     }
-                    res.status_code = Some(e.status());
+                    let status = if checksum_mismatch.load(Ordering::Relaxed) {
+                        TusError::ChecksumMismatch.status()
+                    } else {
+                        e.status()
+                    };
+                    res.status_code = Some(status);
                     return;
                 }
             };

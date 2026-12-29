@@ -1,11 +1,11 @@
-//! Review probe for the default disposition of uploaded active content.
+//! Review probe for the hardened default disposition of uploaded active content.
 use salvo_core::Service;
 use salvo_core::http::StatusCode;
 use salvo_core::test::{ResponseExt, TestClient};
 use salvo_tus::{DiskStore, Tus};
 
 #[tokio::test]
-async fn uploaded_html_is_returned_inline() {
+async fn uploaded_html_is_returned_as_nosniff_attachment() {
     let directory = tempfile::tempdir().unwrap();
     let service = Service::new(
         Tus::new()
@@ -47,11 +47,15 @@ async fn uploaded_html_is_returned_inline() {
             .unwrap()
             .starts_with("text/html")
     );
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let disposition = response.headers()["content-disposition"].to_str().unwrap();
     assert!(
-        response.headers()["content-disposition"]
-            .to_str()
-            .unwrap()
-            .starts_with("inline")
+        disposition.starts_with("attachment"),
+        "expected attachment disposition, got {disposition:?}"
+    );
+    assert!(
+        disposition.contains("attack.html"),
+        "expected sanitized filename in disposition, got {disposition:?}"
     );
     assert_eq!(response.take_string().await.unwrap(), payload);
 }

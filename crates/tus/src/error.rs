@@ -36,6 +36,13 @@ pub enum ProtocolError {
     #[error("termination extension is not (yet) supported.")]
     /// The request uses the unsupported termination extension.
     UnsupportedTerminationExtension,
+    #[error("checksum extension is not (yet) supported.")]
+    /// The request uses the unsupported checksum extension.
+    UnsupportedChecksumExtension,
+    #[error("Upload-Checksum header is invalid or uses an unsupported algorithm.")]
+    /// The `Upload-Checksum` header is malformed, invalid Base64, or specifies an unsupported
+    /// algorithm.
+    InvalidChecksum,
     #[error("Upload-Length or Upload-Defer-Length header required.")]
     /// The upload length was missing or otherwise invalid.
     InvalidLength,
@@ -97,6 +104,10 @@ pub enum TusError {
     #[error("upload lock wait timed out")]
     LockTimeout,
 
+    /// The uploaded chunk digest did not match the client's `Upload-Checksum` header.
+    #[error("upload checksum mismatch")]
+    ChecksumMismatch,
+
     #[error("internal: {0}")]
     /// Internal error message.
     Internal(String),
@@ -124,7 +135,11 @@ impl TusError {
             Self::Protocol(ProtocolError::UnsupportedTerminationExtension) => {
                 StatusCode::NOT_IMPLEMENTED
             } // 501
-            Self::Protocol(ProtocolError::InvalidLength) => StatusCode::BAD_REQUEST, // 400
+            Self::Protocol(ProtocolError::UnsupportedChecksumExtension) => {
+                StatusCode::NOT_IMPLEMENTED
+            } // 501
+            Self::Protocol(ProtocolError::InvalidChecksum) => StatusCode::BAD_REQUEST, // 400
+            Self::Protocol(ProtocolError::InvalidLength) => StatusCode::BAD_REQUEST,   // 400
             Self::Protocol(ProtocolError::InvalidMetadata) => StatusCode::BAD_REQUEST, // 400
             Self::Protocol(ProtocolError::ErrMaxSizeExceeded) => StatusCode::PAYLOAD_TOO_LARGE, /* 413 */
             Self::Protocol(ProtocolError::InvalidContentType) => StatusCode::UNSUPPORTED_MEDIA_TYPE, /* 415 */
@@ -140,6 +155,9 @@ impl TusError {
             Self::GenerateUploadURLError => StatusCode::INTERNAL_SERVER_ERROR, // 500
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::LockTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ChecksumMismatch => {
+                StatusCode::from_u16(460).expect("460 Checksum Mismatch is a valid HTTP status")
+            }
         }
     }
 }

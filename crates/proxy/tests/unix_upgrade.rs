@@ -74,3 +74,58 @@ async fn unix_upgrade_transfers_both_ways_and_stops_with_its_front_server() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn unix_client_reuses_keep_alive_socket_across_http_requests() {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use salvo_core::rt::tokio::TokioIo;
+    use salvo_core::test::{ResponseExt, TestClient};
+
+    let directory = tempfile::tempdir().unwrap();
+    let sock_path = directory.path().join("pooled.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_clone = Arc::clone(&accepted);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let conn_id = accepted_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let body = format!("conn={conn_id}:{}", req.uri().path());
+                        Ok::<_, Infallible>(hyper::Response::new(salvo_core::http::ResBody::from(
+                            body,
+                        )))
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client = UnixSockClient::with_socket_path(&sock_path)
+        .max_idle_per_socket(8)
+        .idle_timeout(Duration::from_secs(30));
+    let service =
+        Service::new(Router::with_path("{**rest}").goal(Proxy::new("http://unix/", client)));
+
+    for path in ["one", "two", "three"] {
+        let mut res = TestClient::get(format!("http://localhost/{path}"))
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), format!("conn=1:/{path}"));
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    upstream_task.abort();
+}

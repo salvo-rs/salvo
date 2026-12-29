@@ -172,6 +172,9 @@ pub struct TusOptions {
     /// Disallow termination for finished uploads
     pub disable_termination_for_finished_uploads: bool,
 
+    /// Allow downloading uploaded files via `GET /{id}` (enabled by default).
+    pub enable_download: bool,
+
     /// Function to generate upload IDs.
     pub upload_id_naming_function: NamingFunction,
 
@@ -209,6 +212,7 @@ impl fmt::Debug for TusOptions {
                 "disable_termination_for_finished_uploads",
                 &self.disable_termination_for_finished_uploads,
             )
+            .field("enable_download", &self.enable_download)
             .field("upload_id_naming_function", &"<callback>")
             .field(
                 "generate_url_function",
@@ -447,6 +451,7 @@ impl Default for TusOptions {
             locker: Arc::new(memory_locker::MemoryLocker::new()), // Default use memory locker.
             lock_drain_timeout: Some(3000),
             disable_termination_for_finished_uploads: false,
+            enable_download: true,
             upload_id_naming_function: Arc::new(|_req, _metadata| {
                 Box::pin(async move { Ok(uuid::Uuid::new_v4().to_string()) })
             }), // Default use uuid.

@@ -12,6 +12,8 @@
 //! - Requests to <http://localhost:8698/> are proxied to <https://crates.io>
 //!
 //! ```no_run
+//! # #[cfg(feature = "hyper-client")]
+//! # {
 //! use salvo_core::prelude::*;
 //! use salvo_proxy::Proxy;
 //!
@@ -34,6 +36,9 @@
 //!     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
 //!     Server::new(acceptor).serve(router).await;
 //! }
+//! # }
+//! # #[cfg(not(feature = "hyper-client"))]
+//! # fn main() {}
 //! ```
 #![doc(html_favicon_url = "https://salvo.rs/favicon-32x32.png")]
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
@@ -42,6 +47,9 @@
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hyper::upgrade::OnUpgrade;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -69,7 +77,7 @@ cfg_feature! {
 
 cfg_feature! {
     #![feature = "unix-sock-client"]
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     mod unix_sock_client;
     #[cfg(unix)]
     pub use unix_sock_client::*;
@@ -179,7 +187,11 @@ pub(crate) fn resolve_unix_target(
 }
 
 /// Inspect the final forwarded headers before a shared transport can acquire a connection.
-#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
 fn reject_connection_bound_auth(headers: &HeaderMap) -> Option<HyperResponse> {
     for value in headers.get_all(AUTHORIZATION) {
         let scheme = value
@@ -285,6 +297,16 @@ pub trait Upstreams: Send + Sync + 'static {
         req: &Request,
         depot: &Depot,
     ) -> impl Future<Output = Result<&str, Self::Error>> + Send;
+
+    /// Report the outcome of forwarding a request to an elected upstream.
+    ///
+    /// [`Proxy`] calls this hook after each upstream attempt with `healthy = false`
+    /// on client/transport errors, proxy response timeouts, and `502 Bad Gateway`,
+    /// `503 Service Unavailable`, or `504 Gateway Timeout` upstream responses,
+    /// and `healthy = true` otherwise.
+    ///
+    /// The default implementation is a no-op.
+    fn report_result(&self, _upstream: &str, _healthy: bool) {}
 }
 impl Upstreams for &'static str {
     type Error = Infallible;
@@ -322,6 +344,254 @@ where
         }
         let index = fastrand::usize(..self.len());
         Ok(self[index].as_ref())
+    }
+}
+
+/// Atomic round-robin [`Upstreams`] selector across a fixed list of upstream URLs.
+#[derive(Clone, Debug)]
+pub struct RoundRobinUpstreams {
+    upstreams: Arc<[String]>,
+    cursor: Arc<AtomicUsize>,
+}
+
+impl RoundRobinUpstreams {
+    /// Create a new round-robin upstream selector from an iterator of upstream URLs.
+    #[must_use]
+    pub fn new<I, S>(upstreams: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let upstreams: Vec<String> = upstreams.into_iter().map(Into::into).collect();
+        Self {
+            upstreams: Arc::from(upstreams),
+            cursor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Return the number of configured upstreams.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.upstreams.len()
+    }
+
+    /// Return `true` if no upstreams are configured.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.upstreams.is_empty()
+    }
+
+    /// Return the configured upstream URLs in rotation order.
+    #[inline]
+    #[must_use]
+    pub fn upstreams(&self) -> &[String] {
+        &self.upstreams
+    }
+}
+
+impl Upstreams for RoundRobinUpstreams {
+    type Error = Error;
+
+    async fn elect(&self, _: &Request, _: &Depot) -> Result<&str, Self::Error> {
+        if self.upstreams.is_empty() {
+            return Err(Error::other("upstreams is empty"));
+        }
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.upstreams.len();
+        Ok(self.upstreams[idx].as_str())
+    }
+}
+
+#[derive(Debug, Default)]
+struct UpstreamHealthState {
+    consecutive_failures: u32,
+    ejected_until: Option<Instant>,
+    last_failure_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct HealthTrackedNode {
+    url: String,
+    state: Mutex<UpstreamHealthState>,
+}
+
+const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
+const DEFAULT_EJECTION_DURATION: Duration = Duration::from_secs(10);
+
+/// Round-robin [`Upstreams`] selector with passive health tracking and cooldown ejection.
+///
+/// Nodes that accumulate `failure_threshold` consecutive unhealthy outcomes (transport errors,
+/// response timeouts, or `502`/`503`/`504` status codes) are temporarily ejected for
+/// `ejection_duration`. If all configured nodes are simultaneously ejected, traffic
+/// automatically falls back to the least-recently-failed upstream to avoid a complete blackout.
+#[derive(Clone, Debug)]
+pub struct HealthAwareUpstreams {
+    nodes: Arc<[HealthTrackedNode]>,
+    cursor: Arc<AtomicUsize>,
+    failure_threshold: u32,
+    ejection_duration: Duration,
+}
+
+impl HealthAwareUpstreams {
+    /// Create a new passive-health-aware upstream selector with a default
+    /// `failure_threshold` of `3` and `ejection_duration` of `10s`.
+    #[must_use]
+    pub fn new<I, S>(upstreams: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let nodes: Vec<HealthTrackedNode> = upstreams
+            .into_iter()
+            .map(|url| HealthTrackedNode {
+                url: url.into(),
+                state: Mutex::new(UpstreamHealthState::default()),
+            })
+            .collect();
+        Self {
+            nodes: Arc::from(nodes),
+            cursor: Arc::new(AtomicUsize::new(0)),
+            failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+            ejection_duration: DEFAULT_EJECTION_DURATION,
+        }
+    }
+
+    /// Set the number of consecutive unhealthy outcomes required before ejecting an upstream.
+    ///
+    /// Values below `1` are clamped to `1`.
+    #[inline]
+    #[must_use]
+    pub fn failure_threshold(mut self, threshold: u32) -> Self {
+        self.failure_threshold = threshold.max(1);
+        self
+    }
+
+    /// Set the cooldown duration for which an ejected upstream is skipped before probing again.
+    #[inline]
+    #[must_use]
+    pub fn ejection_duration(mut self, duration: Duration) -> Self {
+        self.ejection_duration = duration;
+        self
+    }
+
+    /// Return the configured consecutive failure threshold.
+    #[inline]
+    #[must_use]
+    pub fn configured_failure_threshold(&self) -> u32 {
+        self.failure_threshold
+    }
+
+    /// Return the configured passive ejection cooldown duration.
+    #[inline]
+    #[must_use]
+    pub fn configured_ejection_duration(&self) -> Duration {
+        self.ejection_duration
+    }
+
+    /// Return the number of configured upstreams.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Return `true` if no upstreams are configured.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Return `true` if the given upstream URL is currently in passive cooldown ejection.
+    #[must_use]
+    pub fn is_ejected(&self, upstream: &str) -> bool {
+        let now = Instant::now();
+        self.nodes
+            .iter()
+            .filter(|node| node.url == upstream)
+            .any(|node| {
+                let guard = node
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.ejected_until.is_some_and(|until| now < until)
+            })
+    }
+}
+
+impl Upstreams for HealthAwareUpstreams {
+    type Error = Error;
+
+    async fn elect(&self, _: &Request, _: &Depot) -> Result<&str, Self::Error> {
+        let len = self.nodes.len();
+        if len == 0 {
+            return Err(Error::other("upstreams is empty"));
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+
+        let mut fallback_idx = start % len;
+        let mut oldest_failure: Option<Instant> = None;
+        let mut fallback_set = false;
+
+        for offset in 0..len {
+            let idx = start.wrapping_add(offset) % len;
+            let (is_ejected, last_failure_at) = {
+                let guard = self.nodes[idx]
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    guard.ejected_until.is_some_and(|until| now < until),
+                    guard.last_failure_at,
+                )
+            };
+            if !is_ejected {
+                return Ok(self.nodes[idx].url.as_str());
+            }
+            let prefers_candidate = if !fallback_set {
+                true
+            } else {
+                match (last_failure_at, oldest_failure) {
+                    (None, Some(_)) => true,
+                    (Some(candidate_ts), Some(best_ts)) => candidate_ts < best_ts,
+                    _ => false,
+                }
+            };
+            if prefers_candidate {
+                fallback_idx = idx;
+                oldest_failure = last_failure_at;
+                fallback_set = true;
+            }
+        }
+
+        Ok(self.nodes[fallback_idx].url.as_str())
+    }
+
+    fn report_result(&self, upstream: &str, healthy: bool) {
+        let now = Instant::now();
+        for node in self.nodes.iter() {
+            if node.url != upstream {
+                continue;
+            }
+            let mut guard = node
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if healthy {
+                guard.consecutive_failures = 0;
+                guard.ejected_until = None;
+            } else {
+                guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+                guard.last_failure_at = Some(now);
+                if guard.consecutive_failures >= self.failure_threshold
+                    && !self.ejection_duration.is_zero()
+                {
+                    guard.ejected_until = now.checked_add(self.ejection_duration);
+                }
+            }
+        }
     }
 }
 
@@ -762,21 +1032,34 @@ where
         self
     }
 
+    #[cfg(test)]
     async fn build_proxied_request(
         &self,
         req: &mut Request,
         depot: &Depot,
     ) -> Result<HyperRequest, Error> {
-        let upstream = self
+        self.build_proxied_request_with_upstream(req, depot)
+            .await
+            .map(|(_, request)| request)
+    }
+
+    async fn build_proxied_request_with_upstream(
+        &self,
+        req: &mut Request,
+        depot: &Depot,
+    ) -> Result<(String, HyperRequest), Error> {
+        let elected_upstream = self
             .upstreams
             .elect(req, depot)
             .await
-            .map_err(Error::other)?;
+            .map_err(Error::other)?
+            .to_owned();
 
-        if upstream.is_empty() {
+        if elected_upstream.is_empty() {
             tracing::error!("upstreams is empty");
             return Err(Error::other("upstreams is empty"));
         }
+        let upstream = elected_upstream.as_str();
 
         let path = if let Some(prefix) = &self.url_path_prefix {
             let Some(stripped) = strip_route_prefix(req.uri().path(), prefix) else {
@@ -938,7 +1221,8 @@ where
                 request_builder = request_builder.header(CONTENT_LENGTH, length);
             }
         }
-        request_builder.body(body).map_err(Error::other)
+        let request = request_builder.body(body).map_err(Error::other)?;
+        Ok((elected_upstream, request))
     }
 }
 
@@ -956,8 +1240,8 @@ where
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        match self.build_proxied_request(req, depot).await {
-            Ok(proxied_request) => {
+        match self.build_proxied_request_with_upstream(req, depot).await {
+            Ok((elected_upstream, proxied_request)) => {
                 if proxied_request.headers().contains_key(UPGRADE)
                     && req.extensions().get::<OnUpgrade>().is_none()
                 {
@@ -969,6 +1253,7 @@ where
                     .execute(proxied_request, req.extensions_mut().remove());
                 let result = if let Some(timeout) = self.response_timeout {
                     let Ok(result) = tokio::time::timeout(timeout, execute).await else {
+                        self.upstreams.report_result(&elected_upstream, false);
                         res.status_code(StatusCode::GATEWAY_TIMEOUT);
                         return;
                     };
@@ -988,11 +1273,19 @@ where
                             },
                             body,
                         ) = response.into_parts();
+                        let healthy = !matches!(
+                            status,
+                            StatusCode::BAD_GATEWAY
+                                | StatusCode::SERVICE_UNAVAILABLE
+                                | StatusCode::GATEWAY_TIMEOUT
+                        );
+                        self.upstreams.report_result(&elected_upstream, healthy);
                         res.status_code(status);
                         append_end_to_end_headers(res.headers_mut(), &headers, status);
                         res.body(body);
                     }
                     Err(e) => {
+                        self.upstreams.report_result(&elected_upstream, false);
                         // A client error can embed the entire upstream URL too.
                         // Keep diagnostics structured without logging URL credentials.
                         tracing::error!(
@@ -1048,7 +1341,7 @@ fn upstream_error_status(err: &(dyn StdError + 'static)) -> StatusCode {
 #[cfg(any(
     feature = "hyper-client",
     feature = "reqwest-client",
-    all(unix, feature = "unix-sock-client")
+    all(feature = "unix-sock-client", any(unix, test))
 ))]
 fn spawn_upgrade(
     conn_ctrl: Option<salvo_core::conn::ConnCtrl>,
@@ -1155,6 +1448,12 @@ fn get_upgrade_type(headers: &HeaderMap) -> Option<String> {
 ///
 /// RFC 9110 §7.8 permits multiple offers and a selection of one or more of
 /// them. Protocol names compare case-insensitively, while versions are opaque.
+#[cfg(any(
+    test,
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(unix, feature = "unix-sock-client")
+))]
 #[inline]
 pub(crate) fn upgrade_types_match(request: Option<&str>, response: Option<&str>) -> bool {
     let (Some(request), Some(response)) = (request, response) else {
@@ -1173,6 +1472,12 @@ pub(crate) fn upgrade_types_match(request: Option<&str>, response: Option<&str>)
         })
 }
 
+#[cfg(any(
+    test,
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(unix, feature = "unix-sock-client")
+))]
 fn upgrade_protocols(value: &str) -> Option<Vec<(&str, Option<&str>)>> {
     fn is_token(value: &str) -> bool {
         !value.is_empty()
@@ -1199,15 +1504,41 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::str::FromStr;
 
-    use futures_util::{SinkExt, StreamExt};
-    use salvo_core::conn::{Acceptor, Listener, SocketAddr};
+    #[cfg(feature = "hyper-client")]
+    use futures_util::SinkExt;
+    use futures_util::StreamExt;
+    use salvo_core::conn::SocketAddr;
+    #[cfg(feature = "hyper-client")]
+    use salvo_core::conn::{Acceptor, Listener};
+    #[cfg(feature = "hyper-client")]
     use salvo_core::prelude::{Router, Server, StatusError, TcpListener, handler};
+    #[cfg(feature = "hyper-client")]
     use salvo_extra::websocket::WebSocketUpgrade;
+    #[cfg(feature = "hyper-client")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(feature = "hyper-client")]
     use tokio_tungstenite::tungstenite::Message;
+    #[cfg(feature = "hyper-client")]
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
+
+    #[cfg(not(feature = "hyper-client"))]
+    #[derive(Default, Clone, Debug)]
+    struct HyperClient;
+
+    #[cfg(not(feature = "hyper-client"))]
+    impl Client for HyperClient {
+        type Error = Infallible;
+
+        async fn execute(
+            &self,
+            _req: HyperRequest,
+            _upgraded: Option<OnUpgrade>,
+        ) -> Result<HyperResponse, Self::Error> {
+            unreachable!("unit tests without hyper-client only inspect request construction")
+        }
+    }
 
     #[tokio::test]
     #[tracing_test::traced_test]
@@ -1290,6 +1621,7 @@ mod tests {
         assert!(logs_contain("/selection"));
     }
 
+    #[cfg(feature = "hyper-client")]
     #[handler]
     async fn websocket_echo(req: &mut Request, res: &mut Response) -> Result<(), StatusError> {
         WebSocketUpgrade::new()
@@ -1306,6 +1638,7 @@ mod tests {
             .await
     }
 
+    #[cfg(feature = "hyper-client")]
     async fn spawn_server(router: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
         let addr = acceptor.holdings()[0]
@@ -1861,6 +2194,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "hyper-client")]
     #[tokio::test]
     async fn test_proxy_websocket_connection_with_split_connection_headers() {
         let upstream_router = Router::with_path("ws").goal(websocket_echo);
