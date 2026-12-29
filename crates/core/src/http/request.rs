@@ -78,6 +78,11 @@ static GLOBAL_SECURE_MAX_SIZE: AtomicUsize = AtomicUsize::new(64 * 1024);
 
 #[cfg(feature = "cookie")]
 pub(crate) fn cookies_from_headers(headers: &HeaderMap) -> CookieJar {
+    // Use a deterministic First-Wins policy for duplicate cookie names in `CookieJar`.
+    // While user agents serialize longer-path cookies first (RFC 6265 §5.4),
+    // RFC 6265 §4.2.2 advises servers not to rely on serialization order as a
+    // security guarantee (domain isolation requires `__Host-` prefixes or
+    // distinct cookie names/signing keys).
     let mut cookies = CookieJar::new();
     for header in headers.get_all(http::header::COOKIE) {
         if let Ok(header) = header.to_str() {
@@ -92,6 +97,36 @@ pub(crate) fn cookies_from_headers(headers: &HeaderMap) -> CookieJar {
         }
     }
     cookies
+}
+
+#[inline]
+pub(crate) fn is_valid_http_authority(authority: &http::uri::Authority) -> bool {
+    let raw = authority.as_str();
+    if raw.contains('@') {
+        return false;
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return false;
+    }
+    let rest = &raw[host.len()..];
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix(':').is_some_and(|port| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && authority.port_u16().is_some()
+    })
+}
+
+#[inline]
+pub(crate) fn parse_valid_host_header(value: &HeaderValue) -> Option<http::uri::Authority> {
+    value
+        .to_str()
+        .ok()
+        .and_then(|raw| raw.parse::<http::uri::Authority>().ok())
+        .filter(is_valid_http_authority)
 }
 
 #[cfg(feature = "response-observers")]
@@ -564,6 +599,14 @@ impl Request {
         self.pending_http1_host.is_some()
     }
 
+    #[cfg(feature = "fix-http1-request-uri")]
+    #[inline]
+    pub(crate) fn pending_http1_host_is_empty(&self) -> bool {
+        self.pending_http1_host
+            .as_ref()
+            .is_some_and(HeaderValue::is_empty)
+    }
+
     /// Returns a reference to the associated URI.
     ///
     /// # Examples
@@ -578,12 +621,7 @@ impl Request {
         #[cfg(feature = "fix-http1-request-uri")]
         if let Some(host) = &self.pending_http1_host {
             return self.fixed_uri.get_or_init(|| {
-                if let Some(host) = host
-                    .to_str()
-                    .ok()
-                    .filter(|host| !host.contains('@'))
-                    .and_then(|host| host.parse::<http::uri::Authority>().ok())
-                {
+                if let Some(host) = parse_valid_host_header(host) {
                     let mut uri_parts = self.uri.clone().into_parts();
                     uri_parts.scheme = Some(self.scheme.clone());
                     uri_parts.authority = Some(host);
@@ -3076,6 +3114,8 @@ Hello World\r\n\
     #[cfg(feature = "cookie")]
     #[test]
     fn duplicate_cookie_names_preserve_first_occurrence() {
+        // Deterministic First-Wins `CookieJar` policy (RFC 6265 §5.4 order; note
+        // RFC 6265 §4.2.2 advises `__Host-` or distinct names for security isolation).
         let req = TestClient::get("https://app.example.com/admin")
             .add_header(
                 "cookie",
@@ -3099,6 +3139,41 @@ Hello World\r\n\
                 .build(),
         );
         assert_eq!(res.cookie("token").unwrap().value(), "valid_specific");
+    }
+
+    #[cfg(feature = "fix-http1-request-uri")]
+    #[test]
+    fn lazy_http1_uri_fix_rejects_overflowing_or_empty_colon_ports() {
+        for valid_host in ["example.com", "example.com:65535", "[::1]:8080"] {
+            let hyper_req = hyper::Request::builder()
+                .uri("/items")
+                .header(http::header::HOST, valid_host)
+                .body(ReqBody::None)
+                .unwrap();
+            let mut req = Request::from_hyper(hyper_req, Scheme::HTTP);
+            req.defer_http1_uri_fix();
+            assert_eq!(req.uri(), format!("http://{valid_host}/items").as_str());
+        }
+
+        for invalid_host in [
+            "example.com:65536",
+            "example.com:99999",
+            "example.com:00000099999",
+            "example.com:",
+            "example.com:+80",
+            "[::1]:65536",
+            "[::1]:",
+            "user@example.com",
+        ] {
+            let hyper_req = hyper::Request::builder()
+                .uri("/items")
+                .header(http::header::HOST, invalid_host)
+                .body(ReqBody::None)
+                .unwrap();
+            let mut req = Request::from_hyper(hyper_req, Scheme::HTTP);
+            req.defer_http1_uri_fix();
+            assert_eq!(req.uri(), "/items", "invalid host={invalid_host}");
+        }
     }
 
     #[tokio::test]

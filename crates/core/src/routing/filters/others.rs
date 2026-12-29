@@ -237,29 +237,32 @@ enum RequestAuthority<'a> {
 
 fn request_authority(req: &Request) -> RequestAuthority<'_> {
     if let Some(authority) = req.uri().authority() {
-        return if authority.as_str().contains('@') {
-            RequestAuthority::Invalid
-        } else {
+        return if crate::http::request::is_valid_http_authority(authority) {
             RequestAuthority::Borrowed(authority)
+        } else {
+            RequestAuthority::Invalid
         };
     }
     // On HTTP/1 without the `fix-http1-request-uri` feature, the URI has no authority,
     // so fall back to the `Host` header. See https://github.com/hyperium/hyper/issues/1310
     #[cfg(not(feature = "fix-http1-request-uri"))]
     if let Some(raw) = req.headers().get(crate::http::header::HOST) {
-        return match raw
-            .to_str()
-            .ok()
-            .filter(|host| !host.contains('@'))
-            .and_then(|host| host.parse::<crate::http::uri::Authority>().ok())
-        {
-            Some(authority) => RequestAuthority::Parsed(authority),
-            None => RequestAuthority::Invalid,
+        return if raw.is_empty() {
+            RequestAuthority::Absent
+        } else {
+            match crate::http::request::parse_valid_host_header(raw) {
+                Some(authority) => RequestAuthority::Parsed(authority),
+                None => RequestAuthority::Invalid,
+            }
         };
     }
     #[cfg(feature = "fix-http1-request-uri")]
     if req.has_pending_http1_host() {
-        return RequestAuthority::Invalid;
+        return if req.pending_http1_host_is_empty() {
+            RequestAuthority::Absent
+        } else {
+            RequestAuthority::Invalid
+        };
     }
     RequestAuthority::Absent
 }
@@ -607,6 +610,100 @@ mod tests {
         assert!(
             SchemeFilter::new(Scheme::HTTP)
                 .filter(&mut req, &mut state)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn overflowing_or_empty_colon_ports_do_not_match_host_or_port_fallback() {
+        use crate::http::ReqBody;
+
+        // 1. Explicit URI authorities with overflowing u16 ports or empty colon `:`.
+        for bad_uri in [
+            "http://example.com:65536/",
+            "http://example.com:99999/",
+            "http://example.com:00000099999/",
+            "http://example.com:/",
+            "http://example.com:+8080/",
+            "http://[::1]:65536/",
+            "http://[::1]:99999/",
+            "http://[::1]:/",
+        ] {
+            let mut req = Request::new();
+            *req.uri_mut() = bad_uri.parse().unwrap();
+            let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+            assert!(
+                !PortFilter::new(8080)
+                    .fallback(true)
+                    .filter(&mut req, &mut state)
+                    .await,
+                "invalid port in {bad_uri} must not trigger PortFilter::fallback(true)"
+            );
+            for host in ["example.com", "[::1]"] {
+                assert!(
+                    !HostFilter::new(host)
+                        .fallback(true)
+                        .filter(&mut req, &mut state)
+                        .await,
+                    "invalid port in {bad_uri} must not match HostFilter({host}) or fallback"
+                );
+            }
+        }
+
+        // 2. Origin-form HTTP/1 requests carrying malformed `Host` ports.
+        for bad_host in [
+            "example.com:65536",
+            "example.com:99999",
+            "example.com:00000099999",
+            "example.com:",
+            "example.com:+8080",
+            "[::1]:65536",
+            "[::1]:99999",
+            "[::1]:",
+        ] {
+            let hyper_req = hyper::Request::builder()
+                .uri("/check")
+                .header(crate::http::header::HOST, bad_host)
+                .body(ReqBody::None)
+                .unwrap();
+            let mut req = Request::from_hyper(hyper_req, Scheme::HTTP);
+            #[cfg(feature = "fix-http1-request-uri")]
+            req.defer_http1_uri_fix();
+            let mut state = PathState::from_owned_path(req.uri().path().to_owned());
+
+            assert!(
+                !PortFilter::new(8080)
+                    .fallback(true)
+                    .filter(&mut req, &mut state)
+                    .await,
+                "invalid Host {bad_host} must not trigger PortFilter::fallback(true)"
+            );
+            for host in ["example.com", "[::1]"] {
+                assert!(
+                    !HostFilter::new(host)
+                        .fallback(true)
+                        .filter(&mut req, &mut state)
+                        .await,
+                    "invalid Host {bad_host} must not match HostFilter({host}) or fallback"
+                );
+            }
+        }
+
+        // 3. Valid portless authority still honors `PortFilter::fallback(true)`.
+        let mut valid_portless = Request::new();
+        *valid_portless.uri_mut() = "http://example.com/".parse().unwrap();
+        let mut state = PathState::from_owned_path("/".to_owned());
+        assert!(
+            PortFilter::new(8080)
+                .fallback(true)
+                .filter(&mut valid_portless, &mut state)
+                .await
+        );
+        assert!(
+            !PortFilter::new(8080)
+                .fallback(false)
+                .filter(&mut valid_portless, &mut state)
                 .await
         );
     }

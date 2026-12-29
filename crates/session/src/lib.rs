@@ -708,8 +708,10 @@ where
         }
 
         // Respect upstream middleware edits to `req.cookies_mut()` (such as clearing
-        // the jar or replacing the original cookie) whenever the jar diverges from
-        // the parsed wire `Cookie` header state.
+        // the jar or replacing the original cookie) whenever Salvo's deterministic
+        // First-Wins `CookieJar` diverges from the first wire `Cookie` value.
+        // Otherwise verify bounded wire candidates in order so forged duplicates
+        // cannot shadow a valid signed session cookie (RFC 6265 §4.2.2 / §5.4).
         let jar_value = req.cookies().get(&self.cookie_name).map(Cookie::value);
         if jar_value != first_header_value.as_deref() {
             let cookie_value = jar_value.and_then(|val| self.verify_signature(val).ok());

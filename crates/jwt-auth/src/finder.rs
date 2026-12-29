@@ -402,6 +402,11 @@ impl JwtTokenFinder for CookieFinder {
             return non_blank(req.cookie(&self.cookie_name).map(|c| c.value().to_owned()));
         }
 
+        // Follow Salvo's deterministic First-Wins `CookieJar` policy while skipping
+        // blank leading duplicates (and honoring upstream `CookieJar` mutations).
+        // Per RFC 6265 §4.2.2, servers should not rely on RFC 6265 §5.4 serialization
+        // order alone for security isolation; use `__Host-` cookie prefixes or
+        // distinct cookie names/signing keys across security boundaries.
         let mut first_header_value: Option<String> = None;
         let mut first_non_blank: Option<String> = None;
         for header in req.headers().get_all(salvo_core::http::header::COOKIE) {

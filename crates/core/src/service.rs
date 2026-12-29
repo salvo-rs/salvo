@@ -315,20 +315,24 @@ enum RouteMiss {
     MethodNotAllowed(Vec<Method>),
 }
 
-fn has_userinfo_authority(req: &Request) -> bool {
+fn is_valid_host_header_value(host: &HeaderValue) -> bool {
+    host.is_empty() || crate::http::request::parse_valid_host_header(host).is_some()
+}
+
+fn has_invalid_authority(req: &Request) -> bool {
     req.raw_uri()
         .authority()
-        .is_some_and(|authority| authority.as_str().contains('@'))
+        .is_some_and(|authority| !crate::http::request::is_valid_http_authority(authority))
         || req
             .headers()
             .get_all(http::header::HOST)
             .iter()
-            .any(|host| host.as_bytes().contains(&b'@'))
+            .any(|host| !is_valid_host_header_value(host))
 }
 
 impl HyperHandlerState {
     async fn route(&self, req: &mut Request, conn: &ConnCtrl) -> Result<FlowCtrl, RouteMiss> {
-        if has_userinfo_authority(req) {
+        if has_invalid_authority(req) {
             return Err(RouteMiss::InvalidAuthority);
         }
         let (result, mut params) = match &self.compiled_router {
@@ -723,9 +727,9 @@ fn reconcile_host(request: &mut Request) {
     {
         return;
     }
-    // Preserve invalid input so the router can reject userinfo in either
-    // the request target or any original Host header before dispatch.
-    if !has_userinfo_authority(request)
+    // Preserve invalid input so the router can reject malformed authorities or
+    // userinfo in either the request target or any original Host header before dispatch.
+    if !has_invalid_authority(request)
         && let Ok(value) = HeaderValue::from_str(host)
     {
         request.headers_mut().insert(HOST, value);
@@ -775,6 +779,8 @@ mod tests {
                 "http://admin.internal:x@evil.com/secret",
                 "original.example",
             ),
+            ("http://example.org:99999/path", "original.example"),
+            ("http://example.org:/path", "original.example"),
         ] {
             let mut req = Request::new();
             req.set_uri(target.parse().unwrap());
@@ -812,6 +818,16 @@ mod tests {
                         .get(unreachable_admin),
                 )
                 .push(
+                    Router::new()
+                        .filter(
+                            crate::routing::filters::HostFilter::new("admin.internal")
+                                .fallback(true),
+                        )
+                        .filter(crate::routing::filters::PortFilter::new(8080).fallback(true))
+                        .path("fallback")
+                        .get(unreachable_admin),
+                )
+                .push(
                     Router::with_host("[::1]")
                         .port(8080)
                         .path("ok")
@@ -836,7 +852,8 @@ mod tests {
                 None,
             );
 
-            // HTTP/1 absolute-form & HTTP/2 / HTTP/3 `:authority` containing `userinfo@`.
+            // HTTP/1 absolute-form & HTTP/2 / HTTP/3 `:authority` containing `userinfo@`
+            // or invalid/overflowing ports (`:65536`, `:99999`, empty `:`).
             for (uri, host_header) in [
                 ("http://admin.internal:x@evil.com/secret", Some("evil.com")),
                 ("http://user@[::1]:8080/ok", Some("[::1]:8080")),
@@ -844,6 +861,23 @@ mod tests {
                 ("/secret", Some("admin.internal:x@evil.com")),
                 ("/ok", Some("user@[::1]:8080")),
                 ("http://[::1]:8080/ok", Some("user@[::1]:8080")),
+                ("http://[::1]:65536/ok", Some("[::1]:8080")),
+                ("http://[::1]:99999/ok", None),
+                ("http://[::1]:/ok", None),
+                ("http://admin.internal:65536/secret", None),
+                ("http://admin.internal:99999/secret", None),
+                ("http://admin.internal:/secret", None),
+                ("/secret", Some("admin.internal:65536")),
+                ("/secret", Some("admin.internal:99999")),
+                ("/secret", Some("admin.internal:")),
+                ("/fallback", Some("admin.internal:65536")),
+                ("/fallback", Some("admin.internal:99999")),
+                ("/fallback", Some("admin.internal:")),
+                ("http://admin.internal:65536/fallback", None),
+                ("http://admin.internal:99999/fallback", None),
+                ("http://admin.internal:/fallback", None),
+                ("/ok", Some("[::1]:65536")),
+                ("/ok", Some("[::1]:")),
             ] {
                 let mut builder = hyper::Request::builder().method(http::Method::GET).uri(uri);
                 if let Some(host) = host_header {
@@ -893,6 +927,11 @@ mod tests {
             "GET http://admin.internal:x@evil.com/secret HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
             "GET /secret HTTP/1.1\r\nHost: admin.internal:x@evil.com\r\nConnection: close\r\n\r\n",
             "GET http://user@[::1]:8080/secret HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n",
+            "GET /secret HTTP/1.1\r\nHost: admin.internal:65536\r\nConnection: close\r\n\r\n",
+            "GET /secret HTTP/1.1\r\nHost: admin.internal:99999\r\nConnection: close\r\n\r\n",
+            "GET /secret HTTP/1.1\r\nHost: admin.internal:\r\nConnection: close\r\n\r\n",
+            "GET http://admin.internal:99999/secret HTTP/1.1\r\nHost: admin.internal\r\nConnection: close\r\n\r\n",
+            "GET http://admin.internal:/secret HTTP/1.1\r\nHost: admin.internal\r\nConnection: close\r\n\r\n",
         ] {
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
             client.write_all(raw_request.as_bytes()).await.unwrap();

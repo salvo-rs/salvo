@@ -446,7 +446,7 @@ fn valid_webtransport_target(uri: &http::Uri) -> bool {
     uri.scheme() == Some(&http::uri::Scheme::HTTPS)
         && uri
             .authority()
-            .is_some_and(|authority| !authority.as_str().contains('@'))
+            .is_some_and(crate::http::request::is_valid_http_authority)
         && uri.path().starts_with('/')
 }
 
@@ -650,11 +650,17 @@ mod tests {
             "example.org:443",
             "http://example.org/chat",
             "https://user@example.org/chat",
+            "https://example.org:65536/chat",
+            "https://example.org:99999/chat",
+            "https://example.org:/chat",
         ] {
             assert!(!valid_webtransport_target(&target.parse().unwrap()));
         }
         assert!(valid_webtransport_target(
             &"https://example.org/chat".parse().unwrap()
+        ));
+        assert!(valid_webtransport_target(
+            &"https://example.org:443/chat".parse().unwrap()
         ));
     }
 

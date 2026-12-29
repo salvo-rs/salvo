@@ -218,6 +218,13 @@ impl FlashStore for CookieStore {
             return self.verify_and_parse_value(value);
         }
 
+        // Check bounded raw `Cookie` header candidates in First-Wins wire order
+        // (respecting upstream `CookieJar` edits if the jar diverges from the
+        // first wire occurrence). While user agents serialize longer-path cookies
+        // first (RFC 6265 §5.4), RFC 6265 §4.2.2 advises not relying on duplicate
+        // serialization order for security (use `__Host-` prefixes or distinct
+        // names/keys); verifying bounded candidates prevents unauthenticated
+        // duplicates from shadowing a validly signed flash cookie.
         let mut candidates: Vec<String> = Vec::new();
         let mut first_header_value: Option<String> = None;
         for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
@@ -598,7 +605,9 @@ mod tests {
         let first_valid = make_signed_value("first-specific");
         let second_valid = make_signed_value("second-parent");
 
-        // When multiple valid signed cookies are sent, RFC 6265 first-wins applies.
+        // When multiple valid signed cookies are sent, deterministic First-Wins order
+        // selects the first verified candidate (RFC 6265 §5.4 serialization order;
+        // per RFC 6265 §4.2.2 domain isolation still requires `__Host-` or distinct keys).
         let mut req = TestClient::get("https://app.example.com/dashboard")
             .add_header(
                 "cookie",
