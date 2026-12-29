@@ -612,7 +612,13 @@ impl Compression {
                     return;
                 }
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, Some(bytes)));
+                    let size_hint = Some(bytes.len() as u64);
+                    res.stream(EncodeStream::with_size_hint(
+                        algo,
+                        level,
+                        Some(bytes),
+                        size_hint,
+                    ));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Once(bytes));
@@ -620,15 +626,18 @@ impl Compression {
                 }
             }
             ResBody::Chunks(chunks) => {
-                if !force_encoding && self.min_length > 0 {
-                    let len: usize = chunks.iter().map(|c| c.len()).sum();
-                    if len < self.min_length {
-                        res.body(ResBody::Chunks(chunks));
-                        return;
-                    }
+                let len: usize = chunks.iter().map(|c| c.len()).sum();
+                if !force_encoding && self.min_length > 0 && len < self.min_length {
+                    res.body(ResBody::Chunks(chunks));
+                    return;
                 }
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, chunks));
+                    res.stream(EncodeStream::with_size_hint(
+                        algo,
+                        level,
+                        chunks,
+                        Some(len as u64),
+                    ));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Chunks(chunks));
@@ -640,8 +649,9 @@ impl Compression {
                     res.body(ResBody::Hyper(body));
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Hyper(body));
@@ -654,8 +664,9 @@ impl Compression {
                     res.body(ResBody::stream(body));
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::stream(body));
@@ -667,8 +678,9 @@ impl Compression {
                     res.body(body);
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(body);
@@ -2062,5 +2074,98 @@ mod tests {
             .send(opt_in_router)
             .await;
         assert_eq!(res.headers()[CONTENT_ENCODING], "gzip");
+    }
+
+    #[tokio::test]
+    async fn e2e_chunks_lookahead_overflow_preserves_full_payload_across_algorithms() {
+        use std::collections::VecDeque;
+        use std::io::Read;
+
+        use bytes::Bytes;
+
+        #[handler]
+        async fn two_10k_chunks(res: &mut Response) {
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            res.body(ResBody::Chunks(VecDeque::from([
+                Bytes::from(vec![b'a'; 10 * 1024]),
+                Bytes::from(vec![b'b'; 10 * 1024]),
+            ])));
+        }
+
+        #[handler]
+        async fn three_coalesced_chunks(res: &mut Response) {
+            res.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            res.body(ResBody::Chunks(VecDeque::from([
+                Bytes::from(vec![b'a'; 10 * 1024]),
+                Bytes::from(vec![b'b'; 5 * 1024]),
+                Bytes::from(vec![b'c'; 10 * 1024]),
+            ])));
+        }
+
+        let mut expected_two = vec![b'a'; 10 * 1024];
+        expected_two.extend_from_slice(&vec![b'b'; 10 * 1024]);
+
+        let mut expected_three = vec![b'a'; 10 * 1024];
+        expected_three.extend_from_slice(&vec![b'b'; 5 * 1024]);
+        expected_three.extend_from_slice(&vec![b'c'; 10 * 1024]);
+
+        let encodings: &[(&str, fn(&[u8]) -> Vec<u8>)] = &[
+            #[cfg(feature = "gzip")]
+            ("gzip", |raw| {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(raw)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "brotli")]
+            ("br", |raw| {
+                let mut out = Vec::new();
+                brotli::Decompressor::new(raw, 4096)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "deflate")]
+            ("deflate", |raw| {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(raw)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            #[cfg(feature = "zstd")]
+            ("zstd", |raw| zstd::stream::decode_all(raw).unwrap()),
+        ];
+
+        let service = salvo_core::Service::new(
+            Router::with_hoop(Compression::new())
+                .push(Router::with_path("two").get(two_10k_chunks))
+                .push(Router::with_path("three").get(three_coalesced_chunks)),
+        );
+
+        for &(encoding, decompress) in encodings {
+            let mut res_two = TestClient::get("http://127.0.0.1:5801/two")
+                .add_header(ACCEPT_ENCODING, encoding, true)
+                .send(&service)
+                .await;
+            assert_eq!(res_two.headers()[CONTENT_ENCODING], encoding);
+            let body_two = res_two.take_bytes(None).await.unwrap();
+            let decoded_two = decompress(&body_two);
+            assert_eq!(decoded_two.len(), 20 * 1024, "encoding={encoding}");
+            assert_eq!(decoded_two, expected_two, "encoding={encoding}");
+
+            let mut res_three = TestClient::get("http://127.0.0.1:5801/three")
+                .add_header(ACCEPT_ENCODING, encoding, true)
+                .send(&service)
+                .await;
+            assert_eq!(res_three.headers()[CONTENT_ENCODING], encoding);
+            let body_three = res_three.take_bytes(None).await.unwrap();
+            let decoded_three = decompress(&body_three);
+            assert_eq!(decoded_three.len(), 25 * 1024, "encoding={encoding}");
+            assert_eq!(decoded_three, expected_three, "encoding={encoding}");
+        }
     }
 }

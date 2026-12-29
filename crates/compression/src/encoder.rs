@@ -42,20 +42,40 @@ impl Write for Writer {
     }
 }
 
+#[cfg(feature = "brotli")]
+pub(super) fn brotli_lgwin_for_size(size_hint: Option<u64>) -> u32 {
+    let Some(size) = size_hint else {
+        return 22;
+    };
+    let needed = size.saturating_add(16);
+    for lgwin in 10..22 {
+        if (1u64 << lgwin) >= needed {
+            return lgwin;
+        }
+    }
+    22
+}
+
 impl CompressionLevel {
     #[cfg(feature = "brotli")]
-    fn into_brotli(self) -> BrotliEncoder<Writer> {
+    fn into_brotli(self, size_hint: Option<u64>) -> BrotliEncoder<Writer> {
         let quality = match self {
             Self::Fastest => 0,
             Self::Default => 4,
             Self::Minsize => 11,
             Self::Precise(quality) => quality.min(11),
         };
+        let lgwin = brotli_lgwin_for_size(size_hint);
+        let buffer_size = size_hint.map_or(32 * 1024, |size| {
+            usize::try_from(size)
+                .unwrap_or(32 * 1024)
+                .clamp(4 * 1024, 32 * 1024)
+        });
         BrotliEncoder::new(
             Writer::new(),
-            32 * 1024, // 32 KiB buffer
-            quality,   // BROTLI_PARAM_QUALITY
-            22,        // BROTLI_PARAM_LGWIN
+            buffer_size,
+            quality, // BROTLI_PARAM_QUALITY
+            lgwin,   // BROTLI_PARAM_LGWIN
         )
     }
 
@@ -105,11 +125,21 @@ pub(super) enum Encoder {
 }
 
 impl Encoder {
+    #[cfg(test)]
     #[allow(unused_variables)]
     pub(super) fn new(algo: CompressionAlgo, level: CompressionLevel) -> Self {
+        Self::with_size_hint(algo, level, None)
+    }
+
+    #[allow(unused_variables)]
+    pub(super) fn with_size_hint(
+        algo: CompressionAlgo,
+        level: CompressionLevel,
+        size_hint: Option<u64>,
+    ) -> Self {
         match algo {
             #[cfg(feature = "brotli")]
-            CompressionAlgo::Brotli => Self::Brotli(Box::new(level.into_brotli())),
+            CompressionAlgo::Brotli => Self::Brotli(Box::new(level.into_brotli(size_hint))),
             #[cfg(feature = "deflate")]
             CompressionAlgo::Deflate => Self::Deflate(level.into_deflate()),
             #[cfg(feature = "gzip")]
@@ -284,5 +314,34 @@ mod tests {
         let default_out = default.finish().unwrap();
 
         assert!(default_out.len() < fastest_out.len());
+    }
+
+    #[cfg(feature = "brotli")]
+    #[test]
+    fn brotli_lgwin_clamps_to_known_payload_size() {
+        use brotli::Decompressor;
+
+        assert_eq!(brotli_lgwin_for_size(None), 22);
+        assert_eq!(brotli_lgwin_for_size(Some(0)), 10);
+        assert_eq!(brotli_lgwin_for_size(Some(512)), 10);
+        assert_eq!(brotli_lgwin_for_size(Some(1008)), 10);
+        assert_eq!(brotli_lgwin_for_size(Some(1009)), 11);
+        assert_eq!(brotli_lgwin_for_size(Some(16 * 1024)), 15);
+        assert_eq!(brotli_lgwin_for_size(Some(10 * 1024 * 1024)), 22);
+
+        let payload = br#"{"status":"ok","items":[1,2,3,4,5],"message":"hello salvo"}"#;
+        let mut encoder = Encoder::with_size_hint(
+            CompressionAlgo::Brotli,
+            CompressionLevel::Default,
+            Some(payload.len() as u64),
+        );
+        encoder.write(payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut decoded = Vec::new();
+        Decompressor::new(&compressed[..], 4096)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, payload);
     }
 }

@@ -105,6 +105,8 @@ async fn test_span_reports_route_and_split_url() {
         "query strings are omitted by default"
     );
     assert_eq!(span.attr("url.scheme"), Some("http"));
+    assert_eq!(span.attr("server.address"), Some("127.0.0.1"));
+    assert_eq!(span.attr("server.port"), Some("8698"));
     assert_eq!(span.attr("network.protocol.version"), Some("1.1"));
     assert_eq!(span.attr("http.response.status_code"), Some("200"));
     assert_eq!(span.attr("http.response.body.size"), Some("5"));

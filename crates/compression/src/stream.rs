@@ -88,17 +88,29 @@ pub(super) struct EncodeStream<B> {
 }
 
 impl<B> EncodeStream<B> {
+    #[cfg(test)]
     #[allow(unused_variables)]
     pub(super) fn new(algo: CompressionAlgo, level: CompressionLevel, body: B) -> Self {
-        Self::with_capacity(algo, level, body, default_blocking_capacity())
+        Self::with_size_hint(algo, level, body, None)
+    }
+
+    #[allow(unused_variables)]
+    pub(super) fn with_size_hint(
+        algo: CompressionAlgo,
+        level: CompressionLevel,
+        body: B,
+        size_hint: Option<u64>,
+    ) -> Self {
+        Self::with_capacity_and_size_hint(algo, level, body, default_blocking_capacity(), size_hint)
     }
 
     #[allow(unreachable_code, unused_variables)]
-    pub(super) fn with_capacity(
+    pub(super) fn with_capacity_and_size_hint(
         algo: CompressionAlgo,
         level: CompressionLevel,
         body: B,
         capacity: Arc<Semaphore>,
+        size_hint: Option<u64>,
     ) -> Self {
         let always_offload = matches!(
             level,
@@ -114,20 +126,35 @@ impl<B> EncodeStream<B> {
             pending_frame: None,
             input_finished: false,
             encoding: None,
-            encoder: Some(Encoder::new(algo, level)),
+            encoder: Some(Encoder::with_size_hint(algo, level, size_hint)),
         }
     }
 
+    #[cfg(test)]
     fn write_chunk(&mut self, chunk: Bytes) -> IoResult<Option<Bytes>> {
+        let len = chunk.len();
+        self.write_chunks(smallvec::SmallVec::from([chunk]), len)
+    }
+
+    fn write_chunks(
+        &mut self,
+        pieces: smallvec::SmallVec<Bytes, 16>,
+        total_len: usize,
+    ) -> IoResult<Option<Bytes>> {
         let Some(mut encoder) = self.encoder.take() else {
             return Err(IoError::other("compression encoder is unavailable"));
         };
-        let offload_chunk = self.always_offload || chunk.len() >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE;
+        let input_complete = self.input_finished && self.pending_frame.is_none();
+        let offload_chunk = self.always_offload
+            || total_len >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE
+            || (input_complete && self.offload_finish);
         self.offload_finish |= offload_chunk;
         if offload_chunk {
-            let final_chunk = self.input_finished;
+            let final_chunk = input_complete;
             self.encoding = Some(spawn_bounded_encoding(self.capacity.clone(), move || {
-                encoder.write(&chunk)?;
+                for piece in &pieces {
+                    encoder.write(piece)?;
+                }
                 if final_chunk {
                     return Ok((None, encoder.finish()?));
                 }
@@ -138,7 +165,13 @@ impl<B> EncodeStream<B> {
             }));
             Ok(None)
         } else {
-            encoder.write(&chunk)?;
+            for piece in &pieces {
+                encoder.write(piece)?;
+            }
+            if input_complete {
+                self.eof = true;
+                return encoder.finish().map(Some);
+            }
             let chunk = encoder.take()?;
             self.encoder = Some(encoder);
             Ok(Some(chunk))
@@ -165,6 +198,7 @@ impl<B> EncodeStream<B> {
         self.encoder = None;
         self.encoding = None;
         self.trailers = None;
+        self.pending_frame = None;
         Poll::Ready(Some(Err(error)))
     }
 }
@@ -203,11 +237,14 @@ impl EncodeStream<Option<Bytes>> {
 }
 impl EncodeStream<VecDeque<Bytes>> {
     fn poll_chunk(&mut self, _cx: &mut Context<'_>) -> Poll<Option<IoResult<BytesFrame>>> {
-        Poll::Ready(
-            self.body
-                .pop_front()
-                .map(|chunk| Ok(BytesFrame::data(chunk))),
-        )
+        let next = self
+            .body
+            .pop_front()
+            .map(|chunk| Ok(BytesFrame::data(chunk)));
+        if self.body.is_empty() {
+            self.input_finished = true;
+        }
+        Poll::Ready(next)
     }
 }
 
@@ -241,22 +278,29 @@ macro_rules! impl_stream {
                     } else if this.input_finished {
                         None
                     } else {
-                        ready!(this.poll_chunk(cx))
+                        match ready!(this.poll_chunk(cx)) {
+                            Some(item) => Some(item),
+                            None => {
+                                this.input_finished = true;
+                                None
+                            }
+                        }
                     };
                     let result = match next {
                         Some(Ok(frame)) => match frame.into_data() {
-                            Ok(mut chunk) => {
+                            Ok(chunk) => {
                                 // Combine only frames already ready in this poll.
                                 // Flush immediately on Pending to retain SSE latency;
-                                // bound both lookahead and allocation for backpressure.
-                                if !this.input_finished
-                                    && chunk.len() < MAX_CHUNK_SIZE_ENCODE_IN_PLACE
-                                {
-                                    let mut pieces = smallvec::SmallVec::<Bytes, 16>::new();
-                                    let mut length = chunk.len();
-                                    pieces.push(chunk);
+                                // bound lookahead for backpressure and write pieces
+                                // sequentially without allocating a joined Vec<u8>.
+                                let mut length = chunk.len();
+                                let mut pieces = smallvec::SmallVec::<Bytes, 16>::new();
+                                pieces.push(chunk);
+                                if !this.input_finished && length < MAX_CHUNK_SIZE_ENCODE_IN_PLACE {
                                     for _ in 1..16 {
-                                        if length >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE {
+                                        if length >= MAX_CHUNK_SIZE_ENCODE_IN_PLACE
+                                            || this.input_finished
+                                        {
                                             break;
                                         }
                                         match this.poll_chunk(cx) {
@@ -290,17 +334,8 @@ macro_rules! impl_stream {
                                             Poll::Pending => break,
                                         }
                                     }
-                                    chunk = if pieces.len() == 1 {
-                                        pieces.pop().unwrap()
-                                    } else {
-                                        let mut joined = Vec::with_capacity(length);
-                                        for piece in pieces {
-                                            joined.extend_from_slice(&piece);
-                                        }
-                                        Bytes::from(joined)
-                                    };
                                 }
-                                this.write_chunk(chunk)
+                                this.write_chunks(pieces, length)
                             }
                             Err(mut trailers) => {
                                 // Emit the final compressed bytes before forwarding trailers.
@@ -724,6 +759,143 @@ mod tests {
             let (_, out) = task.await.unwrap();
             assert_eq!(out, Bytes::from_static(b"done"));
             assert_eq!(started.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn vecdeque_chunks_finish_with_last_chunk_without_extra_blocking_job() {
+        for algo in algorithms() {
+            // Coalesced chunks reaching the offload threshold finish in a single blocking job.
+            let half = MAX_CHUNK_SIZE_ENCODE_IN_PLACE / 2;
+            let first = Bytes::from(vec![b'a'; half]);
+            let second = Bytes::from(vec![b'b'; half]);
+            let mut expected = first.to_vec();
+            expected.extend_from_slice(&second);
+            let mut stream = EncodeStream::with_size_hint(
+                algo,
+                CompressionLevel::Default,
+                VecDeque::from([first, second]),
+                Some(expected.len() as u64),
+            );
+            let frame = stream.next().await.unwrap().unwrap().into_data().unwrap();
+            assert!(
+                stream.eof,
+                "coalesced VecDeque must finalize in the first blocking job"
+            );
+            assert_eq!(decode(algo, &frame), expected);
+            assert!(stream.next().await.is_none());
+
+            // Multi-job large VecDeque finalizes inside the last chunk's blocking job
+            // instead of spawning a separate blocking job just for finish().
+            let large_a = Bytes::from(vec![b'x'; 20 * 1024]);
+            let large_b = Bytes::from(vec![b'y'; 20 * 1024]);
+            let mut expected_large = large_a.to_vec();
+            expected_large.extend_from_slice(&large_b);
+            let mut stream = EncodeStream::with_size_hint(
+                algo,
+                CompressionLevel::Default,
+                VecDeque::from([large_a, large_b]),
+                Some(expected_large.len() as u64),
+            );
+            let mut compressed = stream
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .to_vec();
+            assert!(!stream.eof);
+            let tail = stream.next().await.unwrap().unwrap().into_data().unwrap();
+            assert!(
+                stream.eof,
+                "final VecDeque chunk must finalize in the same blocking job"
+            );
+            compressed.extend_from_slice(&tail);
+            assert_eq!(decode(algo, &compressed), expected_large);
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_lookahead_chunk_is_not_dropped_when_source_finishes() {
+        use salvo_core::http::HeaderMap;
+        use salvo_core::http::body::Frame;
+
+        for algo in algorithms() {
+            for level in [CompressionLevel::Default, CompressionLevel::Minsize] {
+                // (a) Two 10 KiB chunks: 10 KiB + 10 KiB > 16 KiB places the final chunk
+                // into `pending_frame` after `VecDeque` becomes empty (`input_finished = true`).
+                let chunk_a = Bytes::from(vec![b'a'; 10 * 1024]);
+                let chunk_b = Bytes::from(vec![b'b'; 10 * 1024]);
+                let mut expected_two = chunk_a.to_vec();
+                expected_two.extend_from_slice(&chunk_b);
+                let mut stream = EncodeStream::with_size_hint(
+                    algo,
+                    level,
+                    VecDeque::from([chunk_a.clone(), chunk_b.clone()]),
+                    Some(expected_two.len() as u64),
+                );
+                let mut compressed = Vec::new();
+                while let Some(frame) = stream.next().await {
+                    compressed.extend_from_slice(&frame.unwrap().into_data().unwrap());
+                }
+                let decoded_two = decode(algo, &compressed);
+                assert_eq!(decoded_two.len(), 20 * 1024);
+                assert_eq!(decoded_two, expected_two);
+
+                // (b) Three chunks [10 KiB, 5 KiB, 10 KiB]: first two coalesce to 15 KiB,
+                // third overflows into `pending_frame` while `VecDeque` empties, then flushes
+                // and finalizes on the subsequent poll.
+                let chunk_mid = Bytes::from(vec![b'c'; 5 * 1024]);
+                let chunk_tail = Bytes::from(vec![b'd'; 10 * 1024]);
+                let mut expected_three = chunk_a.to_vec();
+                expected_three.extend_from_slice(&chunk_mid);
+                expected_three.extend_from_slice(&chunk_tail);
+                let mut stream = EncodeStream::with_size_hint(
+                    algo,
+                    level,
+                    VecDeque::from([chunk_a.clone(), chunk_mid, chunk_tail]),
+                    Some(expected_three.len() as u64),
+                );
+                let mut compressed = Vec::new();
+                while let Some(frame) = stream.next().await {
+                    compressed.extend_from_slice(&frame.unwrap().into_data().unwrap());
+                }
+                let decoded_three = decode(algo, &compressed);
+                assert_eq!(decoded_three.len(), 25 * 1024);
+                assert_eq!(decoded_three, expected_three);
+
+                // (c) Stream yielding [10 KiB, 10 KiB] followed by HTTP trailers.
+                let mut trailers = HeaderMap::new();
+                trailers.insert("x-trailer-status", "ok".parse().unwrap());
+                let frames: Vec<Result<BytesFrame, BoxedError>> = vec![
+                    Ok(BytesFrame::data(chunk_a.clone())),
+                    Ok(BytesFrame::data(chunk_b.clone())),
+                    Ok(BytesFrame(Frame::trailers(trailers.clone()))),
+                ];
+                let body: BoxStream<'static, Result<BytesFrame, BoxedError>> =
+                    futures_util::stream::iter(frames).boxed();
+                let mut stream = EncodeStream::new(algo, level, body);
+                let mut compressed = Vec::new();
+                let mut received_trailers = None;
+                while let Some(frame) = stream.next().await {
+                    match frame.unwrap().into_data() {
+                        Ok(data) => {
+                            assert!(received_trailers.is_none(), "data emitted after trailers");
+                            compressed.extend_from_slice(&data);
+                        }
+                        Err(frame) => {
+                            assert!(received_trailers.is_none(), "duplicate trailers");
+                            received_trailers = Some(frame.into_trailers().unwrap());
+                        }
+                    }
+                }
+                let decoded_stream = decode(algo, &compressed);
+                assert_eq!(decoded_stream.len(), 20 * 1024);
+                assert_eq!(decoded_stream, expected_two);
+                assert_eq!(received_trailers, Some(trailers));
+            }
         }
     }
 }

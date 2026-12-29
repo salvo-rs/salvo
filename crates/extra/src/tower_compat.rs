@@ -77,6 +77,36 @@ impl<Svc, QB> Debug for TowerServiceHandler<Svc, QB> {
     }
 }
 
+#[inline]
+fn box_res_body<SB>(body: SB) -> ResBody
+where
+    SB: Body + Send + Sync + 'static,
+    SB::Data: Into<Bytes> + Send + fmt::Debug + 'static,
+    SB::Error: StdError + Send + Sync + 'static,
+{
+    ResBody::Boxed(Box::pin(
+        body.map_frame(|f| f.map_data(|data| data.into()))
+            .map_err(|e| e.into()),
+    ))
+}
+
+#[inline]
+fn into_res_body<SB>(body: SB) -> ResBody
+where
+    SB: Body + Send + Sync + 'static,
+    SB::Data: Into<Bytes> + Send + fmt::Debug + 'static,
+    SB::Error: StdError + Send + Sync + 'static,
+{
+    let mut slot = Some(body);
+    if let Some(res_body) = (&mut slot as &mut dyn std::any::Any)
+        .downcast_mut::<Option<ResBody>>()
+        .and_then(Option::take)
+    {
+        return res_body;
+    }
+    box_res_body(slot.expect("body was not taken"))
+}
+
 #[async_trait]
 impl<Svc, QB, SB, E, Fut> Handler for TowerServiceHandler<Svc, QB>
 where
@@ -130,12 +160,7 @@ where
                 return;
             }
         }
-        .map(|res| {
-            ResBody::Boxed(Box::pin(
-                res.map_frame(|f| f.map_data(|data| data.into()))
-                    .map_err(|e| e.into()),
-            ))
-        });
+        .map(box_res_body);
 
         res.merge_hyper(hyper_res);
     }
@@ -174,9 +199,46 @@ impl Drop for CloseFlowCall {
     }
 }
 
+// Restore non-empty request extensions onto `Request` if `TowerLayerHandler::handle`
+// exits early (body conversion failure, short-circuit response, service error, or
+// future cancellation) before `drive_inner_call` merges `hyper_req` back into `Request`.
+struct RestoreExtensions<'a> {
+    req: &'a mut Request,
+    backup: Option<hyper::http::Extensions>,
+}
+
+impl RestoreExtensions<'_> {
+    fn new(req: &mut Request) -> RestoreExtensions<'_> {
+        let backup = (!req.extensions().is_empty()).then(|| req.extensions().clone());
+        RestoreExtensions { req, backup }
+    }
+
+    fn strip<QB>(&mut self) -> Result<hyper::Request<QB>, salvo_core::Error>
+    where
+        QB: TryFrom<ReqBody>,
+        <QB as TryFrom<ReqBody>>::Error: StdError + Send + Sync + 'static,
+    {
+        self.req.strip_to_hyper::<QB>()
+    }
+
+    fn merge_inner(&mut self, hyper_req: hyper::Request<ReqBody>) -> &mut Request {
+        self.req.merge_hyper(hyper_req);
+        self.backup = None;
+        self.req
+    }
+}
+
+impl Drop for RestoreExtensions<'_> {
+    fn drop(&mut self) {
+        if let Some(extensions) = self.backup.take() {
+            *self.req.extensions_mut() = extensions;
+        }
+    }
+}
+
 async fn drive_inner_call(
     call: oneshot::Receiver<FlowCall>,
-    req: &mut Request,
+    req_guard: &mut RestoreExtensions<'_>,
     depot: &mut Depot,
     res: &mut Response,
     ctrl: &mut FlowCtrl,
@@ -193,7 +255,7 @@ async fn drive_inner_call(
         if response.is_closed() {
             std::future::pending::<()>().await;
         }
-        req.merge_hyper(request);
+        let req = req_guard.merge_inner(request);
         let completed = tokio::select! {
             _ = tracing::Instrument::instrument(ctrl.call_next(req, depot, res), span) => true,
             _ = response.closed() => false,
@@ -451,15 +513,11 @@ where
             }
         }
 
-        // A custom body conversion can fail after stripping headers/extensions.
-        // Preserve metadata even on that error path; the one-shot body itself
-        // remains consumed by the attempted conversion.
-        let headers = req.headers().clone();
-        let extensions = req.extensions().clone();
-        let stripped = req.strip_to_hyper::<QB>();
-        *req.headers_mut() = headers;
-        *req.extensions_mut() = extensions;
-        let Ok(mut hyper_req) = stripped else {
+        // `strip_to_hyper` moves `req.extensions` into `hyper_req`. Snapshot
+        // non-empty extensions (zero allocation when empty) and restore them on
+        // drop unless `drive_inner_call` merges `hyper_req` back into `req`.
+        let mut req_guard = RestoreExtensions::new(req);
+        let Ok(mut hyper_req) = req_guard.strip::<QB>() else {
             tracing::error!("strip request to hyper failed");
             res.render(StatusError::internal_server_error().cause("strip request to hyper failed"));
             return;
@@ -477,7 +535,7 @@ where
         let result = {
             tokio::select! {
                 result = svc.call(hyper_req) => result,
-                _ = drive_inner_call(receiver, req, depot, res, ctrl, &mut response_sent) => unreachable!(),
+                _ = drive_inner_call(receiver, &mut req_guard, depot, res, ctrl, &mut response_sent) => unreachable!(),
             }
         };
         ctrl.skip_rest();
@@ -498,11 +556,12 @@ where
                 return;
             }
         }
-        .map(|res| {
-            ResBody::Boxed(Box::pin(
-                res.map_frame(|f| f.map_data(|data| data.into()))
-                    .map_err(|e| e.into()),
-            ))
+        .map(|body| {
+            if response_sent {
+                into_res_body(body)
+            } else {
+                box_res_body(body)
+            }
         });
         // A short-circuiting layer has not serialized the prepared Salvo
         // response. Preserve its headers unless Tower explicitly replaced them;
@@ -1335,5 +1394,172 @@ mod tests {
             assert_eq!(next.status_code, Some(StatusCode::OK));
             assert_eq!(next.take_string().await.unwrap(), "recovered");
         }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CustomExt(&'static str);
+
+    #[tokio::test]
+    async fn tower_layer_short_circuit_preserves_request_extensions_for_outer_hoop() {
+        let outer_verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outer_verified_flag = outer_verified.clone();
+
+        #[derive(Clone)]
+        struct OuterHoop(Arc<std::sync::atomic::AtomicBool>);
+
+        #[async_trait]
+        impl Handler for OuterHoop {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                depot: &mut Depot,
+                res: &mut Response,
+                ctrl: &mut FlowCtrl,
+            ) {
+                req.extensions_mut().insert(CustomExt("outer-auth"));
+                ctrl.call_next(req, depot, res).await;
+                assert_eq!(
+                    req.extensions().get::<CustomExt>(),
+                    Some(&CustomExt("outer-auth"))
+                );
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[handler]
+        async fn unreachable_goal() {
+            panic!("short-circuiting tower layer must not invoke inner goal");
+        }
+
+        let unauthorized_layer = tower::layer::layer_fn(|_inner: FlowCtrlService| {
+            tower::service_fn(|req: hyper::Request<ReqBody>| {
+                assert_eq!(
+                    req.extensions().get::<CustomExt>(),
+                    Some(&CustomExt("outer-auth"))
+                );
+                let mut response = hyper::Response::new(ResBody::from("unauthorized by tower"));
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                ready(Ok::<_, io::Error>(response))
+            })
+        })
+        .compat();
+
+        let router = Router::with_path("protected")
+            .hoop(OuterHoop(outer_verified_flag))
+            .hoop(unauthorized_layer)
+            .get(unreachable_goal);
+
+        let mut response = TestClient::get("http://localhost/protected")
+            .send(router)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            response.take_string().await.unwrap(),
+            "unauthorized by tower"
+        );
+        assert!(outer_verified.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn tower_layer_call_error_preserves_request_extensions_for_outer_hoop_and_catcher() {
+        #[handler]
+        async fn outer_hoop(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            req.extensions_mut().insert(CustomExt("trace-context"));
+            ctrl.call_next(req, depot, res).await;
+            assert_eq!(
+                req.extensions().get::<CustomExt>(),
+                Some(&CustomExt("trace-context"))
+            );
+        }
+
+        #[handler]
+        async fn catch_error(req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
+            assert_eq!(
+                req.extensions().get::<CustomExt>(),
+                Some(&CustomExt("trace-context"))
+            );
+            res.render("caught error with extension");
+            ctrl.skip_rest();
+        }
+
+        #[handler]
+        async fn unreachable_goal() {
+            panic!("failing tower layer must not invoke inner goal");
+        }
+
+        let failing_layer = tower::layer::layer_fn(|_inner: FlowCtrlService| {
+            tower::service_fn(|req: hyper::Request<ReqBody>| {
+                assert_eq!(
+                    req.extensions().get::<CustomExt>(),
+                    Some(&CustomExt("trace-context"))
+                );
+                ready(Err::<hyper::Response<ResBody>, _>(io::Error::other(
+                    "layer error",
+                )))
+            })
+        })
+        .compat();
+
+        let router = Router::with_path("fail")
+            .hoop(outer_hoop)
+            .hoop(failing_layer)
+            .get(unreachable_goal);
+        let service = salvo_core::Service::new(router)
+            .catcher(salvo_core::catcher::Catcher::default().hoop(catch_error));
+
+        let mut response = TestClient::get("http://localhost/fail")
+            .send(&service)
+            .await;
+        assert_eq!(
+            response.status_code,
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(
+            response.take_string().await.unwrap(),
+            "caught error with extension"
+        );
+    }
+
+    #[tokio::test]
+    async fn tower_layer_cancellation_before_inner_call_restores_request_extensions() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let layer = {
+            let entered = entered.clone();
+            tower::layer::layer_fn(move |_inner: FlowCtrlService| {
+                let entered = entered.clone();
+                tower::service_fn(move |request: hyper::Request<ReqBody>| {
+                    assert_eq!(
+                        request.extensions().get::<CustomExt>(),
+                        Some(&CustomExt("cancel-safe"))
+                    );
+                    entered.notify_one();
+                    std::future::pending::<Result<hyper::Response<ResBody>, io::Error>>()
+                })
+            })
+            .compat()
+        };
+
+        let mut req = Request::new();
+        req.extensions_mut().insert(CustomExt("cancel-safe"));
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        let mut ctrl = FlowCtrl::new(vec![]);
+        {
+            let handle = layer.handle(&mut req, &mut depot, &mut res, &mut ctrl);
+            tokio::pin!(handle);
+            tokio::select! {
+                _ = &mut handle => panic!("pending tower layer must not complete"),
+                _ = entered.notified() => {},
+            }
+        }
+        assert_eq!(
+            req.extensions().get::<CustomExt>(),
+            Some(&CustomExt("cancel-safe"))
+        );
     }
 }

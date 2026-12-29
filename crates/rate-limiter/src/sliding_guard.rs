@@ -91,34 +91,58 @@ impl SlidingGuard {
             return true;
         }
         let period = quota.period.unsigned_abs();
-        let mut delta = now.saturating_duration_since(self.cell_start);
+        let delta = now.saturating_duration_since(self.cell_start);
         if delta >= period {
             self.reset_window(&quota, now);
             return true;
         }
-        // Advance the head over every whole cell span that has elapsed since the
-        // current cell started, evicting the counts of the cells that slide out
-        // of the window. Cell boundaries are anchored in monotonic time, so
-        // `cell_start` is moved forward by whole cell spans instead of being
-        // reset to `now` on every request (which would freeze the window).
-        while delta >= self.cell_span {
+        // Advance the head in O(1) over all whole cell spans elapsed since the
+        // current cell started, evicting only non-zero buckets inside [oldest..=newest]
+        // instead of looping across potentially thousands of empty idle cells.
+        let steps = (delta.as_nanos() / self.cell_span.as_nanos()) as usize;
+        if steps > 0 {
+            let len = self.counts.len();
+            let old_head = self.head;
             if self.active_count != 0 {
-                Arc::make_mut(&mut self.counts)[self.head] = std::mem::take(&mut self.active_count);
+                Arc::make_mut(&mut self.counts)[old_head] = std::mem::take(&mut self.active_count);
             }
-            delta -= self.cell_span;
-            self.head = (self.head + 1) % self.counts.len();
-            let evicted = self.counts[self.head];
-            if evicted != 0 {
-                self.total = self.total.saturating_sub(evicted);
-                Arc::make_mut(&mut self.counts)[self.head] = 0;
-                if self.total > 0 {
-                    while self.counts[self.oldest] == 0 {
-                        self.oldest = (self.oldest + 1) % self.counts.len();
+            if self.total > 0 {
+                let evict_threshold = len - steps;
+                let oldest_age = (old_head + len - self.oldest) % len;
+                if oldest_age >= evict_threshold {
+                    let newest_age = (old_head + len - self.newest) % len;
+                    let counts = Arc::make_mut(&mut self.counts);
+                    if newest_age >= evict_threshold {
+                        let mut idx = self.oldest;
+                        loop {
+                            counts[idx] = 0;
+                            if idx == self.newest {
+                                break;
+                            }
+                            idx = (idx + 1) % len;
+                        }
+                        self.total = 0;
+                    } else {
+                        let mut idx = self.oldest;
+                        while (old_head + len - idx) % len >= evict_threshold {
+                            let evicted = counts[idx];
+                            if evicted != 0 {
+                                self.total = self.total.saturating_sub(evicted);
+                                counts[idx] = 0;
+                            }
+                            idx = (idx + 1) % len;
+                        }
+                        while self.total > 0 && counts[idx] == 0 {
+                            idx = (idx + 1) % len;
+                        }
+                        self.oldest = idx;
                     }
                 }
             }
+            self.head = (old_head + steps) % len;
+            let rem = delta.saturating_sub(self.cell_span.saturating_mul(steps as u32));
+            self.cell_start = now - rem;
         }
-        self.cell_start = now - delta;
         if self.total >= quota.limit {
             return false;
         }
@@ -561,5 +585,30 @@ mod tests {
         assert!(guard.verify_at(&quota, start + StdDuration::from_secs(11)));
         assert!(guard.verify_at(&quota, start + StdDuration::from_secs(11)));
         assert!(!guard.verify_at(&quota, start + StdDuration::from_secs(11)));
+    }
+
+    #[test]
+    fn large_cell_jump_evicts_and_advances_in_constant_steps() {
+        let mut guard = SlidingGuard::new();
+        // 1,000,000 cells over 1,000s (1ms per cell).
+        let quota = CelledQuota::set_seconds(1_000_000, 1_000_000, 1_000);
+        let start = Instant::now();
+
+        assert!(guard.verify_at(&quota, start));
+        assert!(guard.verify_at(&quota, start + StdDuration::from_secs(200)));
+        assert_eq!(guard.total, 2);
+
+        // Jump forward 799.999s (total 999.999s < 1000s): neither cell has expired yet.
+        let near_end = start + StdDuration::from_millis(999_999);
+        assert!(guard.verify_at(&quota, near_end));
+        assert_eq!(guard.head, 999_999);
+        assert_eq!(guard.total, 3);
+
+        // Advance 2ms (t = 1000.001s, delta = 2ms < period): cell 0 expires, cells at 200s and 999.999s remain.
+        let after_first_expiry = start + StdDuration::from_millis(1_000_001);
+        assert!(guard.verify_at(&quota, after_first_expiry));
+        assert_eq!(guard.head, 1);
+        assert_eq!(guard.total, 3);
+        assert_eq!(guard.oldest, 200_000);
     }
 }

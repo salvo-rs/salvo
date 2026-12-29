@@ -475,6 +475,7 @@ struct CanonicalRoot {
 
 struct ResolvedPath {
     path: PathBuf,
+    canonical_parent: Option<PathBuf>,
     logical_path: PathBuf,
     configured_root: PathBuf,
     canonical_root: PathBuf,
@@ -520,7 +521,12 @@ impl StaticDir {
                     return Err(StatusError::service_unavailable()
                         .brief("Directory listing entry limit exceeded"));
                 }
-                let Resolution::Found { path, metadata } = resolved else {
+                let Resolution::Found {
+                    path,
+                    canonical_parent,
+                    metadata,
+                } = resolved
+                else {
                     continue;
                 };
                 let Ok(Some(path)) = self.filter_resolved_path(
@@ -528,6 +534,7 @@ impl StaticDir {
                     &directory.canonical_root,
                     logical_entry_path,
                     path,
+                    canonical_parent,
                     metadata,
                     true,
                 ) else {
@@ -590,7 +597,7 @@ impl StaticDir {
         let Ok(requested_relative) = path.strip_prefix(&root.path) else {
             return Err(());
         };
-        let (canonical_path, metadata) = match path_policy::resolve(
+        let (canonical_path, canonical_parent, metadata) = match path_policy::resolve(
             &root.canonical_path,
             requested_relative,
             self.strict_path_check,
@@ -598,7 +605,11 @@ impl StaticDir {
         )
         .await
         {
-            Resolution::Found { path, metadata } => (path, metadata),
+            Resolution::Found {
+                path,
+                canonical_parent,
+                metadata,
+            } => (path, canonical_parent, metadata),
             Resolution::Missing => return Ok(None),
             Resolution::Rejected => return Err(()),
         };
@@ -607,17 +618,20 @@ impl StaticDir {
             &root.canonical_path,
             path,
             canonical_path,
+            canonical_parent,
             metadata,
             apply_exclude_filters,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn filter_resolved_path(
         &self,
         configured_root: &Path,
         root: &Path,
         logical_path: PathBuf,
         canonical_path: PathBuf,
+        canonical_parent: Option<PathBuf>,
         metadata: Metadata,
         apply_exclude_filters: bool,
     ) -> Result<Option<ResolvedPath>, ()> {
@@ -640,6 +654,7 @@ impl StaticDir {
         }
         Ok(Some(ResolvedPath {
             path: canonical_path,
+            canonical_parent,
             logical_path,
             configured_root: configured_root.to_owned(),
             canonical_root: root.to_owned(),
@@ -655,6 +670,46 @@ impl StaticDir {
     ) -> Result<Option<ResolvedPath>, ()> {
         self.resolve_root_path(root, root.path.join(rel_path), true)
             .await
+    }
+
+    async fn resolve_in_canonical_dir(
+        &self,
+        configured_root: &Path,
+        canonical_root: &Path,
+        canonical_dir: &Path,
+        logical_path: PathBuf,
+        child_relative: &Path,
+    ) -> Result<Option<ResolvedPath>, ()> {
+        let raw_path = path_slash::PathBufExt::to_slash_lossy(&logical_path);
+        if self.exclude_filters.iter().any(|filter| filter(&raw_path)) {
+            return Ok(None);
+        }
+        let (canonical_path, canonical_parent, metadata) = match path_policy::resolve_from_dir(
+            canonical_root,
+            canonical_dir,
+            child_relative,
+            self.strict_path_check,
+            self.symlink_policy,
+        )
+        .await
+        {
+            Resolution::Found {
+                path,
+                canonical_parent,
+                metadata,
+            } => (path, canonical_parent, metadata),
+            Resolution::Missing => return Ok(None),
+            Resolution::Rejected => return Err(()),
+        };
+        self.filter_resolved_path(
+            configured_root,
+            canonical_root,
+            logical_path,
+            canonical_path,
+            canonical_parent,
+            metadata,
+            true,
+        )
     }
 
     async fn resolve_child_path(
@@ -809,10 +864,12 @@ impl Handler for StaticDir {
                         for default_file in &self.defaults {
                             let default_path = path.logical_path.join(default_file);
                             let Ok(candidate) = self
-                                .resolve_child_path(
+                                .resolve_in_canonical_dir(
                                     &path.configured_root,
                                     &path.canonical_root,
+                                    &path.path,
                                     default_path,
+                                    Path::new(default_file),
                                 )
                                 .await
                             else {
@@ -876,6 +933,7 @@ impl Handler for StaticDir {
 
         if abs_path.metadata.is_file() {
             let canonical_root = abs_path.canonical_root;
+            let canonical_parent = abs_path.canonical_parent;
             let configured_root = abs_path.configured_root;
             let mut opened_file = abs_path.file;
             let logical_path = abs_path.logical_path;
@@ -998,10 +1056,23 @@ impl Handler for StaticDir {
                                 let mut path = logical_path.clone();
                                 path.as_mut_os_string().push(".");
                                 path.as_mut_os_string().push(zip_ext.as_str());
-                                let Ok(candidate) = self
-                                    .resolve_child_path(&configured_root, &canonical_root, path)
+                                let candidate = if let (Some(parent), Some(sidecar_name)) =
+                                    (canonical_parent.as_deref(), path.file_name())
+                                {
+                                    let sidecar_name = sidecar_name.to_os_string();
+                                    self.resolve_in_canonical_dir(
+                                        &configured_root,
+                                        &canonical_root,
+                                        parent,
+                                        path,
+                                        Path::new(&sidecar_name),
+                                    )
                                     .await
-                                else {
+                                } else {
+                                    self.resolve_child_path(&configured_root, &canonical_root, path)
+                                        .await
+                                };
+                                let Ok(candidate) = candidate else {
                                     res.render(StatusError::not_found());
                                     return;
                                 };

@@ -97,7 +97,7 @@ ulid = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
 bytes = { workspace = true }
-salvo_core = { workspace = true, features = ["http1", "server", "test", "rustls", "ring"] }
+salvo_core = { workspace = true, features = ["http1", "multipart", "server", "test", "rustls", "ring"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-stream = { workspace = true }
 tower = { workspace = true, features = ["limit"] }

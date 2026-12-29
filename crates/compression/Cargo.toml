@@ -43,7 +43,7 @@ zstd = { workspace = true, optional = true, features = ["default"] }
 stats_alloc = "0.1.10"
 http-body-util = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
-salvo_core = { workspace = true, features = ["http1", "test"] }
+salvo_core = { workspace = true, features = ["fs", "http1", "test"] }
 
 [lints]
 workspace = true

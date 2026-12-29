@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::fmt;
 
+use salvo_core::http::Mime;
 use salvo_core::{Request, async_trait};
-use serde_json::Value;
+use serde::de::{
+    Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 
 /// Used to find csrf token from request.
 #[async_trait]
@@ -86,18 +90,146 @@ impl JsonFinder {
         }
     }
 }
+fn is_json_content_type(ctype: &Mime) -> bool {
+    let subtype = ctype.subtype();
+    (ctype.type_() == "application" && subtype == "json")
+        || ctype.suffix().is_some_and(|suffix| suffix == "json")
+        || subtype.as_str().ends_with("+json")
+}
+
+struct OptionalStringValue(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalStringValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StringOrSkipVisitor;
+
+        impl<'de> Visitor<'de> for StringOrSkipVisitor {
+            type Value = OptionalStringValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(Some(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(Some(value)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalStringValue(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalStringValue(None))
+            }
+        }
+
+        deserializer.deserialize_any(StringOrSkipVisitor)
+    }
+}
+
+struct TopLevelTokenSeed<'a> {
+    field_name: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for TopLevelTokenSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TopLevelMapVisitor<'a> {
+            field_name: &'a str,
+        }
+
+        impl<'de> Visitor<'de> for TopLevelMapVisitor<'_> {
+            type Value = Option<String>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut found = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == self.field_name {
+                        let OptionalStringValue(value) = map.next_value()?;
+                        found = value;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(found)
+            }
+        }
+
+        deserializer.deserialize_map(TopLevelMapVisitor {
+            field_name: self.field_name,
+        })
+    }
+}
+
 #[async_trait]
 impl CsrfTokenFinder for JsonFinder {
     async fn find_token(&self, req: &mut Request) -> Option<String> {
-        let data = req.parse_json::<HashMap<String, Value>>().await;
-        if let Ok(data) = data
-            && let Some(value) = data.get(&self.field_name)
-            && let Some(token) = value.as_str()
-        {
-            Some(token.to_owned())
-        } else {
-            None
+        let ctype = req.content_type()?;
+        if !is_json_content_type(&ctype) {
+            return None;
         }
+        let payload = req.payload().await.ok()?;
+        if payload.is_empty() {
+            return None;
+        }
+        let mut de = serde_json::Deserializer::from_slice(payload);
+        let token = TopLevelTokenSeed {
+            field_name: &self.field_name,
+        }
+        .deserialize(&mut de)
+        .ok()?;
+        de.end().ok()?;
+        token
     }
 }
 
@@ -163,5 +295,27 @@ mod tests {
             .build();
         let token = json_finder.find_token(&mut req).await;
         assert_eq!(token, None);
+    }
+
+    #[tokio::test]
+    async fn test_json_finder_checks_content_type_and_skips_unrelated_nested_fields() {
+        let json_finder = JsonFinder::new("csrf-token");
+
+        // Non-JSON content-type is skipped without parsing body as JSON.
+        let mut non_json = TestClient::post("http://test.com")
+            .add_header("content-type", "text/plain", true)
+            .body(r#"{"csrf-token":"ignored"}"#)
+            .build();
+        assert_eq!(json_finder.find_token(&mut non_json).await, None);
+
+        // Vendor +json media types and large nested unrelated fields stream cleanly.
+        let mut plus_json = TestClient::post("http://test.com")
+            .add_header("content-type", "application/vnd.api+json", true)
+            .body(r#"{"nested":{"csrf-token":"wrong"},"items":[1,2,{"a":true}],"csrf-token":"right_token","after":[null]}"#)
+            .build();
+        assert_eq!(
+            json_finder.find_token(&mut plus_json).await.as_deref(),
+            Some("right_token")
+        );
     }
 }

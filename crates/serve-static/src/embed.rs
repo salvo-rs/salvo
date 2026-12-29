@@ -128,9 +128,11 @@ fn render_embedded_data(
         .and_then(extension_content_encoding)
         .filter(|_| !res.headers().contains_key(CONTENT_ENCODING));
 
-    // Determine Content-Type once
+    // Determine Content-Type once from the resolved asset path (`source_path`)
+    // rather than `req.uri().path()`, so an extensionless fallback never inherits
+    // an unmatched request URI's extension.
     let content_type =
-        if let Some(mut mime) = mime.or_else(|| mime_infer::from_last_extension(req.uri().path()).first()) {
+        if let Some(mut mime) = mime.or_else(|| mime_infer::from_last_extension(source_path).first()) {
             // Encoded bytes cannot tell us the charset of the decoded text.
             if inferred_encoding.is_none() && !res.headers().contains_key(CONTENT_ENCODING) {
                 fill_mime_charset_if_need(&mut mime, &data);
@@ -161,19 +163,22 @@ fn render_embedded_data(
     res.headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 
-    // ETag generation and If-None-Match check.
-    let hash = hex::encode(metadata.sha256_hash());
-    // RFC 7232 entity-tags are quoted; emit a proper `"<hash>"` so conforming
-    // clients echo it verbatim.
-    let etag = format!("\"{hash}\"");
+    // ETag generation and If-None-Match check without heap String allocations.
+    // RFC 7232 entity-tags are quoted; emit `"<64-char lowercase sha256 hex>"`.
+    let sha256 = metadata.sha256_hash();
+    let mut etag_buf = [0u8; 66];
+    etag_buf[0] = b'"';
+    hex::encode_to_slice(sha256, &mut etag_buf[1..65]).expect("64-byte slice fits 32-byte sha256");
+    etag_buf[65] = b'"';
+    let hash = std::str::from_utf8(&etag_buf[1..65]).expect("hex digits are valid ASCII");
 
     // Set the ETag before any early return so a `304 Not Modified` carries the
     // same validator a `200`/`206` would (RFC 7232 §4.1), matching the
     // file-serving path.
-    if let Ok(etag_val) = etag.parse() {
+    if let Ok(etag_val) = HeaderValue::from_bytes(&etag_buf) {
         res.headers_mut().insert(ETAG, etag_val);
     } else {
-        tracing::error!("Failed to parse etag: {etag}");
+        tracing::error!("Failed to create etag header value");
     }
 
     // Evaluate If-Match first: its strong comparison takes precedence over
@@ -193,7 +198,7 @@ fn render_embedded_data(
         .get_all(IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .any(|value| if_none_match_matches(value, &hash));
+        .any(|value| if_none_match_matches(value, hash));
     if not_modified {
         if retrieval {
             set_inferred_encoding(res);
@@ -286,10 +291,21 @@ fn render_embedded_data(
                 .expect("Range calculation overflowed");
             if end_offset <= total_data_len {
                 set_inferred_encoding(res);
-                // Check to prevent panic on slice
-                let partial_data_vec = data[offset as usize..end_offset as usize].to_vec();
                 res.headers_mut().typed_insert(ContentLength(length));
-                let _ = res.write_body(partial_data_vec); // write_body can take Vec<u8>
+                let range = offset as usize..end_offset as usize;
+                match data {
+                    Cow::Borrowed(d) => {
+                        // Zero-copy static slice (`ResBody::Once(Bytes::from_static(...))`).
+                        let _ = res.write_body(&d[range]);
+                    }
+                    Cow::Owned(mut o) => {
+                        o.truncate(range.end);
+                        if range.start > 0 {
+                            o.drain(..range.start);
+                        }
+                        let _ = res.write_body(o);
+                    }
+                }
             } else {
                 // This should ideally be caught by HttpRange::parse or ContentRange::bytes
                 tracing::error!("Calculated range exceeds data bounds after HttpRange::parse");
@@ -396,8 +412,7 @@ where
 
         match embedded_file {
             Some(file) => {
-                let mime = mime_infer::from_last_extension(&*key_path).first();
-                render_embedded_data(file.data, &file.metadata, req, res, mime, &key_path);
+                render_embedded_data(file.data, &file.metadata, req, res, None, &key_path);
             }
             None => {
                 res.status_code(StatusCode::NOT_FOUND);
@@ -668,6 +683,50 @@ mod tests {
             .await;
         assert_eq!(txt.status_code, Some(StatusCode::OK));
         assert!(!txt.headers().contains_key(CONTENT_DISPOSITION));
+    }
+
+    #[tokio::test]
+    async fn extensionless_fallback_does_not_inherit_unmatched_request_extension() {
+        use std::borrow::Cow;
+
+        use rust_embed::{EmbeddedFile, RustEmbed};
+        use salvo_core::http::header::CONTENT_TYPE;
+        use salvo_core::prelude::*;
+        use salvo_core::test::{ResponseExt, TestClient};
+
+        struct ExtensionlessFallbackAssets;
+        impl RustEmbed for ExtensionlessFallbackAssets {
+            fn get(file_path: &str) -> Option<EmbeddedFile> {
+                if file_path == "app_shell" {
+                    #[derive(RustEmbed)]
+                    #[folder = "test/static/"]
+                    struct RealAssets;
+                    let mut file = RealAssets::get("test1.txt")?;
+                    file.data = Cow::Borrowed(b"fallback shell payload");
+                    Some(file)
+                } else {
+                    None
+                }
+            }
+
+            fn iter() -> impl Iterator<Item = Cow<'static, str>> {
+                std::iter::once(Cow::Borrowed("app_shell"))
+            }
+        }
+
+        let service = Service::new(
+            Router::with_path("{**path}")
+                .get(super::StaticEmbed::<ExtensionlessFallbackAssets>::new().fallback("app_shell")),
+        );
+        let mut res = TestClient::get("http://localhost/missing-script.js")
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.headers()[CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(
+            res.take_bytes(None).await.unwrap().as_ref(),
+            b"fallback shell payload"
+        );
     }
 }
 

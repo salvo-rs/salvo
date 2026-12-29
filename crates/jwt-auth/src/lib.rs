@@ -540,12 +540,21 @@ where
                 }
                 Err(e) => {
                     tracing::info!(error = ?e, "jwt auth error");
+                    let transient = D::is_transient_error(&e);
                     depot.insert(JWT_AUTH_STATE_KEY, JwtAuthState::Forbidden);
                     depot.insert(JWT_AUTH_ERROR_KEY, e);
                     if !self.force_passed {
-                        res.render(StatusError::unauthorized());
-                        res.add_header("www-authenticate", "Bearer error=\"invalid_token\"", true)
+                        if transient {
+                            res.render(StatusError::service_unavailable());
+                        } else {
+                            res.render(StatusError::unauthorized());
+                            res.add_header(
+                                "www-authenticate",
+                                "Bearer error=\"invalid_token\"",
+                                true,
+                            )
                             .expect("static Bearer challenge is valid");
+                        }
                         ctrl.skip_rest();
                     }
                 }

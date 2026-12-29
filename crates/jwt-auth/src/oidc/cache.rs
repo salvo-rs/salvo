@@ -1,6 +1,6 @@
 // port from https://github.com/fergus-hou/oidc_jwt_validator/blob/master/src/cache.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -201,6 +201,50 @@ pub enum UpdateAction {
     JwksAndCacheUpdate(CachePolicy),
 }
 
+const NEGATIVE_KID_CAPACITY: usize = 256;
+const NEGATIVE_KID_MAX_LEN: usize = 256;
+
+#[derive(Debug, Default)]
+struct NegativeKidCache {
+    entries: VecDeque<(String, Instant)>,
+}
+
+impl NegativeKidCache {
+    fn contains_and_touch(&mut self, kid: &str, now: Instant) -> bool {
+        if kid.len() > NEGATIVE_KID_MAX_LEN {
+            return false;
+        }
+        let Some(pos) = self.entries.iter().position(|(cached, _)| cached == kid) else {
+            return false;
+        };
+        let Some(entry) = self.entries.remove(pos) else {
+            return false;
+        };
+        if now >= entry.1 {
+            return false;
+        }
+        self.entries.push_back(entry);
+        true
+    }
+
+    fn insert(&mut self, kid: &str, ttl: Duration, now: Instant) {
+        if ttl.is_zero() || kid.len() > NEGATIVE_KID_MAX_LEN {
+            return;
+        }
+        self.entries.retain(|(cached, exp)| *exp > now && cached != kid);
+        if self.entries.len() >= NEGATIVE_KID_CAPACITY {
+            self.entries.pop_front();
+        }
+        if let Some(expires_at) = now.checked_add(ttl) {
+            self.entries.push_back((kid.to_owned(), expires_at));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Helper struct for determining when our cache needs to be re-validated
 /// Utilizes atomics to prevent write-locking as much as possible
 #[derive(Debug)]
@@ -211,6 +255,7 @@ pub struct CacheState {
     is_error: AtomicBool,
     last_revalidation: Mutex<Option<Instant>>,
     last_miss_revalidation: Mutex<Option<Instant>>,
+    negative_kids: Mutex<NegativeKidCache>,
 }
 
 impl CacheState {
@@ -227,6 +272,7 @@ impl CacheState {
             is_error: AtomicBool::new(false),
             last_revalidation: Mutex::new(None),
             last_miss_revalidation: Mutex::new(None),
+            negative_kids: Mutex::new(NegativeKidCache::default()),
         }
     }
     /// Check is the cache is error
@@ -327,6 +373,27 @@ impl CacheState {
             *last = Some(Instant::now());
         }
         self.is_revalidating.store(false, Ordering::Release);
+    }
+
+    pub(super) fn is_negative_kid(&self, kid: &str, now: Instant) -> bool {
+        self.negative_kids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_and_touch(kid, now)
+    }
+
+    pub(super) fn record_negative_kid(&self, kid: &str, ttl: Duration, now: Instant) {
+        self.negative_kids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(kid, ttl, now);
+    }
+
+    pub(super) fn clear_negative_kids(&self) {
+        self.negative_kids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 

@@ -1,10 +1,13 @@
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
+use std::sync::{Arc, Mutex};
 
 use opentelemetry::trace::{FutureExt, Link, Span, SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, KeyValue, global};
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_semantic_conventions::attribute;
+use salvo_core::http::Method;
+use salvo_core::http::body::{Body, BodyObservation, BodyOutcome};
 use salvo_core::prelude::*;
 
 use crate::semconv::{self, KnownMethods, OTHER};
@@ -17,9 +20,10 @@ const OTHER_METHOD_SPAN_NAME: &str = "HTTP";
 ///
 /// The span is named `{method} {route}` — `GET /users/{id}` — falling back to
 /// the method alone when no route matched, and carries `http.request.method`,
-/// `url.path`, `url.scheme`, `http.route`, `client.address`,
-/// `client.port`, `network.protocol.version`, `http.response.status_code`,
-/// `http.response.body.size` and, for a server error, `error.type`.
+/// `url.path`, `url.scheme`, `http.route`, `server.address`, `server.port`,
+/// `client.address`, `client.port`, `network.protocol.version`,
+/// `http.response.status_code`, `http.response.body.size` and, for a server
+/// error, `error.type`.
 ///
 /// Query strings are omitted by default. Use [`Self::query_fields`] to
 /// explicitly allow non-sensitive query fields in `url.query`. The full URL
@@ -31,8 +35,9 @@ const OTHER_METHOD_SPAN_NAME: &str = "HTTP";
 /// carries no `http.route` and is named for its method alone.
 ///
 /// Response attributes and the span end are recorded after Service finishes
-/// middleware and catchers, before network transmission. Streaming and transport
-/// completion are not included. Direct Handler calls finish after `call_next`.
+/// middleware and catchers for buffered responses, and deferred until body
+/// production completes (or drops) for streaming responses, recording the
+/// yielded byte count in `http.response.body.size`.
 ///
 /// [HTTP semantic conventions]: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
 pub struct Tracing<T> {
@@ -123,6 +128,50 @@ where
     }
 }
 
+struct TracingFinishState {
+    awaiting_stream: bool,
+    finalized_status: Option<StatusCode>,
+    early_body: Option<BodyObservation>,
+    cx: Option<Context>,
+}
+
+fn finish_span(cx: &Context, status: StatusCode, body_size: Option<u64>, stream_error: bool) {
+    let span = cx.span();
+    let failed = status.is_client_error() || status.is_server_error() || stream_error;
+    let event = if failed {
+        "request.failure"
+    } else {
+        "request.success"
+    };
+    span.add_event(event.to_owned(), vec![]);
+    span.set_attribute(KeyValue::new(
+        attribute::HTTP_RESPONSE_STATUS_CODE,
+        i64::from(status.as_u16()),
+    ));
+    if let Some(size) = body_size {
+        span.set_attribute(KeyValue::new(
+            attribute::HTTP_RESPONSE_BODY_SIZE,
+            size as i64,
+        ));
+    }
+    // Only a server error or stream failure makes a server span an error:
+    // a `4xx` is a valid outcome the caller asked for.
+    if status.is_server_error() {
+        span.set_attribute(KeyValue::new(
+            attribute::ERROR_TYPE,
+            status.as_str().to_owned(),
+        ));
+        span.set_status(Status::error(""));
+    } else if stream_error {
+        span.set_attribute(KeyValue::new(
+            attribute::ERROR_TYPE,
+            "response_body_error".to_owned(),
+        ));
+        span.set_status(Status::error(""));
+    }
+    span.end();
+}
+
 #[async_trait]
 impl<T> Handler for Tracing<T>
 where
@@ -142,7 +191,7 @@ where
             propagator.extract(&HeaderExtractor(req.headers()))
         });
 
-        let mut attributes = Vec::with_capacity(10);
+        let mut attributes = Vec::with_capacity(12);
 
         // A method the instrumentation does not know is reported as `_OTHER`, so
         // it cannot widen the value space of derived metrics; the value sent is
@@ -191,6 +240,14 @@ where
             attributes.push(KeyValue::new(attribute::HTTP_ROUTE, route));
         }
 
+        let (server_address, server_port) = semconv::server_address_and_port(req);
+        if let Some(address) = server_address {
+            attributes.push(KeyValue::new(attribute::SERVER_ADDRESS, address));
+        }
+        if let Some(port) = server_port {
+            attributes.push(KeyValue::new(attribute::SERVER_PORT, i64::from(port)));
+        }
+
         let remote_addr = req.remote_addr();
         if let Some(addr) = remote_addr.ip() {
             attributes.push(KeyValue::new(attribute::CLIENT_ADDRESS, addr.to_string()));
@@ -221,43 +278,64 @@ where
         span.add_event("request.started".to_owned(), vec![]);
 
         let cx = parent_cx.with_span(span);
-        let final_cx = cx.clone();
         let request_method = req.method().clone();
+        let finish_state = Arc::new(Mutex::new(TracingFinishState {
+            awaiting_stream: false,
+            finalized_status: None,
+            early_body: None,
+            cx: Some(cx.clone()),
+        }));
+        let state_for_response = Arc::clone(&finish_state);
+        let method_for_response = request_method.clone();
         let observe = move |res: &Response| {
-            let span = final_cx.span();
-
             let status = res.status_code.unwrap_or(StatusCode::OK);
-            let event = if status.is_client_error() || status.is_server_error() {
-                "request.failure"
-            } else {
-                "request.success"
-            };
-            span.add_event(event.to_owned(), vec![]);
-            span.set_attribute(KeyValue::new(
-                attribute::HTTP_RESPONSE_STATUS_CODE,
-                i64::from(status.as_u16()),
-            ));
-            if let Some(size) = semconv::final_body_size(&request_method, res, status) {
-                span.set_attribute(KeyValue::new(
-                    attribute::HTTP_RESPONSE_BODY_SIZE,
-                    size as i64,
-                ));
+            let mut guard = state_for_response
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.awaiting_stream && guard.early_body.is_none() {
+                guard.finalized_status = Some(status);
+                return;
             }
-            // Only a server error makes a server span a failure: a `4xx` is a
-            // valid outcome the caller asked for.
-            if status.is_server_error() {
-                span.set_attribute(KeyValue::new(
-                    attribute::ERROR_TYPE,
-                    status.as_str().to_owned(),
-                ));
-                // The HTTP status code already describes the failure.
-                span.set_status(Status::error(""));
+            if let Some(final_cx) = guard.cx.take() {
+                let size = semconv::final_body_size(&method_for_response, res, status);
+                drop(guard);
+                finish_span(&final_cx, status, size, false);
             }
-            span.end();
         };
         let fallback = req.try_on_response(observe).err();
         async move {
             ctrl.call_next(req, depot, res).await;
+            if request_method != Method::HEAD
+                && !res.body.is_error()
+                && res.body.size().is_none()
+                && !res.body.is_end_stream()
+            {
+                {
+                    let mut guard = finish_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.awaiting_stream = true;
+                }
+                let state_for_stream = Arc::clone(&finish_state);
+                res.body = res.take_body().observe(move |obs| {
+                    let mut guard = state_for_stream
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(status) = guard.finalized_status {
+                        if let Some(final_cx) = guard.cx.take() {
+                            drop(guard);
+                            finish_span(
+                                &final_cx,
+                                status,
+                                Some(obs.bytes_yielded),
+                                obs.outcome == BodyOutcome::Error,
+                            );
+                        }
+                    } else {
+                        guard.early_body = Some(obs);
+                    }
+                });
+            }
             if let Some(observe) = fallback {
                 observe(res);
             }
