@@ -2,7 +2,7 @@
 name = "salvo-runtime-costs"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 publish = false
 
 [workspace]

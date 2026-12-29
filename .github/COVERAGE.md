@@ -1,9 +1,7 @@
 # Coverage diagnostics
 
-The coverage workflow pins Rust 1.99.1 and cargo-tarpaulin 0.37.6 with its LLVM
-engine. This is the combination from the successful main run
-[42640287317](https://github.com/salvo-rs/salvo/actions/runs/42640287317).
-Update the pair deliberately and verify the full Linux run before adopting it.
+The coverage workflow pins Rust 1.100.0 and cargo-tarpaulin 0.37.6 with its LLVM
+engine. Update the pair deliberately and verify the full Linux run.
 
 `run_coverage.sh` preserves the commit, compiler/tool versions, resolved lockfile,
 resolution log and tarpaulin output in `coverage-artifacts`, even when coverage

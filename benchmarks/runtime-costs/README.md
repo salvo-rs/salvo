@@ -99,7 +99,7 @@ a Router, so linker dead stripping means its size is not a representative
 full-feature application size. Build costs include compilation of enabled
 libraries even when the smoke binary does not call them.
 
-CI uses Ubuntu 24.04/Rust 1.95.0, runs the complete comparison and feature matrix,
+CI uses Ubuntu 24.04 with stable Rust, runs the complete comparison and feature matrix,
 and archives evidence for 30 days. It excludes the nested revision worktrees and
 their large targets from uploads. Shared-runner timing is informational; correctness
 or profiling failures fail CI, noisy throughput alone does not.

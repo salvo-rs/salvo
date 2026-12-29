@@ -252,7 +252,7 @@ macro_rules! impl_stream {
                                 if !this.input_finished
                                     && chunk.len() < MAX_CHUNK_SIZE_ENCODE_IN_PLACE
                                 {
-                                    let mut pieces = smallvec::SmallVec::<[Bytes; 16]>::new();
+                                    let mut pieces = smallvec::SmallVec::<Bytes, 16>::new();
                                     let mut length = chunk.len();
                                     pieces.push(chunk);
                                     for _ in 1..16 {

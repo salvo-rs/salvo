@@ -446,30 +446,22 @@ impl_to_schema_primitive!(
     jiff::civil::DateTime
 );
 #[cfg(feature = "smallvec")]
-impl<A: smallvec::Array> ToSchema for smallvec::SmallVec<A>
-where
-    A::Item: ToSchema,
+impl<T: ToSchema, const N: usize, A: std::alloc::Allocator> ToSchema
+    for smallvec::SmallVec<T, N, A>
 {
     fn to_schema(components: &mut Components) -> RefOr<schema::Schema> {
-        schema::Array::new()
-            .items(A::Item::to_schema(components))
-            .into()
+        Vec::<T>::to_schema(components)
     }
 }
 #[cfg(feature = "smallvec")]
-impl<A: smallvec::Array> ComposeSchema for smallvec::SmallVec<A>
-where
-    A::Item: ComposeSchema,
+impl<T: ComposeSchema, const N: usize, A: std::alloc::Allocator> ComposeSchema
+    for smallvec::SmallVec<T, N, A>
 {
     fn compose(
         components: &mut Components,
         generics: Vec<RefOr<schema::Schema>>,
     ) -> RefOr<schema::Schema> {
-        let item = generics
-            .first()
-            .cloned()
-            .unwrap_or_else(|| A::Item::compose(components, vec![]));
-        schema::Array::new().items(item).into()
+        Vec::<T>::compose(components, generics)
     }
 }
 #[cfg(feature = "indexmap")]

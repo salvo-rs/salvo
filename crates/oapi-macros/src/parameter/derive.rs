@@ -430,8 +430,6 @@ impl Parameter<'_> {
             ty.generic_type,
             Some(GenericType::Vec | GenericType::Set | GenericType::LinkedList)
         );
-        #[cfg(feature = "smallvec")]
-        let sequence = sequence || matches!(ty.generic_type, Some(GenericType::SmallVec));
         let location = features
             .iter()
             .find_map(|feature| match feature {

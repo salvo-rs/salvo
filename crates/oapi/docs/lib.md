@@ -149,7 +149,7 @@ let swagger = SwaggerUi::new("/api-doc/openapi.json")
 
 - **`url`** - Support for `url::Url` with `format: uri`
 
-- **`smallvec`** - Support for `SmallVec` (rendered as array)
+- **`smallvec`** - Support for smallvec 2 (`SmallVec<T, N>` is rendered as an array)
 
 - **`indexmap`** - Support for `IndexMap` (rendered as object)
 

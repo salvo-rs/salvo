@@ -99,7 +99,7 @@ enum CaptureKind<'a> {
 #[derive(Clone)]
 struct WinningMatch<'a> {
     leaf: &'a CompiledLeaf,
-    params: SmallVec<[(&'a str, usize); 8]>,
+    params: SmallVec<(&'a str, usize), 8>,
     capture: CaptureKind<'a>,
 }
 
@@ -358,10 +358,10 @@ impl CompiledRouter {
         req: &Request,
         path_state: &mut PathState<'_>,
     ) -> CompiledServiceMatch<'a> {
-        let mut param_stack: SmallVec<[(&'a str, usize); 8]> = SmallVec::new();
+        let mut param_stack: SmallVec<(&'a str, usize), 8> = SmallVec::new();
         let mut best_exact: Option<WinningMatch<'a>> = None;
         let mut best_head: Option<WinningMatch<'a>> = None;
-        let mut allowed: SmallVec<[Method; 8]> = SmallVec::new();
+        let mut allowed: SmallVec<Method, 8> = SmallVec::new();
 
         // Global and host-specific matches compete by the same registration
         // order. A later exact HEAD still beats an earlier GET fallback.
@@ -429,10 +429,10 @@ impl CompiledRouter {
         depth: usize,
         method: &Method,
         path_state: &mut PathState<'_>,
-        param_stack: &mut SmallVec<[(&'a str, usize); 8]>,
+        param_stack: &mut SmallVec<(&'a str, usize), 8>,
         best_exact: &mut Option<WinningMatch<'a>>,
         best_head: &mut Option<WinningMatch<'a>>,
-        allowed: &mut SmallVec<[Method; 8]>,
+        allowed: &mut SmallVec<Method, 8>,
     ) {
         if let Some(best) = best_exact
             && node.min_order >= best.leaf.order
@@ -454,7 +454,7 @@ impl CompiledRouter {
             );
         }
 
-        let mut steps: SmallVec<[NextStep<'a>; 4]> = SmallVec::new();
+        let mut steps: SmallVec<NextStep<'a>, 4> = SmallVec::new();
         if depth < parts_len {
             if let Some(seg) = path_state.segment_at(depth)
                 && let Some(lit_child) = node.literals.get(seg)
@@ -537,11 +537,11 @@ impl CompiledRouter {
     fn inspect_leaves<'a>(
         leaves: &'a [CompiledLeaf],
         method: &Method,
-        param_stack: &SmallVec<[(&'a str, usize); 8]>,
+        param_stack: &SmallVec<(&'a str, usize), 8>,
         capture: CaptureKind<'a>,
         best_exact: &mut Option<WinningMatch<'a>>,
         best_head: &mut Option<WinningMatch<'a>>,
-        allowed: &mut SmallVec<[Method; 8]>,
+        allowed: &mut SmallVec<Method, 8>,
     ) {
         for leaf in leaves {
             let exact_hit = match &leaf.method {

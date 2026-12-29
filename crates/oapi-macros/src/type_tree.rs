@@ -282,7 +282,7 @@ impl<'t> TypeTree<'t> {
             "BTreeSet" | "HashSet" => Some(GenericType::Set),
             "LinkedList" => Some(GenericType::LinkedList),
             #[cfg(feature = "smallvec")]
-            "SmallVec" => Some(GenericType::SmallVec),
+            "SmallVec" => Some(GenericType::Vec),
             "Option" => Some(GenericType::Option),
             "Cow" => Some(GenericType::Cow),
             "Box" => Some(GenericType::Box),
@@ -371,8 +371,6 @@ pub(crate) enum GenericType {
     Vec,
     LinkedList,
     Set,
-    #[cfg(feature = "smallvec")]
-    SmallVec,
     Map,
     Option,
     Cow,
@@ -395,8 +393,6 @@ impl GenericType {
             | Self::RefCell
             | Self::Arc
             | Self::Rc => 1,
-            #[cfg(feature = "smallvec")]
-            Self::SmallVec => 1,
         }
     }
 }

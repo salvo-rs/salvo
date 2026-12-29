@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Migration from rc.4
+
+- Salvo and the examples now require Rust 1.100 or newer. (#2184)
+- The OpenAPI `smallvec` feature now supports smallvec 2 only. Update direct
+  dependencies to `smallvec = "2"` and replace `SmallVec<[T; N]>` with
+  `SmallVec<T, N>`. The inline capacity does not limit the JSON array length.
+
 ## [2.0.0-rc.4] - 2026-12-27
 
 ### Migration from rc.3

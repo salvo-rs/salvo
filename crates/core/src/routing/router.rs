@@ -373,7 +373,7 @@ impl Router {
             return None;
         }
 
-        let mut stack = smallvec::SmallVec::<[DetectFrame<'_>; 4]>::new();
+        let mut stack = smallvec::SmallVec::<DetectFrame<'_>, 4>::new();
         stack.push(DetectFrame::new(self, node, path_state));
         loop {
             if let Some((child, node)) = stack.last_mut()?.next(req, path_state) {

@@ -6,7 +6,7 @@ resolver = "3"
 version = "2.0.0-rc.4"
 authors = ["Chris Young <chris@veco.id>"]
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = """
 Salvo is a powerful web framework that can make your work easier.
 """
