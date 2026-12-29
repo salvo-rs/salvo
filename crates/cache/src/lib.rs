@@ -425,17 +425,19 @@ where
             }
         }
 
-        // Bound stale weak pointers if many entries finished cleanly before capacity was hit.
-        while shard.uncoalesced.len() >= shard.capacity.saturating_mul(2).max(2) {
-            let prune = shard
-                .uncoalesced
-                .front()
-                .is_some_and(|(_, weak)| weak.upgrade().is_none_or(|flight| flight.is_coalesced()));
-            if prune {
-                shard.uncoalesced.pop_front();
-            } else {
-                break;
-            }
+        // A slow leader at the front can hide arbitrarily many completed flights.
+        // Compact the whole FIFO occasionally, preserving the order of live flights.
+        if shard.uncoalesced.len() >= shard.capacity.saturating_mul(2) {
+            let InFlightShard {
+                entries,
+                uncoalesced,
+                ..
+            } = &mut *shard;
+            uncoalesced.retain(|(key, weak)| {
+                entries.get(key).is_some_and(|current| {
+                    !current.is_coalesced() && std::ptr::eq(Arc::as_ptr(current), weak.as_ptr())
+                })
+            });
         }
 
         let flight = Arc::new(Flight::default());
@@ -1593,6 +1595,33 @@ mod tests {
 
         drop(first);
         assert!(matches!(in_flight.enter("b"), FlightPermit::Leader(_)));
+    }
+
+    #[test]
+    fn completed_misses_behind_a_live_leader_remain_bounded() {
+        let flights = Arc::new(InFlight::new(2 * MAX_IN_FLIGHT_SHARDS));
+        let first = 0_u64;
+        let shard = flights.shard_for(&first);
+        let FlightPermit::Leader(_held) = flights.enter(first) else {
+            panic!("expected a leader");
+        };
+        let next = (1..)
+            .find(|k| std::ptr::eq(shard, flights.shard_for(k)))
+            .unwrap();
+        for _ in 0..1000 {
+            let FlightPermit::Leader(_short) = flights.enter(next) else {
+                panic!("expected an independent leader");
+            };
+        }
+        let shard = mutex_lock(shard);
+        assert_eq!(shard.entries.len(), 1);
+        assert_eq!(shard.uncoalesced.front().map(|(key, _)| *key), Some(first));
+        assert!(
+            shard.uncoalesced.len() <= 2 * shard.capacity,
+            "capacity={}, queued={}",
+            shard.capacity,
+            shard.uncoalesced.len()
+        );
     }
 
     #[test]
