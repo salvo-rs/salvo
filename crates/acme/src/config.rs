@@ -11,7 +11,7 @@ use certon::storage::Storage;
 use certon::{OcspConfig, OnDemandConfig};
 use tokio::sync::RwLock;
 
-use super::{ChallengeType, LETS_ENCRYPT_PRODUCTION};
+use super::{ChallengeType, DistributedHttp01, LETS_ENCRYPT_PRODUCTION};
 
 /// ACME configuration.
 #[allow(dead_code)]
@@ -23,6 +23,7 @@ pub struct AcmeConfig {
     pub(crate) challenge_type: ChallengeType,
     pub(crate) cache_path: Option<PathBuf>,
     pub(crate) keys_for_http01: Option<Arc<RwLock<HashMap<String, String>>>>,
+    pub(crate) http01_distributed: Arc<std::sync::RwLock<DistributedHttp01>>,
     pub(crate) renewal_window_ratio: f64,
     // --- New certon-powered fields ---
     pub(crate) key_type: KeyType,
@@ -86,6 +87,7 @@ impl AcmeConfigBuilder {
             challenge_type: ChallengeType::TlsAlpn01,
             cache_path: None,
             keys_for_http01: None,
+            http01_distributed: Default::default(),
             renewal_window_ratio: certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
             key_type: KeyType::EcdsaP256,
             issuers: None,
@@ -114,11 +116,13 @@ impl AcmeConfigBuilder {
                  man-in-the-middle tampering. Use an https:// directory in production."
             );
         }
-        Self {
+        let next = Self {
             directory_name: name.into(),
             directory_url: url,
             ..self
-        }
+        };
+        next.sync_http01_distributed();
+        next
     }
 
     /// Sets domains.
@@ -155,11 +159,13 @@ impl AcmeConfigBuilder {
     #[inline]
     #[must_use]
     pub fn http01_challenge(self) -> Self {
-        Self {
+        let next = Self {
             challenge_type: ChallengeType::Http01,
             keys_for_http01: Some(Default::default()),
             ..self
-        }
+        };
+        next.sync_http01_distributed();
+        next
     }
 
     /// Sets the challenge type to TLS-ALPN-01.
@@ -191,10 +197,12 @@ impl AcmeConfigBuilder {
     #[inline]
     #[must_use]
     pub fn cache_path(self, path: impl Into<PathBuf>) -> Self {
-        Self {
+        let next = Self {
             cache_path: Some(path.into()),
             ..self
-        }
+        };
+        next.sync_http01_distributed();
+        next
     }
 
     /// Set the remaining lifetime fraction for ordinary renewal (default one third).
@@ -229,6 +237,7 @@ impl AcmeConfigBuilder {
     #[must_use]
     pub fn add_issuer(mut self, issuer: Arc<dyn CertIssuer>) -> Self {
         self.issuers.get_or_insert_with(Vec::new).push(issuer);
+        self.sync_http01_distributed();
         self
     }
 
@@ -240,6 +249,7 @@ impl AcmeConfigBuilder {
     #[must_use]
     pub fn storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
+        self.sync_http01_distributed();
         self
     }
 
@@ -309,7 +319,44 @@ impl AcmeConfigBuilder {
             return Err(IoError::other("at least one domain name is expected"));
         }
 
+        self.sync_http01_distributed();
         Ok(self)
+    }
+
+    pub(crate) fn sync_http01_distributed(&self) {
+        self.sync_http01_distributed_with_storage(None);
+    }
+
+    pub(crate) fn sync_http01_distributed_with_storage(
+        &self,
+        override_storage: Option<Arc<dyn Storage>>,
+    ) {
+        let storage = override_storage
+            .or_else(|| self.storage.clone())
+            .or_else(|| {
+                self.cache_path
+                    .as_ref()
+                    .map(|path| Arc::new(certon::FileStorage::new(path)) as Arc<dyn Storage>)
+            });
+        let mut prefixes = vec![certon::storage::issuer_key(&self.directory_url)];
+        if let Some(ref custom) = self.issuers {
+            for issuer in custom {
+                let key = issuer.issuer_key();
+                if !prefixes.contains(&key) {
+                    prefixes.push(key);
+                }
+            }
+        }
+        if !prefixes.iter().any(String::is_empty) {
+            prefixes.push(String::new());
+        }
+        *self
+            .http01_distributed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = DistributedHttp01 {
+            storage,
+            issuer_prefixes: prefixes,
+        };
     }
 }
 

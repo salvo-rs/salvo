@@ -150,10 +150,16 @@ async fn retry_missing_certificates(
         if let Err(error) = manager.manage(&domains).await {
             tracing::warn!(?domains, error = ?error, "retrying initial ACME certificate issuance failed");
         }
+        let managed = manager.cache.get_managed_certificates().await;
         let mut pending = Vec::new();
         for domain in domains {
-            if let Err(error) = manager.cache_certificate(&domain).await {
-                tracing::debug!(domain, error = ?error, "certificate still unavailable after retry");
+            let is_cached = managed.iter().any(|cert| {
+                cert.names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&domain))
+            });
+            if !is_cached {
+                tracing::debug!(domain, "certificate still unavailable after retry");
                 pending.push(domain);
             }
         }
@@ -199,7 +205,9 @@ impl<T> AcmeListenerBuilder<T> {
     /// Applies a complete public ACME configuration, including custom solvers
     /// and renewal/account settings. It is validated when this listener binds.
     #[must_use]
-    pub fn config(mut self, config: AcmeConfig) -> Self {
+    pub fn config(mut self, mut config: AcmeConfig) -> Self {
+        config.http01_distributed = self.config_builder.http01_distributed;
+        config.sync_http01_distributed();
         self.config_builder = config;
         self
     }
@@ -292,6 +300,7 @@ impl<T> AcmeListenerBuilder<T> {
         if let Some(keys_for_http01) = &config_builder.keys_for_http01 {
             let handler = Http01Handler {
                 keys: keys_for_http01.clone(),
+                distributed: config_builder.http01_distributed.clone(),
             };
             router.routers.insert(
                 0,
@@ -434,6 +443,7 @@ impl<T> AcmeListenerBuilder<T> {
         } else {
             Arc::new(super::memory_storage::MemoryStorage::default())
         };
+        config.sync_http01_distributed_with_storage(Some(storage.clone()));
 
         // Build the ACME issuer via builder pattern.
         let mut acme_builder = configure_contacts(
@@ -551,7 +561,6 @@ impl<T> AcmeListenerBuilder<T> {
                                 certon::Error::Config("ACME listener has stopped".into())
                             })?;
                             manager.obtain(&domain).await?;
-                            manager.cache_certificate(&domain).await?;
                             Ok(())
                         })
                     })),
@@ -660,13 +669,17 @@ where
             handshakes.abort_all();
             while handshakes.join_next().await.is_some() {}
         }
-        // Certon's obtain path persists new certificates, but unlike its load
-        // path does not put them in the resolver's cache.
+        let managed = certon_manager.cache.get_managed_certificates().await;
         let mut missing = Vec::new();
         for domain in &acme_config.domains {
-            if let Err(error) = certon_manager.cache_certificate(domain).await {
+            let is_cached = managed.iter().any(|cert| {
+                cert.names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(domain))
+            });
+            if !is_cached {
                 missing.push(domain.clone());
-                tracing::warn!(domain, error = ?error, "certificate unavailable after initial management");
+                tracing::warn!(domain, "certificate unavailable after initial management");
             }
         }
 

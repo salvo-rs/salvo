@@ -104,10 +104,27 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Certon's acceptance-error path returns before calling solver cleanup. Scope
-/// every issuance (including maintenance renewals) so temporary presentations
-/// are also removed on that path and when the issuance future is cancelled.
+/// Certon's acceptance-error path returns before calling solver cleanup, and
+/// dropping an issuance future outside a Tokio runtime context needs a captured
+/// runtime handle to schedule cleanup. Scope every issuance (including ARI
+/// `replaces` renewals) and forward all `CertIssuer` capabilities.
 pub(crate) struct AcmeIssuer<I = certon::AcmeIssuer>(pub(crate) I);
+
+async fn run_scoped<F>(fut: F) -> certon::Result<certon::IssuedCertificate>
+where
+    F: Future<Output = certon::Result<certon::IssuedCertificate>> + Send,
+{
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let guard = CleanupGuard {
+        entries: entries.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let result = PRESENTATIONS.scope(entries, fut).await;
+    if let Some(cleanup) = guard.start_cleanup() {
+        let _ = cleanup.await;
+    }
+    result
+}
 
 #[async_trait]
 impl<I: certon::CertIssuer> certon::CertIssuer for AcmeIssuer<I> {
@@ -116,22 +133,32 @@ impl<I: certon::CertIssuer> certon::CertIssuer for AcmeIssuer<I> {
         csr: &[u8],
         domains: &[String],
     ) -> certon::Result<certon::IssuedCertificate> {
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        let guard = CleanupGuard {
-            entries: entries.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        };
-        let result = PRESENTATIONS
-            .scope(entries, self.0.issue(csr, domains))
-            .await;
-        if let Some(cleanup) = guard.start_cleanup() {
-            let _ = cleanup.await;
-        }
-        result
+        run_scoped(self.0.issue(csr, domains)).await
+    }
+
+    async fn issue_replacement(
+        &self,
+        csr: &[u8],
+        domains: &[String],
+        replaces: Option<certon::ReplacementHint<'_>>,
+    ) -> certon::Result<certon::IssuedCertificate> {
+        run_scoped(self.0.issue_replacement(csr, domains, replaces)).await
     }
 
     fn issuer_key(&self) -> String {
         self.0.issuer_key()
+    }
+
+    fn legacy_issuer_key(&self) -> Option<String> {
+        self.0.legacy_issuer_key()
+    }
+
+    async fn renewal_info(&self, leaf_der: &[u8]) -> certon::Result<Option<certon::RenewalInfo>> {
+        self.0.renewal_info(leaf_der).await
+    }
+
+    fn as_pre_checker(&self) -> Option<&dyn certon::PreChecker> {
+        self.0.as_pre_checker()
     }
 
     fn as_revoker(&self) -> Option<&dyn certon::Revoker> {
@@ -330,5 +357,138 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn acme_issuer_wrapper_forwards_ari_replacement_legacy_key_and_pre_checker() {
+        struct FullMockIssuer {
+            solver: Arc<dyn Solver>,
+            last_replaces: Mutex<Option<(String, Option<String>)>>,
+        }
+
+        #[async_trait]
+        impl certon::PreChecker for FullMockIssuer {
+            async fn pre_check(&self, _names: &[String], _interactive: bool) -> certon::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl certon::Revoker for FullMockIssuer {
+            async fn revoke(&self, _cert_pem: &[u8], _reason: Option<u8>) -> certon::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl CertIssuer for FullMockIssuer {
+            async fn issue(
+                &self,
+                _csr: &[u8],
+                _domains: &[String],
+            ) -> certon::Result<certon::IssuedCertificate> {
+                Err(certon::Error::Other("unexpected plain issue call".into()))
+            }
+
+            async fn issue_replacement(
+                &self,
+                _csr: &[u8],
+                domains: &[String],
+                replaces: Option<certon::ReplacementHint<'_>>,
+            ) -> certon::Result<certon::IssuedCertificate> {
+                *self.last_replaces.lock().unwrap_or_else(|e| e.into_inner()) =
+                    replaces.map(|hint| {
+                        (
+                            hint.certificate_id.to_owned(),
+                            hint.account_location.map(str::to_owned),
+                        )
+                    });
+                self.solver
+                    .present(&domains[0], "ari-tok", "ari-tok.proof")
+                    .await?;
+                Err(certon::Error::Other(
+                    "replacement error after present".into(),
+                ))
+            }
+
+            fn issuer_key(&self) -> String {
+                "v2-key".into()
+            }
+
+            fn legacy_issuer_key(&self) -> Option<String> {
+                Some("legacy-v1-key".into())
+            }
+
+            async fn renewal_info(
+                &self,
+                leaf_der: &[u8],
+            ) -> certon::Result<Option<certon::RenewalInfo>> {
+                Ok((leaf_der == b"ari-leaf").then(|| certon::RenewalInfo {
+                    suggested_window: Some(certon::RenewalWindow {
+                        start: "2026-01-01T00:00:00Z".into(),
+                        end: "2026-01-02T00:00:00Z".into(),
+                    }),
+                    explanation_url: Some("https://ca.example/ari".into()),
+                    retry_after: None,
+                    selected_time: None,
+                }))
+            }
+
+            fn as_pre_checker(&self) -> Option<&dyn certon::PreChecker> {
+                Some(self)
+            }
+
+            fn as_revoker(&self) -> Option<&dyn certon::Revoker> {
+                Some(self)
+            }
+        }
+
+        let keys = Arc::new(RwLock::new(HashMap::new()));
+        let solver = Arc::new(TrackedSolver(Arc::new(Http01Solver { keys: keys.clone() })));
+        let wrapped = AcmeIssuer(FullMockIssuer {
+            solver,
+            last_replaces: Mutex::new(None),
+        });
+
+        assert_eq!(wrapped.issuer_key(), "v2-key");
+        assert_eq!(
+            wrapped.legacy_issuer_key().as_deref(),
+            Some("legacy-v1-key")
+        );
+        assert!(wrapped.as_pre_checker().is_some());
+        assert!(wrapped.as_revoker().is_some());
+
+        let ari = wrapped.renewal_info(b"ari-leaf").await.unwrap().unwrap();
+        assert_eq!(
+            ari.explanation_url.as_deref(),
+            Some("https://ca.example/ari")
+        );
+        assert!(wrapped.renewal_info(b"other").await.unwrap().is_none());
+
+        let hint = certon::ReplacementHint {
+            certificate_id: "cert-id-123",
+            account_location: Some("https://ca.example/acct/1"),
+        };
+        assert!(
+            wrapped
+                .issue_replacement(&[], &["example.com".into()], Some(hint))
+                .await
+                .is_err()
+        );
+        assert!(
+            keys.read().await.is_empty(),
+            "CleanupGuard must also clean up presentations made during issue_replacement"
+        );
+        assert_eq!(
+            *wrapped
+                .0
+                .last_replaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some((
+                "cert-id-123".into(),
+                Some("https://ca.example/acct/1".into())
+            ))
+        );
     }
 }
