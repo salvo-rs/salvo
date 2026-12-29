@@ -711,11 +711,6 @@ fn reconcile_host(request: &mut Request) {
     let Some(authority) = request.raw_uri().authority() else {
         return;
     };
-    // Requests containing deprecated URI userinfo are rejected with 400 Bad Request
-    // before routing (RFC 9110 §4.2.4); never rewrite Host by stripping userinfo.
-    if authority.as_str().contains('@') {
-        return;
-    }
     if !request.headers().contains_key(HOST) {
         return;
     }
@@ -728,7 +723,11 @@ fn reconcile_host(request: &mut Request) {
     {
         return;
     }
-    if let Ok(value) = HeaderValue::from_str(host) {
+    // Preserve invalid input so the router can reject userinfo in either
+    // the request target or any original Host header before dispatch.
+    if !has_userinfo_authority(request)
+        && let Ok(value) = HeaderValue::from_str(host)
+    {
         request.headers_mut().insert(HOST, value);
     }
 }
@@ -844,6 +843,7 @@ mod tests {
                 ("https://admin.internal:x@evil.com/secret", None),
                 ("/secret", Some("admin.internal:x@evil.com")),
                 ("/ok", Some("user@[::1]:8080")),
+                ("http://[::1]:8080/ok", Some("user@[::1]:8080")),
             ] {
                 let mut builder = hyper::Request::builder().method(http::Method::GET).uri(uri);
                 if let Some(host) = host_header {
