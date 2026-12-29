@@ -6,7 +6,7 @@ use salvo_core::http::header::{self, HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
 use super::inner::HeaderValueInner;
-use super::{Any, WILDCARD, separated_by_commas};
+use super::{Any, CorsError, WILDCARD, separated_by_commas};
 
 /// Holds configuration for how to set the [`Access-Control-Expose-Headers`][mdn] header.
 ///
@@ -28,6 +28,16 @@ impl ExposeHeaders {
         Self(HeaderValueInner::Exact(WILDCARD.clone()))
     }
 
+    /// Fallibly set a single exposed header name without panicking on invalid input.
+    pub fn try_exact<T>(header: T) -> Result<Self, CorsError>
+    where
+        T: TryInto<HeaderName>,
+        T::Error: Into<CorsError>,
+    {
+        let name = header.try_into().map_err(Into::into)?;
+        Ok(Self(HeaderValueInner::Exact(HeaderValue::from(name))))
+    }
+
     /// Set multiple exposed header names
     ///
     /// See [`Cors::expose_headers`] for more details.
@@ -41,6 +51,20 @@ impl ExposeHeaders {
             None => Self(HeaderValueInner::None),
             Some(value) => Self(HeaderValueInner::Exact(value)),
         }
+    }
+
+    /// Fallibly set multiple exposed header names without panicking on invalid input.
+    pub fn try_list<I, T>(headers: I) -> Result<Self, CorsError>
+    where
+        I: IntoIterator<Item = T>,
+        T: TryInto<HeaderName>,
+        T::Error: Into<CorsError>,
+    {
+        let names = headers
+            .into_iter()
+            .map(|h| h.try_into().map_err(Into::into))
+            .collect::<Result<Vec<_>, CorsError>>()?;
+        Ok(Self::list(names))
     }
 
     /// Allow custom headers by a closure
@@ -142,8 +166,28 @@ mod tests {
     use salvo_core::http::header::{self, HeaderValue};
     use salvo_core::{Depot, Request};
 
-    use super::{Any, ExposeHeaders};
+    use super::{Any, CorsError, ExposeHeaders};
     use crate::inner::HeaderValueInner;
+
+    #[test]
+    fn try_exact_and_try_list_validate_header_names() {
+        let exact = ExposeHeaders::try_exact("x-request-id").unwrap();
+        assert!(matches!(exact.0, HeaderValueInner::Exact(ref v) if v == "x-request-id"));
+
+        let list = ExposeHeaders::try_list(["x-request-id", "x-rate-limit"]).unwrap();
+        assert!(
+            matches!(list.0, HeaderValueInner::Exact(ref v) if v == "x-request-id,x-rate-limit")
+        );
+
+        assert!(matches!(
+            ExposeHeaders::try_exact("bad header").unwrap_err(),
+            CorsError::InvalidHeaderName(_)
+        ));
+        assert!(matches!(
+            ExposeHeaders::try_list(["x-ok", "bad\nheader"]).unwrap_err(),
+            CorsError::InvalidHeaderName(_)
+        ));
+    }
 
     #[test]
     fn test_from_any() {

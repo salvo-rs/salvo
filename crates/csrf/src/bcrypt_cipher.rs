@@ -69,6 +69,21 @@ impl BcryptCipher {
         self
     }
 
+    /// Fallibly sets the length of the token (`8..=40` so `secret + token` fits within bcrypt's
+    /// 72-byte limit).
+    ///
+    /// Returns an error instead of panicking if `token_size` is outside `8..=40`.
+    #[inline]
+    pub fn try_token_size(mut self, token_size: usize) -> Result<Self, salvo_core::Error> {
+        if !(8..=40).contains(&token_size) {
+            return Err(salvo_core::Error::other(
+                "bcrypt csrf token_size must be between 8 and 40 bytes",
+            ));
+        }
+        self.token_size = token_size;
+        Ok(self)
+    }
+
     /// Sets the cost for bcrypt.
     ///
     /// Proofs are accepted only at this cost. Changing it invalidates existing
@@ -79,6 +94,23 @@ impl BcryptCipher {
         assert!((4..=31).contains(&cost), "cost must be between 4 and 31");
         self.cost = cost;
         self
+    }
+
+    /// Fallibly sets the cost for bcrypt (`4..=31`).
+    ///
+    /// Proofs are accepted only at this cost. Changing it invalidates existing
+    /// tokens, which must be generated again with the new setting.
+    ///
+    /// Returns an error instead of panicking if `cost` is outside `4..=31`.
+    #[inline]
+    pub fn try_cost(mut self, cost: u32) -> Result<Self, salvo_core::Error> {
+        if !(4..=31).contains(&cost) {
+            return Err(salvo_core::Error::other(
+                "bcrypt cost must be between 4 and 31",
+            ));
+        }
+        self.cost = cost;
+        Ok(self)
     }
 }
 
@@ -321,5 +353,21 @@ mod tests {
         let (token, keyed_proof) = keyed.generate();
         assert!(keyed.verify(&token, &keyed_proof));
         assert!(!other.verify(&token, &keyed_proof));
+    }
+
+    #[test]
+    fn try_token_size_and_try_cost_validate_bounds_without_panicking() {
+        assert!(BcryptCipher::new([7u8; 32]).try_token_size(7).is_err());
+        assert!(BcryptCipher::new([7u8; 32]).try_token_size(41).is_err());
+        assert!(BcryptCipher::new([7u8; 32]).try_cost(3).is_err());
+        assert!(BcryptCipher::new([7u8; 32]).try_cost(32).is_err());
+
+        let cipher = BcryptCipher::new([7u8; 32])
+            .try_token_size(40)
+            .unwrap()
+            .try_cost(4)
+            .unwrap();
+        let (token, proof) = cipher.generate();
+        assert!(cipher.verify(&token, &proof));
     }
 }

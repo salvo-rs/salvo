@@ -1,7 +1,58 @@
 use std::any::{Any, TypeId, type_name};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{BuildHasherDefault, Hasher};
+
+/// Converts a key into a named-entry key for [`Depot`] without heap allocation for `'static`
+/// string slices.
+#[allow(unreachable_pub)]
+pub trait IntoDepotKey {
+    /// Converts `self` into a `Cow<'static, str>` key.
+    fn into_depot_key(self) -> Cow<'static, str>;
+}
+
+impl IntoDepotKey for &'static str {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl IntoDepotKey for Cow<'static, str> {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        self
+    }
+}
+
+impl IntoDepotKey for &Cow<'static, str> {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        self.clone()
+    }
+}
+
+impl IntoDepotKey for String {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        Cow::Owned(self)
+    }
+}
+
+impl IntoDepotKey for &String {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        Cow::Owned(self.clone())
+    }
+}
+
+impl IntoDepotKey for Box<str> {
+    #[inline]
+    fn into_depot_key(self) -> Cow<'static, str> {
+        Cow::Owned(self.into_string())
+    }
+}
 
 /// Store temporary data for the current request.
 ///
@@ -38,7 +89,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 #[derive(Default)]
 pub struct Depot {
     /// Values stored under an explicit string key.
-    named: HashMap<String, Box<dyn Any + Send + Sync>>,
+    named: HashMap<Cow<'static, str>, Box<dyn Any + Send + Sync>>,
     /// Values stored by their type, keyed on [`TypeId`].
     typed: TypedMap,
 }
@@ -118,7 +169,7 @@ impl Depot {
     /// type (via [`Depot::insert_typed`]) are kept in separate storage and are not included.
     #[inline]
     #[must_use]
-    pub fn inner(&self) -> &HashMap<String, Box<dyn Any + Send + Sync>> {
+    pub fn inner(&self) -> &HashMap<Cow<'static, str>, Box<dyn Any + Send + Sync>> {
         &self.named
     }
 
@@ -191,10 +242,10 @@ impl Depot {
     #[inline]
     pub fn insert<K, V>(&mut self, key: K, value: V) -> &mut Self
     where
-        K: Into<String>,
+        K: IntoDepotKey,
         V: Any + Send + Sync,
     {
-        self.named.insert(key.into(), Box::new(value));
+        self.named.insert(key.into_depot_key(), Box::new(value));
         self
     }
 
@@ -362,6 +413,32 @@ mod test {
         assert!(depot.remove("value").is_none());
         assert!(!depot.contains_key("value"));
         assert_eq!(depot.get_typed::<String>().unwrap(), "typed");
+    }
+
+    #[test]
+    fn test_depot_static_key_stays_borrowed_and_supports_owned_keys() {
+        const STATIC_KEY: &str = "salvo.static.key";
+
+        let mut depot = Depot::new();
+        depot.insert(STATIC_KEY, 1_u32);
+
+        let (stored_key, _) = depot.inner().get_key_value(STATIC_KEY).unwrap();
+        assert!(
+            matches!(stored_key, Cow::Borrowed(_)),
+            "expected &'static str key to remain Cow::Borrowed"
+        );
+        assert!(std::ptr::eq(stored_key.as_ref(), STATIC_KEY));
+
+        let owned_key = String::from("owned.key");
+        depot.insert(&owned_key, 2_u32);
+        depot.insert(owned_key.clone(), 3_u32);
+        depot.insert(Cow::Borrowed("cow.borrowed"), 4_u32);
+        depot.insert(Cow::<str>::Owned(String::from("cow.owned")), 5_u32);
+
+        assert_eq!(depot.get::<u32>(STATIC_KEY).copied().unwrap(), 1);
+        assert_eq!(depot.get::<u32>(&owned_key).copied().unwrap(), 3);
+        assert_eq!(depot.get::<u32>("cow.borrowed").copied().unwrap(), 4);
+        assert_eq!(depot.get::<u32>("cow.owned").copied().unwrap(), 5);
     }
 
     #[tokio::test]

@@ -142,6 +142,7 @@ impl FlowCtrl {
     /// Creates a handler flow for [`Catcher`](crate::catcher::Catcher) execution.
     #[inline]
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn for_catcher(handlers: Vec<Arc<dyn Handler>>, conn: ConnCtrl) -> Self {
         Self {
             catching: Some(true),
@@ -151,6 +152,23 @@ impl FlowCtrl {
             delegated: false,
             cursor: 0,
             handlers: HandlerChain::Owned(handlers),
+            conn,
+        }
+    }
+
+    /// Creates a handler flow for [`Catcher`](crate::catcher::Catcher) execution
+    /// from a pre-flattened shared handler slice without allocating.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_catcher_chain(chain: Arc<[Arc<dyn Handler>]>, conn: ConnCtrl) -> Self {
+        Self {
+            catching: Some(true),
+            baseline_status: None,
+            is_ceased: false,
+            is_skipped: false,
+            delegated: false,
+            cursor: 0,
+            handlers: HandlerChain::Shared(chain),
             conn,
         }
     }

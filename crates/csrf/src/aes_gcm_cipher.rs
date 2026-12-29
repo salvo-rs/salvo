@@ -45,6 +45,20 @@ impl AesGcmCipher {
         self
     }
 
+    /// Fallibly sets the length of the token (must be at least `8` bytes).
+    ///
+    /// Returns an error instead of panicking if `token_size < 8`.
+    #[inline]
+    pub fn try_token_size(mut self, token_size: usize) -> Result<Self, salvo_core::Error> {
+        if token_size < 8 {
+            return Err(salvo_core::Error::other(
+                "csrf token_size must be at least 8 bytes",
+            ));
+        }
+        self.token_size = token_size;
+        Ok(self)
+    }
+
     #[inline]
     fn aead(&self) -> Aes256Gcm {
         let key = Key::<Aes256Gcm>::try_from(&self.aead_key[..]).expect("invalid key length");
@@ -121,5 +135,14 @@ mod tests {
 
         let invalid_token = URL_SAFE_NO_PAD.encode(vec![0u8; token.len()]);
         assert!(!cipher.verify(&invalid_token, &proof));
+    }
+
+    #[test]
+    fn try_token_size_rejects_too_small_and_accepts_valid() {
+        assert!(AesGcmCipher::new([0u8; 32]).try_token_size(0).is_err());
+        assert!(AesGcmCipher::new([0u8; 32]).try_token_size(7).is_err());
+        let cipher = AesGcmCipher::new([0u8; 32]).try_token_size(8).unwrap();
+        let (token, proof) = cipher.generate();
+        assert!(cipher.verify(&token, &proof));
     }
 }

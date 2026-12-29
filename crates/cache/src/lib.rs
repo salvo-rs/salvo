@@ -494,13 +494,14 @@ impl<K> FlightGuard<K>
 where
     K: Hash + Eq,
 {
-    fn finish(mut self, entry: Option<CachedEntry>) {
-        self.complete(FlightOutcome::Finished, entry);
+    fn finish(mut self, outcome: FlightOutcome, entry: Option<CachedEntry>) {
+        self.complete(outcome, entry);
     }
 
     fn complete(&mut self, outcome: FlightOutcome, entry: Option<CachedEntry>) {
         if let Some(key) = self.key.take() {
-            // A cancelled flight must be gone before its waiters re-enter.
+            // Remove the completed flight before waking waiters so re-entering
+            // followers elect at most one fresh leader instead of re-attaching.
             self.in_flight.remove(&key, &self.flight);
             self.flight.finish(outcome, entry);
         }
@@ -526,6 +527,7 @@ struct Flight {
 #[derive(Clone, Copy)]
 enum FlightOutcome {
     Finished,
+    ServerError,
     Cancelled,
 }
 
@@ -637,7 +639,7 @@ pub struct CachedEntry {
     pub body: CachedBody,
     // Preconditions for headers whose ownership cannot be inferred from a value diff.
     // None denotes a manually constructed entry without provenance.
-    outer_headers: Option<HeaderMap>,
+    outer_headers: Option<Arc<HeaderMap>>,
 }
 impl CachedEntry {
     /// Create a new `CachedEntry` without outer-header provenance.
@@ -675,7 +677,7 @@ impl CachedEntry {
     /// Complete response headers on entry to the cache, including any names later
     /// modified by the handler. Stores must preserve these when reconstructing entries.
     pub fn outer_header_context(&self) -> Option<&HeaderMap> {
-        self.outer_headers.as_ref()
+        self.outer_headers.as_deref()
     }
 
     /// Restore the header context previously obtained from [`Self::outer_header_context`].
@@ -685,12 +687,12 @@ impl CachedEntry {
     /// Discard older persisted entries that omitted modified names from this context.
     #[must_use]
     pub fn with_outer_header_context(mut self, context: HeaderMap) -> Self {
-        self.outer_headers = Some(context);
+        self.outer_headers = Some(Arc::new(context));
         self
     }
 
     fn matches_outer_headers(&self, current: &HeaderMap) -> bool {
-        self.outer_headers.as_ref() == Some(current)
+        self.outer_headers.as_deref() == Some(current)
     }
 }
 
@@ -790,6 +792,15 @@ where
     }
 }
 
+fn response_is_server_error(res: &Response) -> bool {
+    let effective_status = res.status_code.unwrap_or(match &res.body {
+        ResBody::None => StatusCode::NOT_FOUND,
+        ResBody::Error(err) => err.code,
+        _ => StatusCode::OK,
+    });
+    effective_status.is_server_error()
+}
+
 async fn call_next_and_cache<S>(
     store: &S,
     key: S::Key,
@@ -798,7 +809,7 @@ async fn call_next_and_cache<S>(
     depot: &mut Depot,
     res: &mut Response,
     ctrl: &mut FlowCtrl,
-) -> Option<CachedEntry>
+) -> (FlightOutcome, Option<CachedEntry>)
 where
     S: CacheStore,
 {
@@ -808,13 +819,18 @@ where
     ctrl.call_next(req, depot, res).await;
     if ctrl.is_ceased() {
         // Finish the flight without publishing a response to its waiters.
-        return None;
+        return (FlightOutcome::Finished, None);
     }
-    let cached_data = cached_response(res, headers_before, cache_private)?;
+    if response_is_server_error(res) {
+        return (FlightOutcome::ServerError, None);
+    }
+    let Some(cached_data) = cached_response(res, headers_before, cache_private) else {
+        return (FlightOutcome::Finished, None);
+    };
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
         tracing::error!(error = ?e, "cache failed");
     }
-    Some(cached_data)
+    (FlightOutcome::Finished, Some(cached_data))
 }
 
 fn cached_response(
@@ -1014,9 +1030,15 @@ where
             let guard = match self.in_flight.enter(key.clone()) {
                 FlightPermit::Leader(guard) => Some(guard),
                 FlightPermit::Follower(flight) => {
-                    // Retry only on cancellation. A completed but uncacheable
-                    // response must not serialize all subsequent origin calls.
-                    if matches!(flight.wait().await, FlightOutcome::Cancelled) {
+                    // Re-enter singleflight on cancellation or upstream 5xx so
+                    // waiting followers elect at most one replacement leader
+                    // instead of stampeding a failing origin simultaneously.
+                    // Non-error uncacheable responses (such as streaming, Vary,
+                    // or no-store) fall through without serializing subsequent calls.
+                    if matches!(
+                        flight.wait().await,
+                        FlightOutcome::Cancelled | FlightOutcome::ServerError
+                    ) {
                         continue;
                     }
                     if let Some(cache) = flight
@@ -1031,11 +1053,11 @@ where
                 }
                 FlightPermit::Bypass => None,
             };
-            let cached_data =
+            let (outcome, cached_data) =
                 call_next_and_cache(&self.store, key, self.cache_private, req, depot, res, ctrl)
                     .await;
             if let Some(guard) = guard {
-                guard.finish(cached_data);
+                guard.finish(outcome, cached_data);
             }
             return;
         }
@@ -1912,5 +1934,149 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(bodies.iter().all(|body| body == &bodies[0]));
+    }
+
+    #[test]
+    fn cloned_cached_entry_shares_outer_header_context_arc() {
+        let mut outer = HeaderMap::new();
+        outer.insert("x-outer", "policy".parse().unwrap());
+        let entry = CachedEntry::new(Some(StatusCode::OK), HeaderMap::new(), CachedBody::None)
+            .with_outer_header_context(outer);
+        let cloned = entry.clone();
+        assert!(std::ptr::eq(
+            entry.outer_header_context().unwrap(),
+            cloned.outer_header_context().unwrap()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_503_followers_do_not_stampede_upstream() {
+        #[derive(Debug)]
+        struct Failing503Handler {
+            calls: Arc<AtomicUsize>,
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+            recover_after: Option<usize>,
+        }
+
+        #[async_trait]
+        impl Handler for Failing503Handler {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let current_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(current_active, Ordering::SeqCst);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+
+                if self.recover_after.is_some_and(|threshold| call > threshold) {
+                    res.status_code(StatusCode::OK);
+                    res.render(format!("recovered-{call}"));
+                } else {
+                    res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                    res.render("upstream overloaded");
+                }
+            }
+        }
+
+        // 1. Persistent 503: 16 concurrent requests must never stampede upstream in parallel.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let cache = Cache::new(
+            MokaStore::builder()
+                .time_to_live(std::time::Duration::from_secs(60))
+                .build(),
+            RequestIssuer::default(),
+        );
+        let router = Arc::new(Router::with_path("overloaded").hoop(cache).goal(
+            Failing503Handler {
+                calls: calls.clone(),
+                active: active.clone(),
+                max_active: max_active.clone(),
+                recover_after: None,
+            },
+        ));
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+
+        let mut tasks = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let router = router.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                TestClient::get("http://127.0.0.1:5801/overloaded")
+                    .send(router)
+                    .await
+                    .status_code
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 16);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "503 singleflight followers must elect at most one replacement leader at a time"
+        );
+
+        // 2. Transient 503 followed by 200 OK: first leader fails, one elected replacement
+        // leader populates the cache, and remaining 14 followers reuse the cached 200 response.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let cache = Cache::new(
+            MokaStore::builder()
+                .time_to_live(std::time::Duration::from_secs(60))
+                .build(),
+            RequestIssuer::default(),
+        );
+        let router = Arc::new(
+            Router::with_path("transient")
+                .hoop(cache)
+                .goal(Failing503Handler {
+                    calls: calls.clone(),
+                    active: active.clone(),
+                    max_active: max_active.clone(),
+                    recover_after: Some(1),
+                }),
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+
+        let mut tasks = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let router = router.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                TestClient::get("http://127.0.0.1:5801/transient")
+                    .send(router)
+                    .await
+                    .status_code
+            }));
+        }
+        let mut statuses = Vec::with_capacity(16);
+        for task in tasks {
+            statuses.push(task.await.unwrap().unwrap());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|&&s| s == StatusCode::SERVICE_UNAVAILABLE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
+            15
+        );
     }
 }
