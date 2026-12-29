@@ -81,6 +81,43 @@ impl Display for SseError {
 }
 
 impl StdError for SseError {}
+
+/// Error returned when an SSE single-line field contains control characters
+/// that would corrupt event-stream framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SseFieldError {
+    /// The `event` name contained `\r` (CR) or `\n` (LF).
+    InvalidName,
+    /// The `id` value contained `\r` (CR), `\n` (LF), or `\0` (NUL).
+    InvalidId,
+}
+
+impl Display for SseFieldError {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName => f.write_str("SSE event names cannot contain CR or LF"),
+            Self::InvalidId => f.write_str("SSE event IDs cannot contain CR, LF, or NUL"),
+        }
+    }
+}
+
+impl StdError for SseFieldError {}
+
+impl From<SseFieldError> for SseError {
+    #[inline]
+    fn from(_: SseFieldError) -> Self {
+        Self
+    }
+}
+
+impl From<SseFieldError> for salvo_core::Error {
+    #[inline]
+    fn from(err: SseFieldError) -> Self {
+        Self::other(err)
+    }
+}
+
 /// Server-sent event
 #[derive(Default, Clone, Debug)]
 pub struct SseEvent {
@@ -124,14 +161,27 @@ impl SseEvent {
     ///
     /// # Panics
     ///
-    /// Panics if the event name contains CR or LF.
+    /// Panics if the event name contains CR or LF. Use [`SseEvent::try_name`]
+    /// for fallible validation of untrusted input.
     #[inline]
     #[must_use]
-    pub fn name<T: Into<String>>(mut self, event: T) -> Self {
+    pub fn name<T: Into<String>>(self, event: T) -> Self {
+        match self.try_name(event) {
+            Ok(this) => this,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Fallibly sets the Server-sent event `event` name, rejecting CR (`\r`)
+    /// and LF (`\n`) without panicking.
+    #[inline]
+    pub fn try_name<T: Into<String>>(mut self, event: T) -> Result<Self, SseFieldError> {
         let event = event.into();
-        assert!(!event.contains(['\r', '\n']), "SSE event names cannot contain CR or LF");
+        if event.contains(['\r', '\n']) {
+            return Err(SseFieldError::InvalidName);
+        }
         self.name = Some(event);
-        self
+        Ok(self)
     }
 
     /// Sets Server-sent event retry.
@@ -146,14 +196,27 @@ impl SseEvent {
     ///
     /// # Panics
     ///
-    /// Panics if the ID contains CR, LF, or NUL.
+    /// Panics if the ID contains CR, LF, or NUL. Use [`SseEvent::try_id`]
+    /// for fallible validation of untrusted input.
     #[inline]
     #[must_use]
-    pub fn id<T: Into<String>>(mut self, id: T) -> Self {
+    pub fn id<T: Into<String>>(self, id: T) -> Self {
+        match self.try_id(id) {
+            Ok(this) => this,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Fallibly sets the Server-sent event `id`, rejecting CR (`\r`), LF (`\n`),
+    /// and NUL (`\0`) without panicking.
+    #[inline]
+    pub fn try_id<T: Into<String>>(mut self, id: T) -> Result<Self, SseFieldError> {
         let id = id.into();
-        assert!(!id.contains(['\r', '\n', '\0']), "SSE event IDs cannot contain CR, LF, or NUL");
+        if id.contains(['\r', '\n', '\0']) {
+            return Err(SseFieldError::InvalidId);
+        }
         self.id = Some(id);
-        self
+        Ok(self)
     }
 }
 
@@ -356,7 +419,6 @@ mod tests {
     use std::convert::Infallible;
     use std::time::Duration;
 
-    use salvo_core::prelude::*;
     use salvo_core::test::ResponseExt;
     use tokio_stream;
 
@@ -408,9 +470,9 @@ mod tests {
             let raw: &serde_json::value::RawValue = serde_json::from_str(&json).unwrap();
             // RawValue retains whitespace even through the compact serializer,
             // both as the whole value and when nested in another JSON value.
-            let event = SseEvent::default().json(&raw).unwrap().to_string();
+            let event = SseEvent::default().json(raw).unwrap().to_string();
             assert_eq!(event, "data: {\ndata: \ndata: \"value\":\"雪\"\ndata: }\n\n");
-            let event = SseEvent::default().json(&[raw]).unwrap().to_string();
+            let event = SseEvent::default().json([raw]).unwrap().to_string();
             assert_eq!(event, "data: [{\ndata: \ndata: \"value\":\"雪\"\ndata: }]\n\n");
         }
     }
@@ -440,11 +502,38 @@ mod tests {
     fn single_line_fields_reject_control_characters() {
         for ending in ["\n", "\r", "\r\n"] {
             let value = format!("safe{ending}data:injected");
+            assert_eq!(
+                SseEvent::default().try_name(&value).unwrap_err(),
+                SseFieldError::InvalidName
+            );
+            assert_eq!(
+                SseEvent::default().try_id(&value).unwrap_err(),
+                SseFieldError::InvalidId
+            );
             assert!(std::panic::catch_unwind(|| SseEvent::default().name(&value)).is_err());
             assert!(std::panic::catch_unwind(|| SseEvent::default().id(&value)).is_err());
         }
+        // NUL is rejected in `id` (per WHATWG SSE spec) but permitted in `event` name.
+        assert_eq!(
+            SseEvent::default().try_id("ignored\0id").unwrap_err(),
+            SseFieldError::InvalidId
+        );
         assert!(std::panic::catch_unwind(|| SseEvent::default().id("ignored\0id")).is_err());
-        assert_eq!(SseEvent::default().id("").to_string(), "id: \n\n");
+        assert!(SseEvent::default().try_name("ok\0name").is_ok());
+
+        let valid = SseEvent::default()
+            .try_name("chat")
+            .unwrap()
+            .try_id("42")
+            .unwrap()
+            .text("hello");
+        assert_eq!(valid.to_string(), "event: chat\ndata: hello\nid: 42\n\n");
+        assert_eq!(SseEvent::default().try_id("").unwrap().to_string(), "id: \n\n");
+
+        // Error conversions work cleanly with SseError and salvo_core::Error.
+        let _: SseError = SseFieldError::InvalidName.into();
+        let core_err: salvo_core::Error = SseFieldError::InvalidId.into();
+        assert_eq!(core_err.to_string(), "SSE event IDs cannot contain CR, LF, or NUL");
     }
 
     #[tokio::test]

@@ -30,6 +30,7 @@
 //! |---------|-------------|
 //! | [`basic-auth`](basic_auth) | HTTP Basic Authentication (RFC 7617) |
 //! | [`force-https`](force_https) | Redirect HTTP requests to HTTPS |
+//! | [`trusted_proxies`] | Trusted reverse-proxy client IP & scheme resolution |
 //!
 //! ## Request/Response Processing
 //!
@@ -92,6 +93,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use salvo_core::cfg_feature;
+
+pub mod trusted_proxies;
 
 cfg_feature! {
     #![feature = "basic-auth"]

@@ -85,8 +85,10 @@
 //!```
 
 use std::fmt::{self, Debug, Formatter};
+use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::{Stream, StreamExt};
@@ -99,6 +101,7 @@ use salvo_core::http::headers::{
 use salvo_core::http::{Method, StatusCode, StatusError};
 use salvo_core::rt::tokio::TokioIo;
 use salvo_core::{Error, Request, Response};
+use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -115,6 +118,19 @@ fn default_websocket_config() -> WebSocketConfig {
     config
 }
 
+/// Minimum heartbeat timer granularity used when clamping zero durations so
+/// timers never spin in a zero-delay loop.
+const MIN_HEARTBEAT_DURATION: Duration = Duration::from_millis(1);
+
+#[inline]
+fn clamp_heartbeat_duration(duration: Duration) -> Duration {
+    if duration.is_zero() {
+        MIN_HEARTBEAT_DURATION
+    } else {
+        duration
+    }
+}
+
 /// Creates a WebSocket Handler.
 /// Request:
 /// - Method must be `GET`
@@ -128,12 +144,26 @@ fn default_websocket_config() -> WebSocketConfig {
 /// - Header `connection: upgrade`
 /// - Header `upgrade: websocket`
 /// - Header `sec-websocket-accept` with the hash value of the received key.
-#[allow(missing_debug_implementations)]
 pub struct WebSocketUpgrade {
     config: Option<WebSocketConfig>,
     protocols: Vec<String>,
     accept_any: bool,
     origin_check: Option<OriginCheck>,
+    ping_interval: Option<Duration>,
+    pong_timeout: Option<Duration>,
+}
+
+impl Debug for WebSocketUpgrade {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketUpgrade")
+            .field("config", &self.config)
+            .field("protocols", &self.protocols)
+            .field("accept_any", &self.accept_any)
+            .field("origin_check", &self.origin_check)
+            .field("ping_interval", &self.ping_interval)
+            .field("pong_timeout", &self.pong_timeout)
+            .finish()
+    }
 }
 
 /// Policy for validating the `Origin` header of a WebSocket upgrade request.
@@ -142,6 +172,15 @@ enum OriginCheck {
     Allowlist(Vec<String>),
     /// Custom predicate over the optional `Origin` header value.
     Predicate(Box<dyn Fn(Option<&str>) -> bool + Send + Sync>),
+}
+
+impl Debug for OriginCheck {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allowlist(list) => f.debug_tuple("Allowlist").field(list).finish(),
+            Self::Predicate(_) => f.write_str("Predicate(..)"),
+        }
+    }
 }
 
 impl OriginCheck {
@@ -172,6 +211,8 @@ impl WebSocketUpgrade {
             protocols: Vec::new(),
             accept_any: false,
             origin_check: None,
+            ping_interval: None,
+            pong_timeout: None,
         }
     }
 
@@ -184,6 +225,8 @@ impl WebSocketUpgrade {
             protocols: Vec::new(),
             accept_any: false,
             origin_check: None,
+            ping_interval: None,
+            pong_timeout: None,
         }
     }
 
@@ -384,6 +427,38 @@ impl WebSocketUpgrade {
         self
     }
 
+    /// Configures automatic periodic WebSocket `Ping` frames sent by the server.
+    ///
+    /// When set, [`WebSocket`] sends an empty `Ping` frame whenever `interval`
+    /// elapses while the stream or sink is being polled. Pair with
+    /// [`pong_timeout`](Self::pong_timeout) to detect and reclaim dead / half-open
+    /// connections across NATs and load balancers.
+    ///
+    /// A zero duration is clamped to `1ms` rather than panicking.
+    #[inline]
+    #[must_use]
+    pub fn ping_interval(mut self, interval: Duration) -> Self {
+        self.ping_interval = Some(clamp_heartbeat_duration(interval));
+        self
+    }
+
+    /// Configures the maximum duration to wait for a `Pong` (or any inbound frame)
+    /// after sending a heartbeat `Ping` before closing and terminating the
+    /// connection with a [`std::io::ErrorKind::TimedOut`] error.
+    ///
+    /// If [`ping_interval`](Self::ping_interval) is not explicitly configured, a
+    /// probe `Ping` is automatically scheduled halfway through `timeout` so live
+    /// idle peers reply with `Pong` and remain connected while silent dead peers
+    /// time out after `timeout`.
+    ///
+    /// A zero duration is clamped to `1ms` rather than panicking.
+    #[inline]
+    #[must_use]
+    pub fn pong_timeout(mut self, timeout: Duration) -> Self {
+        self.pong_timeout = Some(clamp_heartbeat_duration(timeout));
+        self
+    }
+
     /// Upgrade websocket request.
     pub async fn upgrade<F, Fut>(
         &self,
@@ -524,11 +599,20 @@ impl WebSocketUpgrade {
                 conn_ctrl.relax_timeouts();
             }
             let config = Some(self.config.unwrap_or_else(default_websocket_config));
+            let ping_interval = self.ping_interval;
+            let pong_timeout = self.pong_timeout;
             let task = async move {
                 let socket = on_upgrade
                     .and_then(move |upgraded| {
                         tracing::debug!("websocket upgrade complete");
-                        WebSocket::from_raw_socket(upgraded, protocol::Role::Server, config).map(Ok)
+                        WebSocket::from_raw_socket_with_heartbeat(
+                            upgraded,
+                            protocol::Role::Server,
+                            config,
+                            ping_interval,
+                            pong_timeout,
+                        )
+                        .map(Ok)
                     })
                     .await;
                 match socket {
@@ -555,6 +639,75 @@ impl WebSocketUpgrade {
     }
 }
 
+struct HeartbeatState {
+    ping_interval: Duration,
+    pong_timeout: Option<Duration>,
+    ping_timer: Pin<Box<Sleep>>,
+    pong_deadline: Option<Pin<Box<Sleep>>>,
+    pending_ping: bool,
+    need_flush: bool,
+    closed_after_timeout: bool,
+}
+
+impl HeartbeatState {
+    fn new(ping_interval: Option<Duration>, pong_timeout: Option<Duration>) -> Option<Self> {
+        let (effective_ping, effective_pong) = match (ping_interval, pong_timeout) {
+            (None, None) => return None,
+            (Some(pi), pt) => (
+                clamp_heartbeat_duration(pi),
+                pt.map(clamp_heartbeat_duration),
+            ),
+            (None, Some(pt)) => {
+                let pt = clamp_heartbeat_duration(pt);
+                let half = clamp_heartbeat_duration(pt / 2);
+                let rem = clamp_heartbeat_duration(pt.saturating_sub(half));
+                (half, Some(rem))
+            }
+        };
+
+        Some(Self {
+            ping_interval: effective_ping,
+            pong_timeout: effective_pong,
+            ping_timer: Box::pin(tokio::time::sleep(effective_ping)),
+            pong_deadline: None,
+            pending_ping: false,
+            need_flush: false,
+            closed_after_timeout: false,
+        })
+    }
+
+    #[inline]
+    fn on_inbound_activity(&mut self) {
+        self.pong_deadline = None;
+    }
+}
+
+#[inline]
+fn heartbeat_timeout_error() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "websocket heartbeat pong timeout",
+    ))
+}
+
+enum BufferedInbound {
+    Empty,
+    Item(Result<Message, Error>),
+    Closed,
+}
+
+impl BufferedInbound {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Empty)
+    }
+}
+
 /// A websocket `Stream` and `Sink`, provided to `ws` filters.
 ///
 /// Ping messages sent from the client will be handled internally by replying with a Pong message.
@@ -562,17 +715,36 @@ impl WebSocketUpgrade {
 /// `WebSocket`.
 pub struct WebSocket {
     inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+    heartbeat: Option<HeartbeatState>,
+    buffered_inbound: BufferedInbound,
 }
 
 impl WebSocket {
     #[inline]
+    #[allow(dead_code)]
     pub(crate) async fn from_raw_socket(
         upgraded: hyper::upgrade::Upgraded,
         role: protocol::Role,
         config: Option<protocol::WebSocketConfig>,
     ) -> Self {
+        Self::from_raw_socket_with_heartbeat(upgraded, role, config, None, None).await
+    }
+
+    #[inline]
+    pub(crate) async fn from_raw_socket_with_heartbeat(
+        upgraded: hyper::upgrade::Upgraded,
+        role: protocol::Role,
+        config: Option<protocol::WebSocketConfig>,
+        ping_interval: Option<Duration>,
+        pong_timeout: Option<Duration>,
+    ) -> Self {
+        let heartbeat = HeartbeatState::new(ping_interval, pong_timeout);
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), role, config)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                heartbeat,
+                buffered_inbound: BufferedInbound::Empty,
+            })
             .await
     }
 
@@ -585,13 +757,129 @@ impl WebSocket {
 
     /// Send a message.
     pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
-        self.inner.send(msg.inner).await.map_err(Error::other)
+        SinkExt::send(self, msg).await
     }
 
     /// Gracefully close this websocket.
     #[inline]
     pub async fn close(mut self) -> Result<(), Error> {
         future::poll_fn(|cx| Pin::new(&mut self).poll_close(cx)).await
+    }
+
+    /// Opportunistically polls the inbound half during `Sink` operations so
+    /// incoming `Pong` frames reset heartbeat liveness even in send-only tasks,
+    /// while preserving any non-control data frame for a future `recv()`.
+    fn poll_inbound_for_sink(&mut self, cx: &mut Context<'_>) {
+        if self.heartbeat.is_none() || !self.buffered_inbound.is_empty() {
+            return;
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(item))) => {
+                    if let Some(hb) = &mut self.heartbeat {
+                        hb.on_inbound_activity();
+                    }
+                    if item.is_pong() || item.is_ping() {
+                        continue;
+                    }
+                    self.buffered_inbound = BufferedInbound::Item(Ok(Message { inner: item }));
+                    break;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.buffered_inbound = BufferedInbound::Item(Err(Error::other(e)));
+                    break;
+                }
+                Poll::Ready(None) => {
+                    self.buffered_inbound = BufferedInbound::Closed;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+    }
+
+    /// Advances periodic `Ping` emission and `Pong` liveness deadline checks.
+    fn drive_heartbeat(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+        let Some(hb) = &mut self.heartbeat else {
+            return Ok(());
+        };
+        if hb.closed_after_timeout {
+            return Err(heartbeat_timeout_error());
+        }
+
+        // 1. Check whether an outstanding pong deadline has expired.
+        let expired = hb
+            .pong_deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready());
+        if expired {
+            tracing::debug!("websocket heartbeat pong timeout elapsed; closing connection");
+            hb.pong_deadline = None;
+            hb.pending_ping = false;
+            hb.need_flush = false;
+            hb.closed_after_timeout = true;
+
+            if Pin::new(&mut self.inner).poll_ready(cx).is_ready() {
+                let _ = Pin::new(&mut self.inner).start_send(protocol::Message::Close(Some(
+                    CloseFrame {
+                        code: CloseCode::Away,
+                        reason: Utf8Bytes::from_static("heartbeat pong timeout"),
+                    },
+                )));
+            }
+            let _ = Pin::new(&mut self.inner).poll_close(cx);
+            return Err(heartbeat_timeout_error());
+        }
+
+        // 2. Check whether it is time to schedule an outbound Ping frame.
+        if hb.ping_timer.as_mut().poll(cx).is_ready() {
+            hb.pending_ping = true;
+            hb.ping_timer
+                .as_mut()
+                .reset(Instant::now() + hb.ping_interval);
+            // Register the waker for the newly reset sleep deadline.
+            let _ = hb.ping_timer.as_mut().poll(cx);
+        }
+
+        // 3. Queue the pending Ping frame if the underlying Sink is ready.
+        if hb.pending_ping {
+            match Pin::new(&mut self.inner).poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    Pin::new(&mut self.inner)
+                        .start_send(protocol::Message::Ping(Bytes::new()))
+                        .map_err(Error::other)?;
+                    hb.pending_ping = false;
+                    hb.need_flush = true;
+
+                    if let Some(timeout) = hb.pong_timeout
+                        && hb.pong_deadline.is_none()
+                    {
+                        let mut deadline = Box::pin(tokio::time::sleep(timeout));
+                        // Register the waker immediately so an idle connection wakes on expiry.
+                        let _ = deadline.as_mut().poll(cx);
+                        hb.pong_deadline = Some(deadline);
+                    }
+                }
+                Poll::Ready(Err(e)) => return Err(Error::other(e)),
+                Poll::Pending => {}
+            }
+        }
+
+        // 4. Flush any queued Ping frame onto the underlying transport.
+        if hb.need_flush {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    hb.need_flush = false;
+                }
+                Poll::Ready(Err(e)) => {
+                    hb.need_flush = false;
+                    return Err(Error::other(e));
+                }
+                Poll::Pending => {}
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -600,15 +888,42 @@ impl Stream for WebSocket {
 
     #[inline]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
-        match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
-            Some(Ok(item)) => Poll::Ready(Some(Ok(Message { inner: item }))),
-            Some(Err(e)) => {
+        let this = &mut *self;
+
+        if this
+            .heartbeat
+            .as_ref()
+            .is_some_and(|hb| hb.closed_after_timeout)
+        {
+            return Poll::Ready(None);
+        }
+
+        match this.buffered_inbound.take() {
+            BufferedInbound::Empty => {}
+            BufferedInbound::Item(item) => return Poll::Ready(Some(item)),
+            BufferedInbound::Closed => return Poll::Ready(None),
+        }
+
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(item))) => {
+                if let Some(hb) = &mut this.heartbeat {
+                    hb.on_inbound_activity();
+                }
+                Poll::Ready(Some(Ok(Message { inner: item })))
+            }
+            Poll::Ready(Some(Err(e))) => {
                 tracing::debug!("websocket poll error: {}", e);
                 Poll::Ready(Some(Err(Error::other(e))))
             }
-            None => {
+            Poll::Ready(None) => {
                 tracing::debug!("websocket closed");
                 Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Err(err) = this.drive_heartbeat(cx) {
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Pending
             }
         }
     }
@@ -619,13 +934,25 @@ impl Sink<Message> for WebSocket {
 
     #[inline]
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.inner)
+        let this = &mut *self;
+        this.poll_inbound_for_sink(cx);
+        if let Err(err) = this.drive_heartbeat(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
             .poll_ready(cx)
             .map_err(Error::other)
     }
 
     #[inline]
     fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        if self
+            .heartbeat
+            .as_ref()
+            .is_some_and(|hb| hb.closed_after_timeout)
+        {
+            return Err(heartbeat_timeout_error());
+        }
         Pin::new(&mut self.inner)
             .start_send(item.inner)
             .map_err(Error::other)
@@ -633,7 +960,12 @@ impl Sink<Message> for WebSocket {
 
     #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.inner)
+        let this = &mut *self;
+        this.poll_inbound_for_sink(cx);
+        if let Err(err) = this.drive_heartbeat(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
             .poll_flush(cx)
             .map_err(Error::other)
     }
@@ -1351,5 +1683,272 @@ mod tests {
         let custom_cfg = upgraded.config.unwrap();
         assert_eq!(custom_cfg.write_buffer_size, 8 * 1024 * 1024);
         assert!(custom_cfg.max_write_buffer_size > custom_cfg.write_buffer_size);
+    }
+
+    #[test]
+    fn test_websocket_upgrade_heartbeat_builders_and_debug_do_not_panic() {
+        let ws = WebSocketUpgrade::new()
+            .ping_interval(Duration::ZERO)
+            .pong_timeout(Duration::ZERO)
+            .check_origin(|_| true);
+        assert_eq!(ws.ping_interval, Some(super::MIN_HEARTBEAT_DURATION));
+        assert_eq!(ws.pong_timeout, Some(super::MIN_HEARTBEAT_DURATION));
+        let dbg_str = format!("{ws:?}");
+        assert!(dbg_str.contains("WebSocketUpgrade"));
+        assert!(dbg_str.contains("Predicate(..)"));
+    }
+
+    #[tokio::test]
+    async fn test_websocket_heartbeat_sends_pings_and_keeps_responsive_peer_alive() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server_pongs = Arc::new(AtomicUsize::new(0));
+        let server_pongs_clone = Arc::clone(&server_pongs);
+
+        #[derive(Clone)]
+        struct HeartbeatHandler(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Handler for HeartbeatHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let counter = Arc::clone(&self.0);
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(30))
+                    .pong_timeout(Duration::from_millis(200))
+                    .upgrade(req, res, move |mut ws| async move {
+                        while let Some(Ok(msg)) = ws.recv().await {
+                            if msg.is_pong() {
+                                counter.fetch_add(1, Ordering::Relaxed);
+                            } else if msg.is_text() {
+                                let _ = ws.send(msg).await;
+                            } else if msg.is_close() {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(HeartbeatHandler(server_pongs_clone)))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        let mut client_pings = 0usize;
+        let wait_pings = tokio::time::timeout(Duration::from_secs(3), async {
+            while client_pings < 2 {
+                if let Some(Ok(frame)) = client.next().await
+                    && frame.is_ping()
+                {
+                    client_pings += 1;
+                    // Flush tungstenite's auto-queued Pong response immediately.
+                    client.flush().await.unwrap();
+                }
+            }
+        })
+        .await;
+        assert!(wait_pings.is_ok(), "client should observe periodic server Ping frames");
+
+        client
+            .send(protocol::Message::text("still-alive"))
+            .await
+            .unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match client.next().await {
+                    Some(Ok(frame)) if frame.is_text() => break frame.into_text().unwrap(),
+                    Some(Ok(_)) => {}
+                    other => panic!("unexpected client frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(echoed.as_str(), "still-alive");
+        assert!(server_pongs.load(Ordering::Relaxed) >= 1);
+
+        let _ = client.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_heartbeat_pong_timeout_reclaims_silent_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Option<io::ErrorKind>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct TimeoutHandler(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<io::ErrorKind>>>>);
+
+        #[async_trait]
+        impl Handler for TimeoutHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(30))
+                    .pong_timeout(Duration::from_millis(40))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let first = ws.recv().await;
+                        let kind = match first {
+                            Some(Err(Error::Io(ref io_err))) => Some(io_err.kind()),
+                            _ => None,
+                        };
+                        // Subsequent recv() after timeout must terminate cleanly with None.
+                        assert!(ws.recv().await.is_none());
+                        let _ = tx.send(kind);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(TimeoutHandler(result_tx)))
+                .await;
+        });
+
+        // Raw TCP client completes HTTP 101 upgrade, then goes completely silent (never answers Ping).
+        let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let handshake = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: 6D69KGBOr4Re+Nj6zx9aQA==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        raw.write_all(handshake.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(raw.read_u8().await.unwrap());
+        }
+
+        let kind = tokio::time::timeout(Duration::from_secs(3), result_rx)
+            .await
+            .expect("server heartbeat should time out silent peer")
+            .unwrap();
+        assert_eq!(kind, Some(io::ErrorKind::TimedOut));
+
+        drop(raw);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_sink_only_drives_heartbeat_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Option<io::ErrorKind>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct PushOnlyHandler(
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<io::ErrorKind>>>>,
+        );
+
+        #[async_trait]
+        impl Handler for PushOnlyHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .pong_timeout(Duration::from_millis(60))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let mut err_kind = None;
+                        for _ in 0..20 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if let Err(err) = ws.send(Message::text("tick")).await {
+                                if let Error::Io(io_err) = err {
+                                    err_kind = Some(io_err.kind());
+                                }
+                                break;
+                            }
+                        }
+                        let _ = tx.send(err_kind);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(PushOnlyHandler(result_tx)))
+                .await;
+        });
+
+        let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let handshake = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: 6D69KGBOr4Re+Nj6zx9aQA==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        raw.write_all(handshake.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(raw.read_u8().await.unwrap());
+        }
+
+        let kind = tokio::time::timeout(Duration::from_secs(3), result_rx)
+            .await
+            .expect("push-only Sink loop should detect dead peer via pong_timeout")
+            .unwrap();
+        assert_eq!(kind, Some(io::ErrorKind::TimedOut));
+
+        drop(raw);
+        server_task.abort();
     }
 }
