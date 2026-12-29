@@ -55,8 +55,8 @@
 //! | `cors` | CORS middleware | ❌ |
 //! | `csrf` | CSRF protection middleware | ❌ |
 //! | `flash` | Flash messages middleware | ❌ |
-//! | `jwt-auth` | JWT authentication middleware (uses the active `aws-lc-rs` or `ring` crypto provider) | ❌ |
-//! | `jwt-auth-ring` | JWT authentication middleware explicitly enabling the RustCrypto/`ring` provider | ❌ |
+//! | `jwt-auth` | JWT authentication middleware using the AWS-LC provider | ❌ |
+//! | `jwt-auth-ring` | JWT authentication middleware using the RustCrypto provider | ❌ |
 //! | `oapi-repr` | Use numeric representations for OpenAPI enums with an integer repr | ❌ |
 //! | `oapi` | OpenAPI 3 generation and Swagger/RapiDoc/ReDoc/Scalar UIs | ❌ |
 //! | `otel` | OpenTelemetry integration | ❌ |
@@ -67,10 +67,11 @@
 //! | `session` | Cookie-based session middleware | ❌ |
 //! | `tus` | [tus.io](https://tus.io) resumable upload protocol | ❌ |
 //!
-//! `jwt-auth` follows the active `aws-lc-rs` (default) or `ring` feature, while
-//! `jwt-auth-ring` explicitly selects the RustCrypto/`ring` provider. Enable only
-//! one crypto provider in normal builds. If Cargo feature unification enables
-//! both, call `jwt_auth::install_crypto_provider()` before any JWT operation.
+//! `jwt-auth` and `jwt-auth-ring` enable the same middleware with different
+//! cryptography providers; `ring`-only builds (`default-features = false` with
+//! `ring`) should select `jwt-auth-ring` instead of `jwt-auth`. Enable only one
+//! in normal builds. If Cargo feature unification enables both, call
+//! `jwt_auth::install_crypto_provider()` before any JWT operation.
 //!
 //! To build an HTTP/1-only server without compiling the `h2` dependency:
 //!

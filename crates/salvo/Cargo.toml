@@ -130,7 +130,7 @@ basic-auth = ["salvo_extra/basic-auth"]
 craft = ["dep:salvo-craft"]
 force-https = ["salvo_extra/force-https"]
 _jwt-auth = ["dep:salvo-jwt-auth"]
-jwt-auth = ["_jwt-auth"]
+jwt-auth = ["_jwt-auth", "salvo-jwt-auth/aws-lc-rs"]
 jwt-auth-ring = ["_jwt-auth", "salvo-jwt-auth/ring"]
 catch-panic = ["salvo_extra/catch-panic"]
 _compression = ["dep:salvo-compression"]
@@ -190,13 +190,11 @@ rfc9457 = ["salvo_core/rfc9457", "salvo-oapi?/rfc9457"]
 aws-lc-rs = [
     "salvo_core/aws-lc-rs",
     "salvo-acme?/aws-lc-rs",
-    "salvo-jwt-auth?/aws-lc-rs",
     "salvo-proxy?/aws-lc-rs",
 ]
 ring = [
     "salvo_core/ring",
     "salvo-acme?/ring",
-    "salvo-jwt-auth?/ring",
     "salvo-proxy?/ring",
 ]
 matched-path = ["salvo_core/matched-path", "salvo-otel?/matched-path"]
