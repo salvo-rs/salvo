@@ -83,14 +83,9 @@ where
     {
         match from_json_slice_with_path::<T>(data) {
             Ok(value) => return Ok(value),
-            Err(err) if err.is_data() => {
-                let msg = err.to_string();
-                if !msg.contains("duplicate field `") {
-                    return Err(ParseError::Deserialize(ValError::custom(msg)));
-                }
-                // Fall back to `RequestDeserializer` so duplicate object keys
-                // retain Salvo's last-value-wins extraction behavior.
-            }
+            // A type error can occur before Serde reaches a later value for
+            // the same key. Retry data errors through the last-value-wins map.
+            Err(err) if err.is_data() => {}
             Err(err) => return Err(ParseError::SerdeJson(err)),
         }
     }
@@ -1687,13 +1682,15 @@ mod tests {
             id: i64,
         }
 
-        let mut req = TestClient::post("http://127.0.0.1:8698/items")
-            .add_header("content-type", "application/json", true)
-            .body(r#"{"id":1,"id":2}"#)
-            .build();
+        for body in [r#"{"id":1,"id":2}"#, r#"{"id":"ignored","id":2}"#] {
+            let mut req = TestClient::post("http://127.0.0.1:8698/items")
+                .add_header("content-type", "application/json", true)
+                .body(body)
+                .build();
 
-        let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
-        assert_eq!(extracted.id, 2);
+            let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
+            assert_eq!(extracted.id, 2);
+        }
     }
 
     #[tokio::test]
