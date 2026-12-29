@@ -74,6 +74,12 @@ fn format_path(leaf: &PathNode<'_>) -> String {
     out
 }
 
+pub(crate) fn format_single_field_path(name: &str) -> String {
+    let mut out = String::new();
+    write_field(&mut out, name);
+    out
+}
+
 fn record_path_if_unset(captured: &mut Option<String>, node: Option<&PathNode<'_>>) {
     if captured.is_none()
         && let Some(leaf) = node
@@ -609,7 +615,22 @@ where
             has_owned_key: &mut self.has_owned_key,
         });
         if res.is_err() {
-            record_path_if_unset(self.captured_path, self.parent);
+            let current_key = if let Some(borrowed) = self.borrowed_key {
+                Some(borrowed)
+            } else if self.has_owned_key {
+                Some(self.owned_key.as_str())
+            } else {
+                None
+            };
+            if let Some(key) = current_key {
+                let node = PathNode {
+                    parent: self.parent,
+                    segment: PathSegment::Field(key),
+                };
+                record_path_if_unset(self.captured_path, Some(&node));
+            } else {
+                record_path_if_unset(self.captured_path, self.parent);
+            }
         }
         res
     }

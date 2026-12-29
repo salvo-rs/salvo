@@ -38,7 +38,7 @@ preset = [
     "compact_str",
     "rfc9457",
 ]
-swagger-ui = ["dep:rust-embed"]
+swagger-ui = ["dep:rust-embed", "dep:mime-infer"]
 scalar = []
 rapidoc = []
 redoc = []
@@ -70,18 +70,13 @@ salvo_core = { workspace = true, default-features = false, features = [
     "cookie",
 ] }
 salvo-oapi-macros = { workspace = true, default-features = false }
-base64 = { workspace = true }
-thiserror = { workspace = true }
 bytes = { workspace = true }
-futures-util = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
-mime-infer = { workspace = true }
+mime-infer = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-http = { workspace = true }
 
 # Feature optional dependencies
 chrono = { workspace = true, optional = true }
@@ -117,6 +112,7 @@ rust_decimal = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde"] }
 time = { workspace = true, features = ["serde-human-readable"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 compact_str = { workspace = true, features = ["serde"] }
 
 [lints]

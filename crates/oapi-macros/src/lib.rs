@@ -629,106 +629,87 @@ mod tests {
         assert_eq!(
             parameter::to_parameters(parse2(input).unwrap()).unwrap().to_string(),
             quote! {
-                impl<'__macro_gen_ex> ::salvo::oapi::ToParameters<'__macro_gen_ex> for PetQuery {
-                    fn to_parameters(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Parameters {
-                        ::salvo::oapi::Parameters(
-                            [
-                                ::salvo::oapi::parameter::Parameter::new("name")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Name of pet")
-                                    .required(::salvo::oapi::Required::False)
-                                    .schema(
-                                        ::salvo::oapi::Object::new()
-                                            .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::String))
-                                    ),
-                                ::salvo::oapi::parameter::Parameter::new("age")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Age of pet")
-                                    .required(::salvo::oapi::Required::False)
-                                    .schema(
-                                        ::salvo::oapi::Object::new()
-                                            .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::Integer))
-                                            .format(::salvo::oapi::SchemaFormat::KnownFormat(
-                                                ::salvo::oapi::KnownFormat::Int32
-                                            ))
-                                    ),
-                                ::salvo::oapi::parameter::Parameter::new("kind")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Kind of pet")
-                                    .required(::salvo::oapi::Required::True)
-                                    .schema(<PetKind as ::salvo::oapi::ComposeSchema>::compose(components, ::std::vec::Vec::new())),
-                            ]
-                            .into_iter().map(::salvo::oapi::RefOr::Type).collect()
-                        )
+                const _: () = {
+                    impl PetQuery {
+                        fn __salvo_oapi_to_parameters(
+                            components: &mut ::salvo::oapi::Components,
+                        ) -> ::salvo::oapi::Parameters {
+                            ::salvo::oapi::Parameters(
+                                [
+                                    ::salvo::oapi::parameter::Parameter::new("name")
+                                        .location(::salvo::oapi::parameter::ParameterIn::Query)
+                                        .description("Name of pet")
+                                        .required(::salvo::oapi::Required::False)
+                                        .schema(
+                                            ::salvo::oapi::Object::new()
+                                                .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::String))
+                                        ),
+                                    ::salvo::oapi::parameter::Parameter::new("age")
+                                        .location(::salvo::oapi::parameter::ParameterIn::Query)
+                                        .description("Age of pet")
+                                        .required(::salvo::oapi::Required::False)
+                                        .schema(
+                                            ::salvo::oapi::Object::new()
+                                                .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::Integer))
+                                                .format(::salvo::oapi::SchemaFormat::KnownFormat(
+                                                    ::salvo::oapi::KnownFormat::Int32
+                                                ))
+                                        ),
+                                    ::salvo::oapi::parameter::Parameter::new("kind")
+                                        .location(::salvo::oapi::parameter::ParameterIn::Query)
+                                        .description("Kind of pet")
+                                        .required(::salvo::oapi::Required::True)
+                                        .schema(<PetKind as ::salvo::oapi::ComposeSchema>::compose(components, ::std::vec::Vec::new())),
+                                ]
+                                .into_iter().map(::salvo::oapi::RefOr::Type).collect()
+                            )
+                        }
                     }
-                }
-                impl ::salvo::oapi::EndpointArgRegister for PetQuery {
-                    fn register(
-                        components: &mut ::salvo::oapi::Components,
-                        operation: &mut ::salvo::oapi::Operation,
-                        _arg: &str
-                    ) {
-                        operation.parameters.extend(::salvo::oapi::Parameters(
-                            [
-                                ::salvo::oapi::parameter::Parameter::new("name")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Name of pet")
-                                    .required(::salvo::oapi::Required::False)
-                                    .schema(
-                                        ::salvo::oapi::Object::new()
-                                            .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::String))
-                                    ),
-                                ::salvo::oapi::parameter::Parameter::new("age")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Age of pet")
-                                    .required(::salvo::oapi::Required::False)
-                                    .schema(
-                                        ::salvo::oapi::Object::new()
-                                            .schema_type(::salvo::oapi::schema::SchemaType::basic(::salvo::oapi::schema::BasicType::Integer))
-                                            .format(::salvo::oapi::SchemaFormat::KnownFormat(
-                                                ::salvo::oapi::KnownFormat::Int32
-                                            ))
-                                    ),
-                                ::salvo::oapi::parameter::Parameter::new("kind")
-                                    .location(::salvo::oapi::parameter::ParameterIn::Query)
-                                    .description("Kind of pet")
-                                    .required(::salvo::oapi::Required::True)
-                                    .schema(<PetKind as ::salvo::oapi::ComposeSchema>::compose(components, ::std::vec::Vec::new())),
-                            ]
-                            .into_iter().map(::salvo::oapi::RefOr::Type).collect()
-                        ));
+                    impl<'__macro_gen_ex> ::salvo::oapi::ToParameters<'__macro_gen_ex> for PetQuery {
+                        fn to_parameters(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Parameters {
+                            Self::__salvo_oapi_to_parameters(components)
+                        }
                     }
-                }
-                impl<'__macro_gen_ex> ::salvo::Extractible<'__macro_gen_ex> for PetQuery {
-                    fn metadata() -> &'static ::salvo::extract::Metadata {
-                        static METADATA: ::std::sync::OnceLock<::salvo::extract::Metadata> = ::std::sync::OnceLock::new();
-                        METADATA.get_or_init(||
-                            ::salvo::extract::Metadata::new("PetQuery")
-                                .default_sources(vec![::salvo::extract::metadata::Source::new(
-                                    ::salvo::extract::metadata::SourceFrom::Query,
-                                    ::salvo::extract::metadata::SourceParser::MultiMap
-                                )])
-                                .fields(vec![
-                                    ::salvo::extract::metadata::Field::new("name"),
-                                    ::salvo::extract::metadata::Field::new("age"),
-                                    ::salvo::extract::metadata::Field::new("kind")
-                                ])
-                        )
+                    impl ::salvo::oapi::EndpointArgRegister for PetQuery {
+                        fn register(
+                            components: &mut ::salvo::oapi::Components,
+                            operation: &mut ::salvo::oapi::Operation,
+                            _arg: &str
+                        ) {
+                            operation.parameters.extend(Self::__salvo_oapi_to_parameters(components));
+                        }
                     }
-                    async fn extract(
-                        req: &'__macro_gen_ex mut ::salvo::Request,
-                        depot: &'__macro_gen_ex mut ::salvo::Depot
-                    ) -> ::std::result::Result<Self, impl ::salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
-                        ::salvo::serde::from_request(req, depot, Self::metadata()).await
+                    impl<'__macro_gen_ex> ::salvo::Extractible<'__macro_gen_ex> for PetQuery {
+                        fn metadata() -> &'static ::salvo::extract::Metadata {
+                            static METADATA: ::std::sync::OnceLock<::salvo::extract::Metadata> = ::std::sync::OnceLock::new();
+                            METADATA.get_or_init(||
+                                ::salvo::extract::Metadata::new("PetQuery")
+                                    .default_sources(vec![::salvo::extract::metadata::Source::new(
+                                        ::salvo::extract::metadata::SourceFrom::Query,
+                                        ::salvo::extract::metadata::SourceParser::MultiMap
+                                    )])
+                                    .fields(vec![
+                                        ::salvo::extract::metadata::Field::new("name"),
+                                        ::salvo::extract::metadata::Field::new("age"),
+                                        ::salvo::extract::metadata::Field::new("kind")
+                                    ])
+                            )
+                        }
+                        async fn extract(
+                            req: &'__macro_gen_ex mut ::salvo::Request,
+                            depot: &'__macro_gen_ex mut ::salvo::Depot
+                        ) -> ::std::result::Result<Self, impl ::salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                            ::salvo::serde::from_request(req, depot, Self::metadata()).await
+                        }
+                        async fn extract_with_arg(
+                            req: &'__macro_gen_ex mut ::salvo::Request,
+                            depot: &'__macro_gen_ex mut ::salvo::Depot,
+                            _arg: &str
+                        ) -> ::std::result::Result<Self, impl ::salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                            Self::extract(req, depot).await
+                        }
                     }
-                    async fn extract_with_arg(
-                        req: &'__macro_gen_ex mut ::salvo::Request,
-                        depot: &'__macro_gen_ex mut ::salvo::Depot,
-                        _arg: &str
-                    ) -> ::std::result::Result<Self, impl ::salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
-                        Self::extract(req, depot).await
-                    }
-                }
+                };
             }
             .to_string()
         );

@@ -49,6 +49,7 @@ is_validatable! {
     RenameAll => false,
     ValueType => false,
     Inline => false,
+    Flatten => false,
     ToParametersNames => false,
     MultipleOf => true,
     Maximum => true,

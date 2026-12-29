@@ -13,6 +13,10 @@ keywords = ["http", "async", "openapi", "swagger"]
 categories = ["network-programming", "asynchronous"]
 authors = ["Chris Young <chris@veco.id>"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 proc-macro-crate = { workspace = true }
 proc-macro2 = { workspace = true }

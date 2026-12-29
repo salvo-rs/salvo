@@ -126,6 +126,25 @@ impl From<Inline> for Feature {
 }
 impl_get_name!(Inline = "inline");
 
+#[derive(Clone, Debug)]
+pub(crate) struct Flatten(pub(crate) bool);
+impl Parse for Flatten {
+    fn parse(input: syn::parse::ParseStream, _: Ident) -> syn::Result<Self> {
+        parse_utils::parse_bool_or_true(input).map(Self)
+    }
+}
+impl From<bool> for Flatten {
+    fn from(value: bool) -> Self {
+        Self(value)
+    }
+}
+impl From<Flatten> for Feature {
+    fn from(value: Flatten) -> Self {
+        Self::Flatten(value)
+    }
+}
+impl_get_name!(Flatten = "flatten");
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct XmlAttr(pub(crate) schema::XmlAttr);
 impl XmlAttr {

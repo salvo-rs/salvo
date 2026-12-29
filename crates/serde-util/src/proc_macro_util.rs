@@ -160,9 +160,7 @@ fn resolved_name(package: &str) -> Option<String> {
 
 // proc-macro-crate also finds dev-dependencies. Only consult the manifest
 // when both paths resolve, using the resolved aliases (including workspace renames).
-fn prefer_core(facade: &str, core: &str) -> Option<bool> {
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
-    let source = std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok()?;
+fn prefer_core_from_manifest(source: &str, facade: &str, core: &str) -> Option<bool> {
     let manifest = toml_edit::Document::parse(source).ok()?;
     let dependency = |section: &str, name: &str| {
         manifest
@@ -180,6 +178,31 @@ fn prefer_core(facade: &str, core: &str) -> Option<bool> {
                 .and_then(toml_edit::Item::as_bool)
                 .unwrap_or(false),
     )
+}
+
+fn prefer_core(facade: &str, core: &str) -> Option<bool> {
+    type CacheKey = (std::ffi::OsString, String, String);
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<CacheKey, Option<bool>>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let key = (dir.clone(), facade.to_owned(), core.to_owned());
+    if let Some(&cached) = CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+    {
+        return cached;
+    }
+    let result = std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml"))
+        .ok()
+        .and_then(|source| prefer_core_from_manifest(&source, facade, core));
+    CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key, result);
+    result
 }
 
 /// Resolve the path to `salvo` or `salvo_core` in the caller's `Cargo.toml`.
@@ -720,7 +743,10 @@ mod tests {
     use quote::{ToTokens, quote};
     use syn::{Signature, TypePath, Visibility, parse_quote};
 
-    use super::{cfg_attributes, omit_type_path_lifetimes, split_fn_generics_for_struct};
+    use super::{
+        cfg_attributes, omit_type_path_lifetimes, prefer_core_from_manifest,
+        split_fn_generics_for_struct,
+    };
 
     fn elide(src: &str) -> String {
         let ty: TypePath = syn::parse_str(src).unwrap();
@@ -773,6 +799,43 @@ mod tests {
                 .to_token_stream()
                 .to_string()
                 .contains("T : Send")
+        );
+    }
+
+    #[test]
+    fn prefer_core_manifest_parsing_distinguishes_dev_facade_and_optional_core() {
+        let dev_facade_required_core = r#"
+            [dependencies]
+            salvo_core = { workspace = true }
+            [dev-dependencies]
+            salvo = { path = "../salvo" }
+        "#;
+        assert_eq!(
+            prefer_core_from_manifest(dev_facade_required_core, "salvo", "salvo_core"),
+            Some(true)
+        );
+
+        let optional_core = r#"
+            [dependencies]
+            salvo_core = { workspace = true, optional = true }
+            [dev-dependencies]
+            salvo = { path = "../salvo" }
+        "#;
+        assert_eq!(
+            prefer_core_from_manifest(optional_core, "salvo", "salvo_core"),
+            Some(false)
+        );
+
+        let direct_facade = r#"
+            [dependencies]
+            salvo = { workspace = true }
+            salvo_core = { workspace = true }
+            [dev-dependencies]
+            salvo = { path = "../salvo" }
+        "#;
+        assert_eq!(
+            prefer_core_from_manifest(direct_facade, "salvo", "salvo_core"),
+            Some(false)
         );
     }
 }

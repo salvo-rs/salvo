@@ -235,7 +235,6 @@ where
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
         let request_body = Self::to_request_body(components);
-        let _ = <T as ToSchema>::to_schema(components);
         if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
             operation.request_body = Some(request_body.into());
         }
@@ -311,7 +310,6 @@ where
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
         let request_body = JsonBody::<T>::to_request_body(components).required(Required::False);
-        let _ = <T as ToSchema>::to_schema(components);
         if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
             operation.request_body = Some(request_body.into());
         }

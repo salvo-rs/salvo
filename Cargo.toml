@@ -87,7 +87,7 @@ indexmap = "2"
 jiff = { version = "1", default-features = false }
 jsonwebtoken = "12"
 mime = "0.3"
-mime-infer = "6.0.1"
+mime-infer = { version = "6.0.1", default-features = false }
 moka = "0.12"
 multra = "3.1.0"
 multimap = "0.10"

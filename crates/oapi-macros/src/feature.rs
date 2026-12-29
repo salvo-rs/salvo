@@ -71,6 +71,7 @@ pub(crate) enum Feature {
     Examples(Examples),
     Default(Default),
     Inline(Inline),
+    Flatten(Flatten),
     XmlAttr(XmlAttr),
     Format(Format),
     ValueType(ValueType),
@@ -269,8 +270,13 @@ impl TryToTokens for Feature {
                     "ValueType is supposed to be used with `TypeTree` in same manner as a resolved struct/field type.",
                 ));
             }
-            Self::Inline(_) | Self::SkipBound(_) | Self::Bound(_) | Self::NoRecursion(_) => {
-                // inline, skip_bound, bound and no_recursion features are ignored by `TryToTokens`
+            Self::Inline(_)
+            | Self::Flatten(_)
+            | Self::SkipBound(_)
+            | Self::Bound(_)
+            | Self::NoRecursion(_) => {
+                // inline, flatten, skip_bound, bound and no_recursion features are ignored by
+                // `TryToTokens`
                 TokenStream::new()
             }
             Self::ToParametersNames(_) => {
@@ -313,6 +319,7 @@ impl Display for Feature {
             Self::RenameAll(rename_all) => rename_all.fmt(f),
             Self::ValueType(value_type) => value_type.fmt(f),
             Self::Inline(inline) => inline.fmt(f),
+            Self::Flatten(flatten) => flatten.fmt(f),
             Self::ToParametersNames(names) => names.fmt(f),
             Self::MultipleOf(multiple_of) => multiple_of.fmt(f),
             Self::Maximum(maximum) => maximum.fmt(f),
@@ -367,6 +374,7 @@ impl Validatable for Feature {
             Self::RenameAll(rename_all) => rename_all.is_validatable(),
             Self::ValueType(value_type) => value_type.is_validatable(),
             Self::Inline(inline) => inline.is_validatable(),
+            Self::Flatten(flatten) => flatten.is_validatable(),
             Self::ToParametersNames(names) => names.is_validatable(),
             Self::MultipleOf(multiple_of) => multiple_of.is_validatable(),
             Self::Maximum(maximum) => maximum.is_validatable(),
