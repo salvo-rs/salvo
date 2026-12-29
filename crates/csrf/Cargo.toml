@@ -50,6 +50,7 @@ rand = { workspace = true }
 tracing = { workspace = true }
 salvo_core = { workspace = true, default-features = false }
 salvo-session = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true }

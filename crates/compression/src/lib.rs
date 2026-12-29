@@ -612,7 +612,13 @@ impl Compression {
                     return;
                 }
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, Some(bytes)));
+                    let size_hint = Some(bytes.len() as u64);
+                    res.stream(EncodeStream::with_size_hint(
+                        algo,
+                        level,
+                        Some(bytes),
+                        size_hint,
+                    ));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Once(bytes));
@@ -620,15 +626,18 @@ impl Compression {
                 }
             }
             ResBody::Chunks(chunks) => {
-                if !force_encoding && self.min_length > 0 {
-                    let len: usize = chunks.iter().map(|c| c.len()).sum();
-                    if len < self.min_length {
-                        res.body(ResBody::Chunks(chunks));
-                        return;
-                    }
+                let len: usize = chunks.iter().map(|c| c.len()).sum();
+                if !force_encoding && self.min_length > 0 && len < self.min_length {
+                    res.body(ResBody::Chunks(chunks));
+                    return;
                 }
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, chunks));
+                    res.stream(EncodeStream::with_size_hint(
+                        algo,
+                        level,
+                        chunks,
+                        Some(len as u64),
+                    ));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Chunks(chunks));
@@ -640,8 +649,9 @@ impl Compression {
                     res.body(ResBody::Hyper(body));
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::Hyper(body));
@@ -654,8 +664,9 @@ impl Compression {
                     res.body(ResBody::stream(body));
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(ResBody::stream(body));
@@ -667,8 +678,9 @@ impl Compression {
                     res.body(body);
                     return;
                 }
+                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
-                    res.stream(EncodeStream::new(algo, level, body));
+                    res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());
                 } else {
                     res.body(body);

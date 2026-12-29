@@ -105,6 +105,16 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Utf8Bytes};
 use tokio_tungstenite::tungstenite::protocol::{self, WebSocketConfig};
 
+/// Default maximum WebSocket write buffer size (4 MiB) before applying backpressure / failing.
+const DEFAULT_MAX_WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn default_websocket_config() -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.max_write_buffer_size = DEFAULT_MAX_WRITE_BUFFER_SIZE;
+    config
+}
+
 /// Creates a WebSocket Handler.
 /// Request:
 /// - Method must be `GET`
@@ -308,15 +318,17 @@ impl WebSocketUpgrade {
     #[inline]
     #[must_use]
     pub fn write_buffer_size(mut self, max: usize) -> Self {
-        self.config
-            .get_or_insert_with(WebSocketConfig::default)
-            .write_buffer_size = max;
+        let config = self.config.get_or_insert_with(default_websocket_config);
+        config.write_buffer_size = max;
+        if config.max_write_buffer_size <= max {
+            config.max_write_buffer_size = max.saturating_add(DEFAULT_MAX_WRITE_BUFFER_SIZE);
+        }
         self
     }
 
     /// The max size of the write buffer in bytes. Setting this can provide backpressure
     /// in the case the write buffer is filling up due to write errors.
-    /// The default value is unlimited.
+    /// The default value in Salvo is 4 MiB.
     ///
     /// **Note**: The write buffer only builds up past [`write_buffer_size`](Self::write_buffer_size)
     /// when writes to the underlying stream are failing. So the **write buffer can not
@@ -328,7 +340,7 @@ impl WebSocketUpgrade {
     #[must_use]
     pub fn max_write_buffer_size(mut self, max: usize) -> Self {
         self.config
-            .get_or_insert_with(WebSocketConfig::default)
+            .get_or_insert_with(default_websocket_config)
             .max_write_buffer_size = max;
         self
     }
@@ -340,7 +352,7 @@ impl WebSocketUpgrade {
     #[must_use]
     pub fn max_message_size(mut self, max: usize) -> Self {
         self.config
-            .get_or_insert_with(WebSocketConfig::default)
+            .get_or_insert_with(default_websocket_config)
             .max_message_size = Some(max);
         self
     }
@@ -353,7 +365,7 @@ impl WebSocketUpgrade {
     #[must_use]
     pub fn max_frame_size(mut self, max: usize) -> Self {
         self.config
-            .get_or_insert_with(WebSocketConfig::default)
+            .get_or_insert_with(default_websocket_config)
             .max_frame_size = Some(max);
         self
     }
@@ -367,7 +379,7 @@ impl WebSocketUpgrade {
     #[must_use]
     pub fn accept_unmasked_frames(mut self, accept: bool) -> Self {
         self.config
-            .get_or_insert_with(WebSocketConfig::default)
+            .get_or_insert_with(default_websocket_config)
             .accept_unmasked_frames = accept;
         self
     }
@@ -511,7 +523,7 @@ impl WebSocketUpgrade {
             if let Some(conn_ctrl) = &conn_ctrl {
                 conn_ctrl.relax_timeouts();
             }
-            let config = self.config;
+            let config = Some(self.config.unwrap_or_else(default_websocket_config));
             let task = async move {
                 let socket = on_upgrade
                     .and_then(move |upgraded| {
@@ -1328,5 +1340,16 @@ mod tests {
                 .unwrap()
                 .contains("websocket upgrade state is missing")
         );
+    }
+
+    #[test]
+    fn test_default_websocket_config_bounds_max_write_buffer_size() {
+        let cfg = super::default_websocket_config();
+        assert_eq!(cfg.max_write_buffer_size, super::DEFAULT_MAX_WRITE_BUFFER_SIZE);
+
+        let upgraded = WebSocketUpgrade::new().write_buffer_size(8 * 1024 * 1024);
+        let custom_cfg = upgraded.config.unwrap();
+        assert_eq!(custom_cfg.write_buffer_size, 8 * 1024 * 1024);
+        assert!(custom_cfg.max_write_buffer_size > custom_cfg.write_buffer_size);
     }
 }

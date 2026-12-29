@@ -290,9 +290,12 @@ where
 fn write_response_headers(res: &mut Response) {
     res.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    // Disable response body caching
+    // Disable response body caching and reverse-proxy response buffering
     res.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res.headers_mut()
+        .entry("x-accel-buffering")
+        .or_insert(HeaderValue::from_static("no"));
 }
 
 /// Send event stream.
@@ -559,7 +562,18 @@ mod tests {
             tokio_stream::iter(vec![Ok::<_, Infallible>(SseEvent::default().id("jobs"))]);
         let mut res = Response::new();
         super::stream(&mut res, event_stream);
+        assert_eq!(res.headers()["x-accel-buffering"], "no");
         let text = res.take_string().await.unwrap();
         assert!(text.contains("id: jobs"));
+
+        // Preserve an explicit caller-provided X-Accel-Buffering value.
+        let event_stream =
+            tokio_stream::iter(vec![Ok::<_, Infallible>(SseEvent::default().text("ok"))]);
+        let mut custom_res = Response::new();
+        custom_res
+            .headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("yes"));
+        super::stream(&mut custom_res, event_stream);
+        assert_eq!(custom_res.headers()["x-accel-buffering"], "yes");
     }
 }

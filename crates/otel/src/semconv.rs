@@ -8,11 +8,10 @@ use std::sync::Arc;
 
 use opentelemetry::Value;
 use percent_encoding::percent_decode_str;
-#[cfg(any(feature = "matched-path", test))]
-use salvo_core::Request;
-use salvo_core::Response;
-use salvo_core::http::uri::Scheme;
+use salvo_core::http::header::HOST;
+use salvo_core::http::uri::{Authority, Scheme};
 use salvo_core::http::{Method, StatusCode, Version};
+use salvo_core::{Request, Response};
 
 /// Sentinel the conventions define for an `http.request.method` outside the
 /// known set. This crate also uses it for a `url.scheme` outside its own known
@@ -121,6 +120,53 @@ pub(crate) fn protocol_version(version: Version) -> Option<&'static str> {
         Some("1.0")
     } else if version == Version::HTTP_09 {
         Some("0.9")
+    } else {
+        None
+    }
+}
+
+/// Extracts `(server.address, server.port)` following the OpenTelemetry HTTP
+/// server semantic conventions:
+/// 1. Request URI authority (`:authority` / absolute-form)
+/// 2. Single valid `Host` header (when origin-form has no URI authority)
+/// 3. Local listener socket address (`req.local_addr()`)
+pub(crate) fn server_address_and_port(req: &Request) -> (Option<String>, Option<u16>) {
+    let authority = req.uri().authority().cloned().or_else(|| {
+        let mut hosts = req.headers().get_all(HOST).iter();
+        let host = hosts.next()?;
+        if hosts.next().is_some() {
+            return None;
+        }
+        let host = host.to_str().ok()?.trim();
+        if host.is_empty() || host.contains('@') {
+            return None;
+        }
+        host.parse::<Authority>().ok()
+    });
+
+    if let Some(authority) = authority {
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if !host.is_empty() {
+            let port = authority
+                .port_u16()
+                .or_else(|| default_scheme_port(req.scheme()))
+                .or_else(|| req.local_addr().port());
+            return (Some(host.to_owned()), port);
+        }
+    }
+
+    let local = req.local_addr();
+    (local.ip().map(|ip| ip.to_string()), local.port())
+}
+
+fn default_scheme_port(scheme: &Scheme) -> Option<u16> {
+    if scheme == &Scheme::HTTP {
+        Some(80)
+    } else if scheme == &Scheme::HTTPS {
+        Some(443)
     } else {
         None
     }
@@ -421,5 +467,44 @@ mod tests {
     #[test]
     fn test_redact_query_keeps_valueless_pairs() {
         assert_eq!(redact_query("sig=a&flag&b=2"), "sig=REDACTED&flag&b=2");
+    }
+
+    #[test]
+    fn test_server_address_and_port_extraction() {
+        // Explicit URI authority with port
+        let mut req = Request::new();
+        *req.uri_mut() = "http://api.example.com:8080/v1".parse().unwrap();
+        assert_eq!(
+            server_address_and_port(&req),
+            (Some("api.example.com".to_owned()), Some(8080))
+        );
+
+        // IPv6 authority strips brackets and falls back to scheme default port
+        let mut ipv6_req = Request::new();
+        *ipv6_req.uri_mut() = "http://[::1]/v1".parse().unwrap();
+        assert_eq!(
+            server_address_and_port(&ipv6_req),
+            (Some("::1".to_owned()), Some(80))
+        );
+
+        // Origin-form falls back to single valid Host header
+        let mut host_req = Request::new();
+        *host_req.uri_mut() = "/items".parse().unwrap();
+        host_req
+            .headers_mut()
+            .insert(HOST, "shop.example.com:9443".parse().unwrap());
+        assert_eq!(
+            server_address_and_port(&host_req),
+            (Some("shop.example.com".to_owned()), Some(9443))
+        );
+
+        // Fallback to local listener address when no authority or Host header exists
+        let mut local_req = Request::new();
+        let sock: std::net::SocketAddr = "10.0.0.8:3000".parse().unwrap();
+        *local_req.local_addr_mut() = sock.into();
+        assert_eq!(
+            server_address_and_port(&local_req),
+            (Some("10.0.0.8".to_owned()), Some(3000))
+        );
     }
 }

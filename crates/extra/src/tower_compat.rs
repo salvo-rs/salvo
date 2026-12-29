@@ -77,6 +77,36 @@ impl<Svc, QB> Debug for TowerServiceHandler<Svc, QB> {
     }
 }
 
+#[inline]
+fn box_res_body<SB>(body: SB) -> ResBody
+where
+    SB: Body + Send + Sync + 'static,
+    SB::Data: Into<Bytes> + Send + fmt::Debug + 'static,
+    SB::Error: StdError + Send + Sync + 'static,
+{
+    ResBody::Boxed(Box::pin(
+        body.map_frame(|f| f.map_data(|data| data.into()))
+            .map_err(|e| e.into()),
+    ))
+}
+
+#[inline]
+fn into_res_body<SB>(body: SB) -> ResBody
+where
+    SB: Body + Send + Sync + 'static,
+    SB::Data: Into<Bytes> + Send + fmt::Debug + 'static,
+    SB::Error: StdError + Send + Sync + 'static,
+{
+    let mut slot = Some(body);
+    if let Some(res_body) = (&mut slot as &mut dyn std::any::Any)
+        .downcast_mut::<Option<ResBody>>()
+        .and_then(Option::take)
+    {
+        return res_body;
+    }
+    box_res_body(slot.expect("body was not taken"))
+}
+
 #[async_trait]
 impl<Svc, QB, SB, E, Fut> Handler for TowerServiceHandler<Svc, QB>
 where
@@ -130,12 +160,7 @@ where
                 return;
             }
         }
-        .map(|res| {
-            ResBody::Boxed(Box::pin(
-                res.map_frame(|f| f.map_data(|data| data.into()))
-                    .map_err(|e| e.into()),
-            ))
-        });
+        .map(box_res_body);
 
         res.merge_hyper(hyper_res);
     }
@@ -451,15 +476,18 @@ where
             }
         }
 
-        // A custom body conversion can fail after stripping headers/extensions.
-        // Preserve metadata even on that error path; the one-shot body itself
-        // remains consumed by the attempted conversion.
-        let headers = req.headers().clone();
-        let extensions = req.extensions().clone();
+        // `strip_to_hyper` clones `req.headers` without mutating it, and on the
+        // normal `ReqBody` path body conversion is infallible and `drive_inner_call`
+        // moves `extensions` back via `merge_hyper`. Only snapshot non-empty
+        // extensions when a custom `QB` conversion could fail.
+        let backup_extensions = (std::any::TypeId::of::<QB>() != std::any::TypeId::of::<ReqBody>()
+            && !req.extensions().is_empty())
+        .then(|| req.extensions().clone());
         let stripped = req.strip_to_hyper::<QB>();
-        *req.headers_mut() = headers;
-        *req.extensions_mut() = extensions;
         let Ok(mut hyper_req) = stripped else {
+            if let Some(extensions) = backup_extensions {
+                *req.extensions_mut() = extensions;
+            }
             tracing::error!("strip request to hyper failed");
             res.render(StatusError::internal_server_error().cause("strip request to hyper failed"));
             return;
@@ -498,11 +526,12 @@ where
                 return;
             }
         }
-        .map(|res| {
-            ResBody::Boxed(Box::pin(
-                res.map_frame(|f| f.map_data(|data| data.into()))
-                    .map_err(|e| e.into()),
-            ))
+        .map(|body| {
+            if response_sent {
+                into_res_body(body)
+            } else {
+                box_res_body(body)
+            }
         });
         // A short-circuiting layer has not serialized the prepared Salvo
         // response. Preserve its headers unless Tower explicitly replaced them;

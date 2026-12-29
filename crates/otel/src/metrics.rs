@@ -1,8 +1,11 @@
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use opentelemetry::metrics::{Histogram, UpDownCounter};
 use opentelemetry::{InstrumentationScope, KeyValue, global};
 use opentelemetry_semantic_conventions::{SCHEMA_URL, attribute, metric};
+use salvo_core::http::Method;
+use salvo_core::http::body::{Body, BodyObservation, BodyOutcome};
 use salvo_core::http::headers::{self, HeaderMapExt};
 use salvo_core::prelude::*;
 
@@ -77,13 +80,12 @@ const BODY_SIZE_BOUNDARIES: &[f64] = &[
 ///
 /// # Body sizes
 ///
-/// The body size histograms only record a measurement when the size is known
-/// before the response is written: `http.server.request.body.size` comes from
-/// the request's `Content-Length`, and `http.server.response.body.size` from a
-/// buffered response body, including bodies produced by catchers. Streamed
-/// bodies and `HEAD` responses are skipped rather than recorded as zero.
-/// Measurements finish after Service finalizes the response, before network
-/// transmission; they do not measure streaming or transport completion.
+/// `http.server.request.body.size` comes from the request's `Content-Length`,
+/// and `http.server.response.body.size` from buffered response bodies (including
+/// bodies produced by catchers) as well as streamed response bodies (recording
+/// the yielded byte count and deferring `http.server.request.duration` and
+/// `http.server.active_requests` completion until body production ends).
+/// `HEAD` responses are skipped rather than recorded as zero.
 ///
 /// # Example
 ///
@@ -100,6 +102,7 @@ pub struct Metrics {
     request_body_size: Histogram<u64>,
     response_body_size: Histogram<u64>,
     known_methods: Option<KnownMethods>,
+    server_attributes: bool,
 }
 
 impl Default for Metrics {
@@ -148,7 +151,21 @@ impl Metrics {
                 .with_boundaries(BODY_SIZE_BOUNDARIES.to_vec())
                 .build(),
             known_methods: None,
+            server_attributes: false,
         }
+    }
+
+    /// Opts in to recording `server.address` and `server.port` on HTTP server
+    /// metrics.
+    ///
+    /// Disabled (`false`) by default as recommended by the OpenTelemetry HTTP
+    /// metrics semantic conventions so untrusted `Host` headers cannot create
+    /// unbounded metric time series unless explicitly enabled (for example behind
+    /// a reverse proxy that filters `Host`).
+    #[must_use]
+    pub fn with_server_attributes(mut self, enabled: bool) -> Self {
+        self.server_attributes = enabled;
+        self
     }
 
     /// Replaces the set of methods reported verbatim in `http.request.method`.
@@ -203,6 +220,54 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
+struct MetricsFinishState {
+    active: Option<ActiveRequestGuard>,
+    labels: Vec<KeyValue>,
+    started: Instant,
+    request_body_size: Option<u64>,
+    awaiting_stream: bool,
+    finalized_status: Option<StatusCode>,
+    early_body: Option<BodyObservation>,
+}
+
+impl MetricsFinishState {
+    fn record(
+        &mut self,
+        duration: &Histogram<f64>,
+        request_sizes: &Histogram<u64>,
+        response_sizes: &Histogram<u64>,
+        status: StatusCode,
+        response_body_size: Option<u64>,
+        stream_error: bool,
+    ) {
+        let Some(_active) = self.active.take() else {
+            return;
+        };
+        self.labels.push(KeyValue::new(
+            attribute::HTTP_RESPONSE_STATUS_CODE,
+            i64::from(status.as_u16()),
+        ));
+        if status.is_server_error() {
+            self.labels.push(KeyValue::new(
+                attribute::ERROR_TYPE,
+                status.as_str().to_owned(),
+            ));
+        } else if stream_error {
+            self.labels.push(KeyValue::new(
+                attribute::ERROR_TYPE,
+                "response_body_error".to_owned(),
+            ));
+        }
+        duration.record(self.started.elapsed().as_secs_f64(), &self.labels);
+        if let Some(size) = self.request_body_size {
+            request_sizes.record(size, &self.labels);
+        }
+        if let Some(size) = response_body_size {
+            response_sizes.record(size, &self.labels);
+        }
+    }
+}
+
 #[async_trait]
 impl Handler for Metrics {
     async fn handle(
@@ -222,14 +287,29 @@ impl Handler for Metrics {
             semconv::bounded_scheme_value(req.scheme()),
         );
 
-        let active = ActiveRequestGuard::new(
-            self.active_requests.clone(),
-            vec![method.clone(), scheme.clone()],
-        );
+        let mut active_attrs = Vec::with_capacity(if self.server_attributes { 4 } else { 2 });
+        active_attrs.push(method.clone());
+        active_attrs.push(scheme.clone());
 
-        let mut labels = Vec::with_capacity(6);
+        let mut labels = Vec::with_capacity(8);
         labels.push(method);
         labels.push(scheme);
+        if self.server_attributes {
+            let (server_address, server_port) = semconv::server_address_and_port(req);
+            if let Some(address) = server_address {
+                let kv = KeyValue::new(attribute::SERVER_ADDRESS, address);
+                active_attrs.push(kv.clone());
+                labels.push(kv);
+            }
+            if let Some(port) = server_port {
+                let kv = KeyValue::new(attribute::SERVER_PORT, i64::from(port));
+                active_attrs.push(kv.clone());
+                labels.push(kv);
+            }
+        }
+
+        let active = ActiveRequestGuard::new(self.active_requests.clone(), active_attrs);
+
         if let Some(version) = semconv::protocol_version(req.version()) {
             labels.push(KeyValue::new(attribute::NETWORK_PROTOCOL_VERSION, version));
         }
@@ -252,32 +332,73 @@ impl Handler for Metrics {
         let request_sizes = self.request_body_size.clone();
         let response_sizes = self.response_body_size.clone();
         let request_method = req.method().clone();
+        let finish_state = Arc::new(Mutex::new(MetricsFinishState {
+            active: Some(active),
+            labels,
+            started,
+            request_body_size,
+            awaiting_stream: false,
+            finalized_status: None,
+            early_body: None,
+        }));
+        let state_for_response = Arc::clone(&finish_state);
+        let duration_for_response = duration.clone();
+        let req_sizes_for_response = request_sizes.clone();
+        let res_sizes_for_response = response_sizes.clone();
+        let method_for_response = request_method.clone();
         let observe = move |res: &Response| {
-            // Own the guard until finalization, or until the Service is dropped.
-            let _active = active;
             let status = res.status_code.unwrap_or(StatusCode::OK);
-            labels.push(KeyValue::new(
-                attribute::HTTP_RESPONSE_STATUS_CODE,
-                i64::from(status.as_u16()),
-            ));
-            if status.is_server_error() {
-                labels.push(KeyValue::new(
-                    attribute::ERROR_TYPE,
-                    status.as_str().to_owned(),
-                ));
+            let mut guard = state_for_response
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.awaiting_stream && guard.early_body.is_none() {
+                guard.finalized_status = Some(status);
+                return;
             }
-            duration.record(started.elapsed().as_secs_f64(), &labels);
-            if let Some(size) = request_body_size {
-                request_sizes.record(size, &labels);
-            }
-            if let Some(size) = semconv::final_body_size(&request_method, res, status) {
-                response_sizes.record(size, &labels);
-            }
+            let size = semconv::final_body_size(&method_for_response, res, status);
+            guard.record(
+                &duration_for_response,
+                &req_sizes_for_response,
+                &res_sizes_for_response,
+                status,
+                size,
+                false,
+            );
         };
         // Register before entering downstream code: an outer timeout or panic
         // catcher may drop this middleware's future and still return a response.
         let fallback = req.try_on_response(observe).err();
         ctrl.call_next(req, depot, res).await;
+        if request_method != Method::HEAD
+            && !res.body.is_error()
+            && res.body.size().is_none()
+            && !res.body.is_end_stream()
+        {
+            {
+                let mut guard = finish_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.awaiting_stream = true;
+            }
+            let state_for_stream = Arc::clone(&finish_state);
+            res.body = res.take_body().observe(move |obs| {
+                let mut guard = state_for_stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(status) = guard.finalized_status {
+                    guard.record(
+                        &duration,
+                        &request_sizes,
+                        &response_sizes,
+                        status,
+                        Some(obs.bytes_yielded),
+                        obs.outcome == BodyOutcome::Error,
+                    );
+                } else {
+                    guard.early_body = Some(obs);
+                }
+            });
+        }
         if let Some(observe) = fallback {
             observe(res);
         }

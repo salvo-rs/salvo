@@ -334,18 +334,53 @@ fn mutex_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Default maximum number of distinct cache keys tracked for concurrent miss coalescing.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
+const MAX_IN_FLIGHT_SHARDS: usize = 16;
+
+struct InFlightShard<K> {
+    entries: HashMap<K, Arc<Flight>>,
+    uncoalesced: VecDeque<(K, std::sync::Weak<Flight>)>,
+    capacity: usize,
+}
 
 struct InFlight<K> {
-    entries: Mutex<HashMap<K, Arc<Flight>>>,
+    shards: Vec<Mutex<InFlightShard<K>>>,
+    hasher: std::collections::hash_map::RandomState,
     max_entries: usize,
 }
 
 impl<K> InFlight<K> {
     fn new(max_entries: usize) -> Self {
+        let shard_count = if max_entries == 0 {
+            0
+        } else {
+            max_entries.min(MAX_IN_FLIGHT_SHARDS)
+        };
+        let mut shards = Vec::with_capacity(shard_count);
+        if let Some(base) = max_entries.checked_div(shard_count) {
+            let rem = max_entries % shard_count;
+            for idx in 0..shard_count {
+                let capacity = base + usize::from(idx < rem);
+                shards.push(Mutex::new(InFlightShard {
+                    entries: HashMap::new(),
+                    uncoalesced: VecDeque::new(),
+                    capacity,
+                }));
+            }
+        }
         Self {
-            entries: Mutex::new(HashMap::new()),
+            shards,
+            hasher: std::collections::hash_map::RandomState::new(),
             max_entries,
         }
+    }
+
+    fn shard_for(&self, key: &K) -> &Mutex<InFlightShard<K>>
+    where
+        K: Hash,
+    {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one(key) as usize;
+        &self.shards[hash % self.shards.len()]
     }
 }
 
@@ -360,16 +395,54 @@ where
     K: Hash + Eq + Clone,
 {
     fn enter(self: &Arc<Self>, key: K) -> FlightPermit<K> {
-        let mut entries = mutex_lock(&self.entries);
-        if let Some(flight) = entries.get(&key) {
+        if self.max_entries == 0 {
+            return FlightPermit::Bypass;
+        }
+        let mut shard = mutex_lock(self.shard_for(&key));
+        if let Some(flight) = shard.entries.get(&key) {
+            flight.mark_coalesced();
             return FlightPermit::Follower(flight.clone());
         }
-        if entries.len() >= self.max_entries {
-            return FlightPermit::Bypass;
+        if shard.entries.len() >= shard.capacity {
+            // Evict the oldest uncoalesced (0-follower) flight so floods of unique
+            // random uncached query strings cannot permanently starve singleflight
+            // stampede protection for hot keys. Flights actively coalescing waiters
+            // remain pinned in the table.
+            while let Some((old_key, weak_flight)) = shard.uncoalesced.pop_front() {
+                if let Some(old_flight) = weak_flight.upgrade()
+                    && !old_flight.is_coalesced()
+                    && shard
+                        .entries
+                        .get(&old_key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &old_flight))
+                {
+                    shard.entries.remove(&old_key);
+                    break;
+                }
+            }
+            if shard.entries.len() >= shard.capacity {
+                return FlightPermit::Bypass;
+            }
+        }
+
+        // Bound stale weak pointers if many entries finished cleanly before capacity was hit.
+        while shard.uncoalesced.len() >= shard.capacity.saturating_mul(2).max(2) {
+            let prune = shard
+                .uncoalesced
+                .front()
+                .is_some_and(|(_, weak)| weak.upgrade().is_none_or(|flight| flight.is_coalesced()));
+            if prune {
+                shard.uncoalesced.pop_front();
+            } else {
+                break;
+            }
         }
 
         let flight = Arc::new(Flight::default());
-        entries.insert(key.clone(), flight.clone());
+        shard
+            .uncoalesced
+            .push_back((key.clone(), Arc::downgrade(&flight)));
+        shard.entries.insert(key.clone(), flight.clone());
         FlightPermit::Leader(FlightGuard {
             key: Some(key),
             flight,
@@ -383,12 +456,16 @@ where
     K: Hash + Eq,
 {
     fn remove(&self, key: &K, flight: &Arc<Flight>) {
-        let mut entries = mutex_lock(&self.entries);
-        if entries
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut shard = mutex_lock(self.shard_for(key));
+        if shard
+            .entries
             .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, flight))
         {
-            entries.remove(key);
+            shard.entries.remove(key);
         }
     }
 }
@@ -441,6 +518,7 @@ where
 struct Flight {
     state: Mutex<FlightState>,
     notify: Notify,
+    coalesced: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +534,15 @@ struct FlightState {
 }
 
 impl Flight {
+    fn mark_coalesced(&self) {
+        self.coalesced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_coalesced(&self) -> bool {
+        self.coalesced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn wait(&self) -> FlightOutcome {
         loop {
             let notified = self.notify.notified();
@@ -1506,6 +1593,41 @@ mod tests {
 
         drop(first);
         assert!(matches!(in_flight.enter("b"), FlightPermit::Leader(_)));
+    }
+
+    #[test]
+    fn random_unfollowed_misses_do_not_disable_hot_key_coalescing() {
+        let in_flight = Arc::new(InFlight::new(64));
+        // Hold 128 unique random unfollowed flights open (exceeding max_entries = 64).
+        let mut singleton_guards = Vec::with_capacity(128);
+        for idx in 0..128 {
+            let FlightPermit::Leader(guard) = in_flight.enter(format!("random-{idx}")) else {
+                panic!("unfollowed singleton entries should evict oldest uncoalesced entry");
+            };
+            singleton_guards.push(guard);
+        }
+
+        // A hot key arriving under random-miss pressure still leads and coalesces followers,
+        // and once coalesced it is protected from eviction by subsequent random probes.
+        let FlightPermit::Leader(hot_leader) = in_flight.enter("hot-key".to_owned()) else {
+            panic!("hot key must still acquire leader permit");
+        };
+        assert!(matches!(
+            in_flight.enter("hot-key".to_owned()),
+            FlightPermit::Follower(_)
+        ));
+        for idx in 128..256 {
+            let _ = in_flight.enter(format!("random-{idx}"));
+        }
+        assert!(
+            matches!(
+                in_flight.enter("hot-key".to_owned()),
+                FlightPermit::Follower(_)
+            ),
+            "coalesced hot key must not be evicted by unfollowed random probes"
+        );
+        drop(hot_leader);
+        drop(singleton_guards);
     }
 
     #[test]

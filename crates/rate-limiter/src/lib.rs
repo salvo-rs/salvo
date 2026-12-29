@@ -89,7 +89,8 @@
 //!
 //! # HTTP Status
 //!
-//! When the limit is exceeded, returns `429 Too Many Requests`.
+//! When the limit is exceeded, returns `429 Too Many Requests` with a standard
+//! `Retry-After` delay-seconds header.
 //!
 //! Read more: <https://salvo.rs>
 #![doc(html_favicon_url = "https://salvo.rs/favicon-32x32.png")]
@@ -558,6 +559,12 @@ where
         let guard = state.guard;
         let verified = state.allowed;
 
+        let reset = if self.add_headers || !verified {
+            Some(guard.reset(&quota).await)
+        } else {
+            None
+        };
+
         if self.add_headers {
             res.headers_mut().insert(
                 "X-RateLimit-Limit",
@@ -567,12 +574,15 @@ where
                 "X-RateLimit-Remaining",
                 HeaderValue::from(guard.remaining(&quota).await as u64),
             );
-            res.headers_mut().insert(
-                "X-RateLimit-Reset",
-                HeaderValue::from(guard.reset(&quota).await),
-            );
+            res.headers_mut()
+                .insert("X-RateLimit-Reset", HeaderValue::from(reset.unwrap_or(0)));
         }
         if !verified {
+            let now = jiff::Timestamp::now().as_second();
+            let retry_after = reset.unwrap_or(now).saturating_sub(now).max(1) as u64;
+            res.headers_mut()
+                .entry(salvo_core::http::header::RETRY_AFTER)
+                .or_insert_with(|| HeaderValue::from(retry_after));
             res.status_code(StatusCode::TOO_MANY_REQUESTS);
             ctrl.skip_rest();
         }
@@ -656,6 +666,12 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(response.status_code, Some(StatusCode::TOO_MANY_REQUESTS));
+        let retry_after: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 1);
 
         tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
 
@@ -736,6 +752,12 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(response.status_code, Some(StatusCode::TOO_MANY_REQUESTS));
+        let retry_after: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 1);
 
         tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
 

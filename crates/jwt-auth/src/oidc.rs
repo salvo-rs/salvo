@@ -54,6 +54,7 @@ const OIDC_DISCOVERY_MAX_AGE: Duration = Duration::from_secs(3600);
 // Freshness is independent from refresh admission. Sequential unknown kids and
 // responses requiring per-use validation must not amplify provider traffic.
 const OIDC_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
+const OIDC_NEGATIVE_KID_MAX_TTL: Duration = Duration::from_secs(60);
 
 fn default_http_client() -> Result<HyperClient, JwtAuthError> {
     let https = HttpsConnectorBuilder::new()
@@ -132,6 +133,10 @@ impl JwtAuthDecoder for OidcDecoder {
         let decoding_key = self.get_kid_retry(kid).await?;
         let decoded = decoding_key.decode(token)?;
         Ok(decoded)
+    }
+
+    fn is_transient_error(error: &Self::Error) -> bool {
+        error.is_transient_upstream_error()
     }
 }
 
@@ -409,7 +414,14 @@ impl OidcDecoder {
                 let mut write = self.cache.write().await;
                 self.cache_state.set_response_age(fetch.initial_age);
                 self.cache_state.set_is_error(false);
-                Ok(write.update_fetch(fetch))
+                let action = write.update_fetch(fetch);
+                if matches!(
+                    action,
+                    UpdateAction::JwksUpdate | UpdateAction::JwksAndCacheUpdate(_)
+                ) {
+                    self.cache_state.clear_negative_kids();
+                }
+                Ok(action)
             }
             Err(e) => {
                 self.cache_state.set_is_error(true);
@@ -467,6 +479,12 @@ impl OidcDecoder {
             Ok(Some(key)) => Ok(key),
             lookup => {
                 let is_miss = matches!(lookup, Ok(None));
+                if is_miss
+                    && !self.revalidation_interval.is_zero()
+                    && self.cache_state.is_negative_kid(kid, Instant::now())
+                {
+                    return Err(JwtAuthError::CacheError);
+                }
                 // The initiating lookup owns this refresh, so it can use a validated
                 // transient key even if the response switches to no-cache/no-store.
                 match self.revalidate_for_use(kid, is_miss).await {
@@ -529,19 +547,38 @@ impl OidcDecoder {
         // A zero fresh lifetime still permits the initiating request to use the
         // response it just revalidated (the request sent Cache-Control:no-cache).
         // Other requests must continue to obey the zero cache reuse window.
+        let effective_max_age = fetch.cache_policy.unwrap_or(cache.cache_policy).max_age;
+        let initial_age = fetch.initial_age;
         let per_use = fetch.restrictions.revalidate
             || fetch.restrictions.no_store
-            || fetch.cache_policy.unwrap_or(cache.cache_policy).max_age.is_zero();
+            || effective_max_age.is_zero();
         let key = per_use.then(|| cache.transient_key(&fetch.jwks, kid)).flatten();
-        self.cache_state.set_response_age(fetch.initial_age);
+        self.cache_state.set_response_age(initial_age);
         self.cache_state.set_is_error(false);
-        cache.update_fetch(fetch);
+        let action = cache.update_fetch(fetch);
+        if matches!(
+            action,
+            UpdateAction::JwksUpdate | UpdateAction::JwksAndCacheUpdate(_)
+        ) {
+            self.cache_state.clear_negative_kids();
+        }
         drop(cache);
         if per_use {
             key.ok_or(JwtAuthError::CacheError)
         } else {
             // A cacheable response must still satisfy its corrected age window.
-            self.get_kid(kid).await?.ok_or(JwtAuthError::CacheError)
+            if let Some(key) = self.get_kid(kid).await? {
+                Ok(key)
+            } else {
+                if !self.revalidation_interval.is_zero() {
+                    let neg_ttl = effective_max_age
+                        .saturating_sub(initial_age)
+                        .min(OIDC_NEGATIVE_KID_MAX_TTL);
+                    self.cache_state
+                        .record_negative_kid(kid, neg_ttl, Instant::now());
+                }
+                Err(JwtAuthError::CacheError)
+            }
         }
     }
 
@@ -1615,6 +1652,128 @@ mod tests {
             decoder.get_kid_retry("valid").await.is_ok(),
             "unknown-kid probes must not starve expired-cache revalidation"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn negative_kid_lru_absorbs_repeated_forged_kids_and_returns_503_on_upstream_outage() {
+        use salvo_core::test::TestClient;
+        use salvo_core::{Router, Service, handler};
+
+        use crate::JwtAuth;
+
+        let _ = crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = json!({"issuer":issuer,"jwks_uri":format!("{issuer}/jwks")}).to_string();
+        let keys = Arc::new(std::sync::RwLock::new(
+            json!({"keys":[{"kty":"oct","kid":"v1","alg":"HS256","k":"c2VjcmV0"}]}).to_string(),
+        ));
+        let fail_upstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let jwks_hits = Arc::new(AtomicUsize::new(0));
+        let (srv_keys, srv_fail, srv_hits) = (
+            Arc::clone(&keys),
+            Arc::clone(&fail_upstream),
+            Arc::clone(&jwks_hits),
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (discovery, keys, fail_upstream, jwks_hits) = (
+                    discovery.clone(),
+                    Arc::clone(&srv_keys),
+                    Arc::clone(&srv_fail),
+                    Arc::clone(&srv_hits),
+                );
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: salvo_core::hyper::Request<_>| {
+                        let is_jwks = req.uri().path() == "/jwks";
+                        let status = if is_jwks && fail_upstream.load(Ordering::SeqCst) {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        };
+                        let body = if is_jwks {
+                            jwks_hits.fetch_add(1, Ordering::SeqCst);
+                            keys.read().unwrap().clone()
+                        } else {
+                            discovery.clone()
+                        };
+                        async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(CACHE_CONTROL, "max-age=60, must-revalidate")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let decoder = OidcDecoder::builder(&issuer)
+            .audience("test-client")
+            .allow_symmetric_jwks(true)
+            .http_client(test_http_client())
+            .build()
+            .await
+            .unwrap()
+            .revalidation_interval(Duration::from_millis(80));
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+        // First probe with forged kid triggers one miss refresh and populates negative cache.
+        assert!(decoder.get_kid_retry("forged-kid").await.is_err());
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 2);
+
+        // Wait past the miss cooldown: repeated forged-kid probes hit the negative LRU cache
+        // without re-querying JWKS or locking out the miss revalidation window.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..10 {
+            assert!(decoder.get_kid_retry("forged-kid").await.is_err());
+        }
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 2);
+
+        // Real key rotation to "v2" succeeds immediately on first try because the miss window stayed open.
+        *keys.write().unwrap() =
+            json!({"keys":[{"kty":"oct","kid":"v2","alg":"HS256","k":"c2VjcmV0"}]}).to_string();
+        assert!(decoder.get_kid_retry("v2").await.is_ok());
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 3);
+
+        // When the cache expires and the OIDC JWKS endpoint returns 503, JwtAuth (!force_passed)
+        // returns 503 Service Unavailable without a Bearer invalid_token challenge.
+        #[handler]
+        async fn protected() -> &'static str {
+            "ok"
+        }
+        let mut header = jsonwebtoken::Header::new(Algorithm::HS256);
+        header.kid = Some("v2".into());
+        let valid_token = jsonwebtoken::encode(
+            &header,
+            &json!({"iss":issuer,"aud":"test-client","exp":current_time()+3600}),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap(),
+        )
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        fail_upstream.store(true, Ordering::SeqCst);
+        decoder
+            .cache_state
+            .set_response_age(Duration::from_secs(120));
+
+        let auth: JwtAuth<serde_json::Value, _> = JwtAuth::new(decoder);
+        let service = Service::new(Router::new().hoop(auth).get(protected));
+        let res = TestClient::get("http://localhost/")
+            .add_header("authorization", format!("Bearer {valid_token}"), true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!res.headers().contains_key("www-authenticate"));
+
         server.abort();
     }
 }

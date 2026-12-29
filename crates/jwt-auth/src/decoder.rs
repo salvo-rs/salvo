@@ -39,6 +39,14 @@ pub trait JwtAuthDecoder {
     ) -> impl Future<Output = Result<TokenData<C>, Self::Error>> + Send
     where
         C: for<'de> Deserialize<'de> + Clone;
+
+    /// Returns `true` when `error` indicates a transient upstream validation failure
+    /// (such as an OIDC discovery/JWKS timeout or 5xx response) rather than an
+    /// invalid client credential, allowing [`JwtAuth`](crate::JwtAuth) to respond
+    /// with `503 Service Unavailable` instead of `401 Unauthorized`.
+    fn is_transient_error(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// A decoder that uses a constant key for JWT token validation.

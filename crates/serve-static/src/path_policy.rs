@@ -17,7 +17,11 @@ pub enum SymlinkPolicy {
 
 #[derive(Debug)]
 pub(crate) enum Resolution {
-    Found { path: PathBuf, metadata: Metadata },
+    Found {
+        path: PathBuf,
+        canonical_parent: Option<PathBuf>,
+        metadata: Metadata,
+    },
     Missing,
     Rejected,
 }
@@ -48,6 +52,7 @@ pub(crate) fn valid_fs_component(part: &str) -> bool {
 }
 
 /// Counts both visible listing entries and internal link-target name lookups.
+#[derive(Clone, Copy)]
 pub(crate) struct EntryBudget {
     remaining: usize,
     exceeded: bool,
@@ -83,6 +88,18 @@ pub(crate) async fn resolve(
     strict: bool,
     symlinks: SymlinkPolicy,
 ) -> Resolution {
+    resolve_from_dir(root, root, relative, strict, symlinks).await
+}
+
+/// Resolves a relative path starting from an already validated canonical directory
+/// (`start_dir`) beneath `root`.
+pub(crate) async fn resolve_from_dir(
+    root: &Path,
+    start_dir: &Path,
+    relative: &Path,
+    strict: bool,
+    symlinks: SymlinkPolicy,
+) -> Resolution {
     // Validate the entire path before any lookup, including components after an
     // otherwise missing entry. Joining rooted paths would discard the root.
     let mut components = Vec::new();
@@ -101,24 +118,45 @@ pub(crate) async fn resolve(
                         return Resolution::Rejected;
                     }
                 }
-                components.push(name);
+                components.push(name.to_os_string());
             }
             Component::CurDir => {}
             _ => return Resolution::Rejected,
         }
     }
 
-    let mut current = root.to_path_buf();
-    for name in components {
+    let root = root.to_path_buf();
+    let start_dir = start_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        resolve_components_sync(&root, start_dir, &components, strict, symlinks)
+    })
+    .await
+    .unwrap_or(Resolution::Missing)
+}
+
+fn resolve_components_sync(
+    root: &Path,
+    mut current: PathBuf,
+    components: &[std::ffi::OsString],
+    strict: bool,
+    symlinks: SymlinkPolicy,
+) -> Resolution {
+    let mut canonical_parent = None;
+    let last_idx = components.len().saturating_sub(1);
+    for (idx, name) in components.iter().enumerate() {
+        if idx == last_idx {
+            canonical_parent = Some(current.clone());
+        }
+        let name = name.as_os_str();
         let candidate = current.join(name);
-        let Ok(metadata) = tokio::fs::symlink_metadata(&candidate).await else {
+        let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
             return Resolution::Missing;
         };
         // POSIX realpath can retain the caller's spelling on case-insensitive
         // mounts (including NTFS through WSL). Verify the directory entry itself.
         // In relaxed mode recover its real spelling for resource authorization.
         #[cfg(not(windows))]
-        let candidate = match actual_entry_name(&current, name, &metadata, strict, None).await {
+        let candidate = match actual_entry_name_sync(&current, name, &metadata, strict, None) {
             Ok(Some(actual)) => current.join(actual),
             Ok(None) => return Resolution::Rejected,
             Err(_) => return Resolution::Missing,
@@ -134,14 +172,14 @@ pub(crate) async fn resolve(
         if strict && is_symlink {
             // A link's canonical filename belongs to its target. Check the
             // directory entry instead so strict mode validates the link name.
-            match has_exact_entry(&current, name, None).await {
+            match has_exact_entry_sync(&current, name, None) {
                 Ok(true) => {}
                 Ok(false) => return Resolution::Rejected,
                 Err(_) => return Resolution::Missing,
             }
         }
 
-        let Ok(canonical) = tokio::fs::canonicalize(&candidate).await else {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
             return Resolution::Missing;
         };
         if !canonical.starts_with(root) {
@@ -153,7 +191,7 @@ pub(crate) async fn resolve(
         }
         #[cfg(not(windows))]
         let canonical = if is_symlink {
-            match canonical_target_spelling(root, &canonical, None).await {
+            match canonical_target_spelling_sync(root, &canonical, None) {
                 Ok(Some(path)) => path,
                 Ok(None) => return Resolution::Rejected,
                 Err(_) => return Resolution::Missing,
@@ -166,9 +204,10 @@ pub(crate) async fn resolve(
 
     // This also handles an empty relative path: the configured root is the
     // mount itself and may have been explicitly configured through a link.
-    match tokio::fs::metadata(&current).await {
+    match std::fs::metadata(&current) {
         Ok(metadata) => Resolution::Found {
             path: current,
+            canonical_parent,
             metadata,
         },
         Err(_) => Resolution::Missing,
@@ -209,40 +248,56 @@ pub(crate) async fn resolve_entry(
     if !metadata.file_type().is_symlink() {
         return Resolution::Found {
             path: candidate,
+            canonical_parent: None,
             metadata,
         };
     }
     if symlinks == SymlinkPolicy::Deny {
         return Resolution::Rejected;
     }
-    let Ok(canonical) = tokio::fs::canonicalize(candidate).await else {
+    let root = root.to_path_buf();
+    let local_budget = *budget;
+    let Ok((resolution, updated_budget)) = tokio::task::spawn_blocking(move || {
+        #[cfg(not(windows))]
+        let mut local_budget = local_budget;
+        let Ok(canonical) = std::fs::canonicalize(candidate) else {
+            return (Resolution::Missing, local_budget);
+        };
+        if !canonical.starts_with(&root) {
+            return (Resolution::Rejected, local_budget);
+        }
+        #[cfg(not(windows))]
+        let canonical =
+            match canonical_target_spelling_sync(&root, &canonical, Some(&mut local_budget)) {
+                Ok(Some(path)) => path,
+                Ok(None) => return (Resolution::Rejected, local_budget),
+                Err(_) => return (Resolution::Missing, local_budget),
+            };
+        let resolution = match std::fs::metadata(&canonical) {
+            Ok(metadata) => Resolution::Found {
+                path: canonical,
+                canonical_parent: None,
+                metadata,
+            },
+            Err(_) => Resolution::Missing,
+        };
+        (resolution, local_budget)
+    })
+    .await
+    else {
         return Resolution::Missing;
     };
-    if !canonical.starts_with(root) {
-        return Resolution::Rejected;
-    }
-    #[cfg(not(windows))]
-    let canonical = match canonical_target_spelling(root, &canonical, Some(budget)).await {
-        Ok(Some(path)) => path,
-        Ok(None) => return Resolution::Rejected,
-        Err(_) => return Resolution::Missing,
-    };
-    match tokio::fs::metadata(&canonical).await {
-        Ok(metadata) => Resolution::Found {
-            path: canonical,
-            metadata,
-        },
-        Err(_) => Resolution::Missing,
-    }
+    *budget = updated_budget;
+    resolution
 }
 
-async fn has_exact_entry(
+fn has_exact_entry_sync(
     parent: &Path,
     name: &OsStr,
     mut budget: Option<&mut EntryBudget>,
 ) -> std::io::Result<bool> {
-    let mut entries = tokio::fs::read_dir(parent).await?;
-    while let Some(entry) = entries.next_entry().await? {
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
         count_entry(budget.as_deref_mut())?;
         if entry.file_name() == name {
             return Ok(true);
@@ -262,7 +317,7 @@ fn count_entry(budget: Option<&mut EntryBudget>) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-async fn actual_entry_name(
+fn actual_entry_name_sync(
     parent: &Path,
     name: &OsStr,
     metadata: &Metadata,
@@ -270,16 +325,14 @@ async fn actual_entry_name(
     mut budget: Option<&mut EntryBudget>,
 ) -> std::io::Result<Option<OsString>> {
     if strict {
-        return Ok(has_exact_entry(parent, name, budget)
-            .await?
-            .then(|| name.to_os_string()));
+        return Ok(has_exact_entry_sync(parent, name, budget)?.then(|| name.to_os_string()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mut entries = tokio::fs::read_dir(parent).await?;
         let mut candidates = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
             count_entry(budget.as_deref_mut())?;
             let entry_name = entry.file_name();
             if entry_name == name {
@@ -289,14 +342,12 @@ async fn actual_entry_name(
         }
         let mut actual = None;
         for entry_name in candidates {
-            let found = match tokio::fs::symlink_metadata(parent.join(&entry_name)).await {
+            let found = match std::fs::symlink_metadata(parent.join(&entry_name)) {
                 Ok(found) => found,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             if found.dev() == metadata.dev() && found.ino() == metadata.ino() {
-                // Multiple hard-link names do not establish a unique spelling
-                // for an implicit alias. Require the caller to use an exact name.
                 if actual.is_some() {
                     return Ok(None);
                 }
@@ -308,14 +359,12 @@ async fn actual_entry_name(
     #[cfg(not(unix))]
     {
         let _ = metadata;
-        Ok(has_exact_entry(parent, name, budget)
-            .await?
-            .then(|| name.to_os_string()))
+        Ok(has_exact_entry_sync(parent, name, budget)?.then(|| name.to_os_string()))
     }
 }
 
 #[cfg(not(windows))]
-async fn canonical_target_spelling(
+fn canonical_target_spelling_sync(
     root: &Path,
     path: &Path,
     mut budget: Option<&mut EntryBudget>,
@@ -329,12 +378,12 @@ async fn canonical_target_spelling(
             return Ok(None);
         };
         let candidate = current.join(name);
-        let metadata = tokio::fs::symlink_metadata(&candidate).await?;
+        let metadata = std::fs::symlink_metadata(&candidate)?;
         if metadata.file_type().is_symlink() {
             return Ok(None);
         }
         let Some(actual) =
-            actual_entry_name(&current, name, &metadata, false, budget.as_deref_mut()).await?
+            actual_entry_name_sync(&current, name, &metadata, false, budget.as_deref_mut())?
         else {
             return Ok(None);
         };
@@ -431,16 +480,24 @@ mod tests {
         let root = fs::canonicalize(directory.path()).unwrap();
 
         for relative in ["", "."] {
-            let Resolution::Found { path, metadata } =
-                resolve(&root, Path::new(relative), true, SymlinkPolicy::Deny).await
+            let Resolution::Found {
+                path,
+                canonical_parent,
+                metadata,
+            } = resolve(&root, Path::new(relative), true, SymlinkPolicy::Deny).await
             else {
                 panic!("the configured mount should resolve");
             };
             assert_eq!(path, root);
+            assert!(canonical_parent.is_none());
             assert!(metadata.is_dir());
         }
 
-        let Resolution::Found { path, metadata } = resolve(
+        let Resolution::Found {
+            path,
+            canonical_parent,
+            metadata,
+        } = resolve(
             &root,
             Path::new("./subdirectory/Exact.txt"),
             true,
@@ -451,6 +508,7 @@ mod tests {
             panic!("an exactly spelled ordinary file should resolve");
         };
         assert_eq!(path, root.join("subdirectory/Exact.txt"));
+        assert_eq!(canonical_parent, Some(root.join("subdirectory")));
         assert!(metadata.is_file());
         assert_eq!(metadata.len(), 7);
         assert!(matches!(
@@ -500,7 +558,7 @@ mod tests {
             ));
         }
         for relative in ["alias/file.txt", "file-link"] {
-            let Resolution::Found { path, metadata } =
+            let Resolution::Found { path, metadata, .. } =
                 resolve(&root, Path::new(relative), true, SymlinkPolicy::WithinRoot).await
             else {
                 panic!("an exactly spelled link with an internal target should resolve");

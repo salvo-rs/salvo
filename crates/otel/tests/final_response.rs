@@ -8,7 +8,7 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use salvo_core::catcher::Catcher;
 use salvo_core::prelude::*;
-use salvo_core::test::TestClient;
+use salvo_core::test::{ResponseExt, TestClient};
 use salvo_extra::catch_panic::CatchPanic;
 use salvo_extra::timeout::Timeout;
 use salvo_extra::tower_compat::{FlowCtrlService, TowerLayerCompat};
@@ -223,6 +223,103 @@ async fn final_response_status_and_body_reach_metrics_and_tracing() {
     }
     cancellation_and_direct_handler_fallback().await;
     tower_retained_request_cancellation().await;
+    streaming_response_defers_span_and_metrics_until_body_completion().await;
+}
+
+async fn streaming_response_defers_span_and_metrics_until_body_completion() {
+    #[handler]
+    async fn streamed(res: &mut Response) {
+        res.headers_mut()
+            .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+        let (mut tx, body) = salvo_core::http::body::ResBody::channel();
+        res.body(body);
+        tokio::spawn(async move {
+            let _ = tx.send_data("hello ").await;
+            let _ = tx.send_data("stream").await;
+        });
+    }
+
+    let metrics = InMemoryMetricExporter::default();
+    let meter = SdkMeterProvider::builder()
+        .with_periodic_exporter(metrics.clone())
+        .build();
+    global::set_meter_provider(meter.clone());
+    let spans = InMemorySpanExporter::default();
+    let tracer = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+
+    let service = Service::new(
+        Router::with_path("stream")
+            .hoop(Metrics::new().with_server_attributes(true))
+            .hoop(Tracing::new(tracer.tracer("stream")))
+            .get(streamed),
+    );
+
+    let mut res = TestClient::get("http://127.0.0.1:8698/stream")
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+
+    // Before the response stream is consumed, the request remains active and the span stays open.
+    meter.force_flush().unwrap();
+    tracer.force_flush().unwrap();
+    assert_eq!(active_requests(&metrics), 1);
+    assert!(spans.get_finished_spans().unwrap().is_empty());
+    metrics.reset();
+
+    // Consuming the stream finishes body observation and exports yielded byte counts + server
+    // attributes.
+    let payload = res.take_string().await.unwrap();
+    assert_eq!(payload, "hello stream");
+
+    meter.force_flush().unwrap();
+    tracer.force_flush().unwrap();
+    assert_eq!(active_requests(&metrics), 0);
+
+    let finished_spans = spans.get_finished_spans().unwrap();
+    assert_eq!(finished_spans.len(), 1);
+    let span = &finished_spans[0];
+    assert_eq!(
+        attr(span.attributes.iter(), "http.response.status_code"),
+        Some("200".into())
+    );
+    assert_eq!(
+        attr(span.attributes.iter(), "http.response.body.size"),
+        Some("12".into())
+    );
+    assert_eq!(
+        attr(span.attributes.iter(), "server.address"),
+        Some("127.0.0.1".into())
+    );
+    assert_eq!(
+        attr(span.attributes.iter(), "server.port"),
+        Some("8698".into())
+    );
+
+    let mut body_sum = None;
+    let mut saw_server_attrs = false;
+    for resource in metrics.get_finished_metrics().unwrap() {
+        for scope in resource.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() == "http.server.response.body.size"
+                    && let AggregatedMetrics::U64(MetricData::Histogram(histogram)) = metric.data()
+                {
+                    for point in histogram.data_points() {
+                        body_sum = Some(point.sum());
+                        saw_server_attrs = attr(point.attributes(), "server.address")
+                            == Some("127.0.0.1".into())
+                            && attr(point.attributes(), "server.port") == Some("8698".into());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(body_sum, Some(12));
+    assert!(saw_server_attrs);
+
+    meter.shutdown().unwrap();
+    tracer.shutdown().unwrap();
 }
 
 type RetainedRequest =
