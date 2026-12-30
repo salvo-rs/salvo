@@ -99,6 +99,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 assert-json-diff = { workspace = true }
+criterion = { workspace = true }
 salvo_core = { workspace = true, default-features = false, features = [
     "cookie",
     "test",
@@ -117,3 +118,7 @@ compact_str = { workspace = true, features = ["serde"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "openapi_merge"
+harness = false
