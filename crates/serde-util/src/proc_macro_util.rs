@@ -10,8 +10,8 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    Attribute, Block, FnArg, GenericParam, Generics, Item, Lifetime, Pat, PatType, Receiver,
-    Signature, Token, Type, TypePath, Visibility, WhereClause, WherePredicate,
+    Attribute, Block, FnArg, GenericParam, Generics, Lifetime, Pat, PatType, Receiver, Signature,
+    Token, Type, TypePath, Visibility, WhereClause, WherePredicate,
 };
 
 /// Generate the runtime Handler implementation. The callback receives each
@@ -443,105 +443,19 @@ pub fn extract_arg_name(pat: &Pat) -> Option<String> {
     }
 }
 
-/// Wrap generated handler `impl` blocks in an anonymous `const` scope when a
-/// parameter or local binding reuses the handler function's identifier.
+/// Shadow the handler constructor in the value namespace only. A function
+/// can be shadowed by a binding, even one introduced by a nested macro.
+/// The anonymous constant keeps the shadow local to the generated impls.
 #[must_use]
-pub fn binding_scope(sig: &Signature, body: &Block, implementations: TokenStream) -> TokenStream {
-    struct Bindings<'a> {
-        name: &'a Ident,
-        found: bool,
-    }
-    impl Bindings<'_> {
-        fn matches(&self, ident: &Ident) -> bool {
-            ident.unraw() == self.name.unraw()
-        }
-
-        fn imported_name(&self, tree: &syn::UseTree, parent: Option<&Ident>) -> bool {
-            match tree {
-                syn::UseTree::Name(item) if item.ident == "self" => {
-                    parent.is_some_and(|ident| self.matches(ident))
-                }
-                syn::UseTree::Name(item) => self.matches(&item.ident),
-                syn::UseTree::Rename(item) => self.matches(&item.rename),
-                syn::UseTree::Path(item) => self.imported_name(&item.tree, Some(&item.ident)),
-                syn::UseTree::Group(item) => item
-                    .items
-                    .iter()
-                    .any(|tree| self.imported_name(tree, parent)),
-                syn::UseTree::Glob(_) => true,
-            }
-        }
-
-        fn declares_local_name(&self, item: &Item) -> bool {
-            match item {
-                Item::Fn(item) => self.matches(&item.sig.ident),
-                Item::Const(item) => self.matches(&item.ident),
-                Item::Static(item) => self.matches(&item.ident),
-                Item::Struct(item) if !matches!(item.fields, syn::Fields::Named(_)) => {
-                    self.matches(&item.ident)
-                }
-                Item::Use(item) => self.imported_name(&item.tree, None),
-                Item::ForeignMod(item) => item.items.iter().any(|item| match item {
-                    syn::ForeignItem::Fn(item) => self.matches(&item.sig.ident),
-                    syn::ForeignItem::Static(item) => self.matches(&item.ident),
-                    _ => false,
-                }),
-                _ => false,
-            }
-        }
-    }
-    impl<'ast> Visit<'ast> for Bindings<'_> {
-        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-            self.found |= self.matches(&pattern.ident);
-            syn::visit::visit_pat_ident(self, pattern);
-        }
-
-        fn visit_block(&mut self, block: &'ast Block) {
-            if block
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt, syn::Stmt::Item(item) if self.declares_local_name(item)))
-            {
-                return;
-            }
-            syn::visit::visit_block(self, block);
-        }
-
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {}
-
-        fn visit_item_foreign_mod(&mut self, _: &'ast syn::ItemForeignMod) {}
-
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            if item.default.is_some() {
-                syn::visit::visit_trait_item_fn(self, item);
-            }
-        }
-
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if item
-                .sig
-                .generics
-                .const_params()
-                .any(|param| self.matches(&param.ident))
-            {
-                return;
-            }
-            syn::visit::visit_item_fn(self, item);
-        }
-    }
-
+pub fn binding_scope(sig: &Signature, _body: &Block, implementations: TokenStream) -> TokenStream {
     let name = &sig.ident;
-    let mut bindings = Bindings { name, found: false };
-    bindings.visit_signature(sig);
-    bindings.visit_block(body);
-    if !bindings.found {
-        return implementations;
+    quote! {
+        const _: () = {
+            #[allow(dead_code, non_snake_case)]
+            fn #name() {}
+            #implementations
+        };
     }
-    quote! { const _: () = {
-        #[allow(dead_code, non_snake_case)]
-        fn #name() {}
-        #implementations
-    }; }
 }
 
 /// Partitioned generics for turning a standalone (possibly generic) `fn` into a

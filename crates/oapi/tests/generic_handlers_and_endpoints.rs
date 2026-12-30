@@ -18,6 +18,7 @@ struct ItemDto {
 
 #[handler]
 async fn repeat_handler<const N: usize>() -> String {
+    let _: Self = Self::new();
     "x".repeat(N)
 }
 
@@ -26,6 +27,7 @@ async fn echo_endpoint<T>(body: JsonBody<T>) -> Result<Json<T>, StatusError>
 where
     T: for<'de> Deserialize<'de> + Serialize + ToSchema + ComposeSchema + Send + Sync + 'static,
 {
+    let _: Self = Self::new();
     Ok(Json(body.into_inner()))
 }
 

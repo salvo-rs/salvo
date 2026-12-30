@@ -39,13 +39,12 @@ use shared::*;
 /// A return value that implements Salvo's writer traits is written to the
 /// response automatically.
 ///
-/// Parameters and local bindings may reuse the function's name. In functions
-/// with such bindings, use `Self` or a qualified path to refer to the generated
-/// handler value or match its constructor. The name check examines parsed Rust
-/// patterns before nested macros expand. Blocks with a same-named or glob import
-/// retain their existing name resolution. If this prevents a local binding,
-/// use an explicit import with a different name or move the import outside the
-/// handler function.
+/// Parameters and local variables can reuse the function's name, including
+/// bindings introduced by nested macros. Inside the function, the bare name
+/// no longer refers to the generated handler value. For a non-generic function
+/// named `list`, use `Self` or a qualified path such as `self::list` (at module
+/// scope) to construct or match the handler. For a generic handler, construct
+/// the current specialization with `Self::new()`.
 ///
 /// On an `impl` block, the method named `handle` is used as the implementation
 /// of `Handler` for the implementing type.
@@ -206,25 +205,29 @@ mod tests {
                 #[allow(non_camel_case_types)]
                 #[derive(Debug)]
                 struct hello;
-                impl hello {
-                    async fn hello(req: &mut Request,depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
-                        {
-                            res.render_plain_text("Hello World");
+                const _: () = {
+                    #[allow(dead_code, non_snake_case)]
+                    fn hello() {}
+                    impl hello {
+                        async fn hello(req: &mut Request,depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
+                            {
+                                res.render_plain_text("Hello World");
+                            }
                         }
                     }
-                }
-                #[::salvo::async_trait]
-                impl ::salvo::Handler for hello {
-                    async fn handle(
-                        &self,
-                        __macro_gen_req: &mut ::salvo::Request,
-                        __macro_gen_depot: &mut ::salvo::Depot,
-                        __macro_gen_res: &mut ::salvo::Response,
-                        __macro_gen_ctrl: &mut ::salvo::FlowCtrl
-                    ) {
-                        Self::hello(__macro_gen_req, __macro_gen_depot, __macro_gen_res, __macro_gen_ctrl).await
+                    #[::salvo::async_trait]
+                    impl ::salvo::Handler for hello {
+                        async fn handle(
+                            &self,
+                            __macro_gen_req: &mut ::salvo::Request,
+                            __macro_gen_depot: &mut ::salvo::Depot,
+                            __macro_gen_res: &mut ::salvo::Response,
+                            __macro_gen_ctrl: &mut ::salvo::FlowCtrl
+                        ) {
+                            Self::hello(__macro_gen_req, __macro_gen_depot, __macro_gen_res, __macro_gen_ctrl).await
+                        }
                     }
-                }
+                };
             }
             .to_string()
         );
@@ -245,24 +248,28 @@ mod tests {
                 #[allow(non_camel_case_types)]
                 #[derive(Debug)]
                 struct hello;
-                impl hello {
-                    async fn hello(req: &mut Request, depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl
-                    ) -> Result<(), Error> {
-                        {Ok(())}
+                const _: () = {
+                    #[allow(dead_code, non_snake_case)]
+                    fn hello() {}
+                    impl hello {
+                        async fn hello(req: &mut Request, depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl
+                        ) -> Result<(), Error> {
+                            {Ok(())}
+                        }
                     }
-                }
-                #[::salvo::async_trait]
-                impl ::salvo::Handler for hello {
-                    async fn handle(
-                        &self,
-                        __macro_gen_req: &mut ::salvo::Request,
-                        __macro_gen_depot: &mut ::salvo::Depot,
-                        __macro_gen_res: &mut ::salvo::Response,
-                        __macro_gen_ctrl: &mut ::salvo::FlowCtrl
-                    ) {
-                        ::salvo::Writer::write(Self::hello(__macro_gen_req, __macro_gen_depot, __macro_gen_res, __macro_gen_ctrl).await, __macro_gen_req, __macro_gen_depot, __macro_gen_res).await;
+                    #[::salvo::async_trait]
+                    impl ::salvo::Handler for hello {
+                        async fn handle(
+                            &self,
+                            __macro_gen_req: &mut ::salvo::Request,
+                            __macro_gen_depot: &mut ::salvo::Depot,
+                            __macro_gen_res: &mut ::salvo::Response,
+                            __macro_gen_ctrl: &mut ::salvo::FlowCtrl
+                        ) {
+                            ::salvo::Writer::write(Self::hello(__macro_gen_req, __macro_gen_depot, __macro_gen_res, __macro_gen_ctrl).await, __macro_gen_req, __macro_gen_depot, __macro_gen_res).await;
+                        }
                     }
-                }
+                };
             }
             .to_string()
         );
