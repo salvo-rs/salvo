@@ -1,6 +1,7 @@
 //! Conditional requests must reach the origin handler, even with a warm cache.
 
 #![cfg(feature = "moka-store")]
+#![allow(missing_docs, clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,5 +1,6 @@
 //! Cache directives remain authoritative alongside opaque or quoted extensions.
 #![cfg(feature = "moka-store")]
+#![allow(missing_docs, clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -88,6 +88,11 @@
 //!   including the order of repeated values. An inner handler may append to an existing header or
 //!   rewrite it with the same value. Set per-request headers after the cache returns when possible
 //!   to avoid unnecessary misses.
+//! - Responses that enter [`Cache`] with a pre-populated body, an explicit status code, or pending
+//!   cookie-jar changes bypass lookup, storage, and miss coalescing so outer per-request state is
+//!   neither overwritten by a cached entry nor shared across requests. Apply per-request body
+//!   framing, status overrides, or cookie mutations after [`Cache`] returns (or inside the cached
+//!   handler when shared) if the response should remain cacheable.
 //! - This is application response memoization, not a complete HTTP intermediary cache: retention is
 //!   configured by the store, and entries do not implement Age or conditional revalidation.
 //!   Requests with `no-cache`, `no-store`, `max-age`, or `min-fresh` bypass both lookup and
@@ -701,6 +706,8 @@ impl CachedEntry {
 /// # Example
 ///
 /// ```
+/// # #[cfg(feature = "moka-store")]
+/// # {
 /// use std::time::Duration;
 ///
 /// use salvo_cache::{Cache, MokaStore, RequestIssuer};
@@ -713,6 +720,8 @@ impl CachedEntry {
 ///     RequestIssuer::default(),
 /// );
 /// let router = Router::new().hoop(cache);
+/// # let _ = router;
+/// # }
 /// ```
 #[non_exhaustive]
 pub struct Cache<S, I>
@@ -908,6 +917,10 @@ fn request_has_private_cache_headers(req: &Request) -> bool {
     req.headers().contains_key(AUTHORIZATION) || req.headers().contains_key(COOKIE)
 }
 
+fn response_has_prepopulated_state(res: &Response) -> bool {
+    !res.body.is_none() || res.status_code.is_some() || res.has_cookie_changes()
+}
+
 fn request_disallows_reuse(req: &Request) -> bool {
     ["no-cache", "no-store", "max-age", "min-fresh"]
         .into_iter()
@@ -996,6 +1009,7 @@ where
         ctrl: &mut FlowCtrl,
     ) {
         if self.skipper.skipped(req, depot)
+            || response_has_prepopulated_state(res)
             || request_disallows_reuse(req)
             // Range is not part of the default key, and hits do not apply ranges.
             || req.headers().contains_key(RANGE)
@@ -1090,28 +1104,38 @@ fn respond_from_cache(res: &mut Response, cache: CachedEntry) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Arc;
+    use std::borrow::Borrow;
+    use std::collections::{HashMap, VecDeque};
+    use std::convert::Infallible;
+    use std::hash::Hash;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use bytes::Bytes;
+    #[cfg(feature = "moka-store")]
     use jiff::Timestamp;
     use salvo_core::http::HeaderMap;
+    use salvo_core::http::cookie::Cookie;
     use salvo_core::prelude::*;
     use salvo_core::test::{ResponseExt, TestClient};
+    use tokio::sync::{Barrier, Notify};
 
     use super::*;
 
+    #[cfg(feature = "moka-store")]
     #[handler]
     async fn cached() -> String {
         format!("Hello World, my birth time is {}", Timestamp::now())
     }
 
+    #[cfg(feature = "moka-store")]
     #[derive(Debug)]
     struct SlowCached {
         calls: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "moka-store")]
     #[async_trait]
     impl Handler for SlowCached {
         async fn handle(
@@ -1127,6 +1151,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn test_cache() {
         let cache = Cache::new(
@@ -1162,12 +1187,14 @@ mod tests {
         assert_ne!(content0, content2);
     }
 
+    #[cfg(feature = "moka-store")]
     #[handler]
     async fn server_error(res: &mut Response) {
         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
         res.render(format!("error at {}", Timestamp::now()));
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn test_cache_skips_non_success_status() {
         let cache = Cache::new(
@@ -1194,6 +1221,7 @@ mod tests {
         assert_ne!(content0, content1);
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn test_cache_issuer_none_runs_handler() {
         let cache = Cache::new(
@@ -1599,6 +1627,7 @@ mod tests {
     }
 
     // Tests for Cache
+    #[cfg(feature = "moka-store")]
     #[test]
     fn test_cache_new() {
         let cache = Cache::new(MokaStore::<String>::new(100), RequestIssuer::default());
@@ -1681,6 +1710,7 @@ mod tests {
         drop(singleton_guards);
     }
 
+    #[cfg(feature = "moka-store")]
     #[test]
     fn cache_max_in_flight_can_disable_coalescing() {
         let cache =
@@ -1705,6 +1735,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn cookie_jar_changes_are_not_cached() {
         #[derive(Debug)]
@@ -1756,6 +1787,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn range_requests_bypass_cached_full_responses() {
         #[handler]
@@ -1843,6 +1875,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn authorization_requests_are_not_cached_by_default() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1868,6 +1901,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(feature = "moka-store")]
     #[test]
     fn test_cache_debug() {
         let cache = Cache::new(MokaStore::<String>::new(100), RequestIssuer::default());
@@ -1877,6 +1911,7 @@ mod tests {
         assert!(debug_str.contains("issuer"));
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test]
     async fn test_cache_same_path_same_content() {
         let cache = Cache::new(
@@ -1902,6 +1937,7 @@ mod tests {
         assert_eq!(content1, content2);
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_cache_coalesces_concurrent_misses() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1949,6 +1985,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "moka-store")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_503_followers_do_not_stampede_upstream() {
         #[derive(Debug)]
@@ -2078,5 +2115,705 @@ mod tests {
             statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
             15
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingStoreInner {
+        entries: Mutex<HashMap<String, CachedEntry>>,
+        loads: AtomicUsize,
+        saves: AtomicUsize,
+        second_load: Notify,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct RecordingStore(Arc<RecordingStoreInner>);
+
+    impl RecordingStore {
+        fn loads(&self) -> usize {
+            self.0.loads.load(Ordering::SeqCst)
+        }
+
+        fn saves(&self) -> usize {
+            self.0.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CacheStore for RecordingStore {
+        type Error = Infallible;
+        type Key = String;
+
+        async fn load_entry<Q>(&self, key: &Q) -> Option<CachedEntry>
+        where
+            Self::Key: Borrow<Q>,
+            Q: Hash + Eq + Sync,
+        {
+            if self.0.loads.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.0.second_load.notify_one();
+            }
+            mutex_lock(&self.0.entries).get(key).cloned()
+        }
+
+        async fn save_entry(&self, key: Self::Key, data: CachedEntry) -> Result<(), Self::Error> {
+            self.0.saves.fetch_add(1, Ordering::SeqCst);
+            mutex_lock(&self.0.entries).insert(key, data);
+            Ok(())
+        }
+    }
+
+    #[handler]
+    async fn outer_prepopulate(
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        res.add_header("x-outer", "shared", true).unwrap();
+        if req.headers().contains_key("x-read-cookies") {
+            let _ = req.cookies();
+            let _ = res.cookies();
+        }
+        if let Some(prefix) = req.headers().get("x-pre-body") {
+            res.write_body(prefix.as_bytes().to_vec()).unwrap();
+        }
+        if let Some(code) = req.headers().get("x-pre-status") {
+            let status = StatusCode::from_bytes(code.as_bytes()).unwrap();
+            res.status_code(status);
+        }
+        if let Some(cookie_val) = req.headers().get("x-add-cookie") {
+            res.add_cookie(Cookie::new(
+                "outer_notice",
+                cookie_val.to_str().unwrap().to_owned(),
+            ));
+        }
+        if let Some(cookie_name) = req.headers().get("x-remove-cookie") {
+            res.remove_cookie(cookie_name.to_str().unwrap());
+        }
+        ctrl.call_next(req, depot, res).await;
+    }
+
+    #[derive(Debug)]
+    struct AppendOkHandler {
+        calls: Arc<AtomicUsize>,
+        barrier: Option<Arc<Barrier>>,
+    }
+
+    #[async_trait]
+    impl Handler for AppendOkHandler {
+        async fn handle(
+            &self,
+            _req: &mut Request,
+            _depot: &mut Depot,
+            res: &mut Response,
+            _ctrl: &mut FlowCtrl,
+        ) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            res.write_body("ok").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepopulated_body_sequential_requests_do_not_leak_or_pollute_store() {
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let issuer_calls = Arc::new(AtomicUsize::new(0));
+        let issuer_counter = issuer_calls.clone();
+        let cache = Cache::new(store.clone(), move |req: &mut Request, _depot: &Depot| {
+            issuer_counter.fetch_add(1, Ordering::SeqCst);
+            Some(req.uri().path().to_owned())
+        });
+        let service = Service::new(
+            Router::with_path("item")
+                .hoop(outer_prepopulate)
+                .hoop(cache)
+                .get(AppendOkHandler {
+                    calls: calls.clone(),
+                    barrier: None,
+                }),
+        );
+
+        let mut res_a = TestClient::get("http://localhost/item")
+            .add_header("x-pre-body", "A/", true)
+            .send(&service)
+            .await;
+        assert_eq!(res_a.status_code, Some(StatusCode::OK));
+        assert_eq!(res_a.headers()["x-outer"], "shared");
+        assert_eq!(res_a.take_string().await.unwrap(), "A/ok");
+
+        let mut res_b = TestClient::get("http://localhost/item")
+            .add_header("x-pre-body", "B/", true)
+            .send(&service)
+            .await;
+        assert_eq!(res_b.status_code, Some(StatusCode::OK));
+        assert_eq!(res_b.headers()["x-outer"], "shared");
+        assert_eq!(res_b.take_string().await.unwrap(), "B/ok");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(issuer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.loads(), 0);
+        assert_eq!(store.saves(), 0);
+
+        // A subsequent plain request sees an unpolluted cold store, receives "ok", and caches it.
+        for _ in 0..2 {
+            let mut plain = TestClient::get("http://localhost/item")
+                .send(&service)
+                .await;
+            assert_eq!(plain.status_code, Some(StatusCode::OK));
+            assert_eq!(plain.headers()["x-outer"], "shared");
+            assert_eq!(plain.take_string().await.unwrap(), "ok");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.saves(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepopulated_body_concurrent_requests_do_not_coalesce() {
+        // 1. Two concurrent pre-written requests ("A/" and "B/") must overlap inside the
+        // downstream handler without coalescing and each preserve its own body prefix.
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let router = Arc::new(
+            Router::with_path("item")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                .get(AppendOkHandler {
+                    calls: calls.clone(),
+                    barrier: Some(barrier),
+                }),
+        );
+
+        let router_a = router.clone();
+        let task_a = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/item")
+                .add_header("x-pre-body", "A/", true)
+                .send(router_a)
+                .await;
+            (res.status_code, res.take_string().await.unwrap())
+        });
+        let router_b = router.clone();
+        let task_b = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/item")
+                .add_header("x-pre-body", "B/", true)
+                .send(router_b)
+                .await;
+            (res.status_code, res.take_string().await.unwrap())
+        });
+
+        let ((status_a, body_a), (status_b, body_b)) =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                (task_a.await.unwrap(), task_b.await.unwrap())
+            })
+            .await
+            .expect("concurrent pre-populated requests must not deadlock in singleflight");
+        assert_eq!(status_a, Some(StatusCode::OK));
+        assert_eq!(body_a, "A/ok");
+        assert_eq!(status_b, Some(StatusCode::OK));
+        assert_eq!(body_b, "B/ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.loads(), 0);
+        assert_eq!(store.saves(), 0);
+
+        // 2. Plain leader in-flight + concurrent plain follower + concurrent pre-written "B/":
+        // "B/" bypasses the active flight immediately and gets "B/ok", while the plain follower
+        // still coalesces behind the plain leader and gets "ok".
+        #[derive(Debug)]
+        struct GatedAppendOk {
+            calls: Arc<AtomicUsize>,
+            hold_tag: &'static str,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl Handler for GatedAppendOk {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if req
+                    .headers()
+                    .get("x-hold")
+                    .is_some_and(|v| v.as_bytes() == self.hold_tag.as_bytes())
+                {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                res.write_body("ok").unwrap();
+            }
+        }
+
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = Arc::new(
+            Router::with_path("item")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                .get(GatedAppendOk {
+                    calls: calls.clone(),
+                    hold_tag: "plain-leader",
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+        );
+
+        let leader_router = router.clone();
+        let plain_leader = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/item")
+                .add_header("x-hold", "plain-leader", true)
+                .send(leader_router)
+                .await;
+            res.take_string().await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+
+        let follower_router = router.clone();
+        let plain_follower = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/item")
+                .send(follower_router)
+                .await;
+            res.take_string().await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), store.0.second_load.notified())
+            .await
+            .unwrap();
+
+        let mut prewritten_b = tokio::time::timeout(
+            Duration::from_secs(3),
+            TestClient::get("http://localhost/item")
+                .add_header("x-pre-body", "B/", true)
+                .send(router.clone()),
+        )
+        .await
+        .expect("pre-written request must bypass in-flight leader without waiting");
+        assert_eq!(prewritten_b.take_string().await.unwrap(), "B/ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        release.notify_one();
+        assert_eq!(plain_leader.await.unwrap(), "ok");
+        assert_eq!(plain_follower.await.unwrap(), "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.saves(), 1);
+
+        // 3. Reverse arrival order: pre-written "A/" is held inside the downstream handler first;
+        // a concurrent plain request must not coalesce behind "A/" and must cache "ok" cleanly.
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = Arc::new(
+            Router::with_path("item")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                .get(GatedAppendOk {
+                    calls: calls.clone(),
+                    hold_tag: "prewritten-a",
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+        );
+
+        let a_router = router.clone();
+        let held_a = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/item")
+                .add_header("x-pre-body", "A/", true)
+                .add_header("x-hold", "prewritten-a", true)
+                .send(a_router)
+                .await;
+            res.take_string().await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+
+        let mut concurrent_plain = tokio::time::timeout(
+            Duration::from_secs(3),
+            TestClient::get("http://localhost/item").send(router.clone()),
+        )
+        .await
+        .expect("plain request must not wait on bypassed pre-written request");
+        assert_eq!(concurrent_plain.take_string().await.unwrap(), "ok");
+        assert_eq!(store.saves(), 1);
+
+        release.notify_one();
+        assert_eq!(held_a.await.unwrap(), "A/ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let mut hit = TestClient::get("http://localhost/item").send(router).await;
+        assert_eq!(hit.take_string().await.unwrap(), "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prewarmed_cache_bypasses_prepopulated_body_and_preserves_entry() {
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            Router::with_path("item")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                .get(AppendOkHandler {
+                    calls: calls.clone(),
+                    barrier: None,
+                }),
+        );
+
+        // Warm the cache with a normal request ("ok", 200 OK).
+        for _ in 0..2 {
+            let mut warm = TestClient::get("http://localhost/item")
+                .send(&service)
+                .await;
+            assert_eq!(warm.status_code, Some(StatusCode::OK));
+            assert_eq!(warm.take_string().await.unwrap(), "ok");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.saves(), 1);
+        let loads_after_warm = store.loads();
+
+        // Pre-written body "A/" bypasses the pre-warmed cache and executes downstream.
+        let mut res_a = TestClient::get("http://localhost/item")
+            .add_header("x-pre-body", "A/", true)
+            .send(&service)
+            .await;
+        assert_eq!(res_a.status_code, Some(StatusCode::OK));
+        assert_eq!(res_a.take_string().await.unwrap(), "A/ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.loads(), loads_after_warm);
+        assert_eq!(store.saves(), 1);
+
+        // Even an empty pre-allocated buffer (`ResBody::Once(Bytes::new())`) bypasses cleanly.
+        let mut res_empty_prefix = TestClient::get("http://localhost/item")
+            .add_header("x-pre-body", "", true)
+            .send(&service)
+            .await;
+        assert_eq!(res_empty_prefix.status_code, Some(StatusCode::OK));
+        assert_eq!(res_empty_prefix.take_string().await.unwrap(), "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.loads(), loads_after_warm);
+        assert_eq!(store.saves(), 1);
+
+        // Normal requests still hit the intact pre-warmed "ok" entry.
+        let mut hit = TestClient::get("http://localhost/item")
+            .send(&service)
+            .await;
+        assert_eq!(hit.status_code, Some(StatusCode::OK));
+        assert_eq!(hit.take_string().await.unwrap(), "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepopulated_status_codes_bypass_cold_coalescing_and_prewarmed_cache() {
+        #[derive(Debug)]
+        struct NumberedStatusAwareHandler {
+            calls: Arc<AtomicUsize>,
+            set_default_ok: bool,
+            barrier: Option<Arc<Barrier>>,
+        }
+
+        #[async_trait]
+        impl Handler for NumberedStatusAwareHandler {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait().await;
+                }
+                if self.set_default_ok && res.status_code.is_none() {
+                    res.status_code(StatusCode::OK);
+                }
+                res.write_body(format!("call-{call}")).unwrap();
+            }
+        }
+
+        // 1. Cold sequential 201 Created vs 202 Accepted: neither stores nor leaks status.
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            Router::with_path("status")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                .get(NumberedStatusAwareHandler {
+                    calls: calls.clone(),
+                    set_default_ok: false,
+                    barrier: None,
+                }),
+        );
+
+        let mut created = TestClient::get("http://localhost/status")
+            .add_header("x-pre-status", "201", true)
+            .send(&service)
+            .await;
+        assert_eq!(created.status_code, Some(StatusCode::CREATED));
+        assert_eq!(created.take_string().await.unwrap(), "call-1");
+
+        let mut accepted = TestClient::get("http://localhost/status")
+            .add_header("x-pre-status", "202", true)
+            .send(&service)
+            .await;
+        assert_eq!(accepted.status_code, Some(StatusCode::ACCEPTED));
+        assert_eq!(accepted.take_string().await.unwrap(), "call-2");
+        assert_eq!(store.loads(), 0);
+        assert_eq!(store.saves(), 0);
+
+        // 2. Cold concurrent 201 Created vs 202 Accepted overlapping at a barrier.
+        let concurrent_store = RecordingStore::default();
+        let concurrent_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let router = Arc::new(
+            Router::with_path("status")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(
+                    concurrent_store.clone(),
+                    RequestIssuer::default(),
+                ))
+                .get(NumberedStatusAwareHandler {
+                    calls: concurrent_calls.clone(),
+                    set_default_ok: true,
+                    barrier: Some(barrier),
+                }),
+        );
+
+        let r1 = router.clone();
+        let t201 = tokio::spawn(async move {
+            TestClient::get("http://localhost/status")
+                .add_header("x-pre-status", "201", true)
+                .send(r1)
+                .await
+                .status_code
+        });
+        let r2 = router.clone();
+        let t202 = tokio::spawn(async move {
+            TestClient::get("http://localhost/status")
+                .add_header("x-pre-status", "202", true)
+                .send(r2)
+                .await
+                .status_code
+        });
+        let (s201, s202) = tokio::time::timeout(Duration::from_secs(3), async {
+            (t201.await.unwrap(), t202.await.unwrap())
+        })
+        .await
+        .expect("concurrent preset-status requests must not coalesce");
+        assert_eq!(s201, Some(StatusCode::CREATED));
+        assert_eq!(s202, Some(StatusCode::ACCEPTED));
+        assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(concurrent_store.saves(), 0);
+
+        // 3. Against a pre-warmed 200 OK cache (both implicit None->200 and explicit Some(200)):
+        // preset 201 and 202 each preserve their status, run downstream, and keep the cached 200
+        // entry intact.
+        for set_default_ok in [false, true] {
+            let store = RecordingStore::default();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service = Service::new(
+                Router::with_path("status")
+                    .hoop(outer_prepopulate)
+                    .hoop(Cache::new(store.clone(), RequestIssuer::default()))
+                    .get(NumberedStatusAwareHandler {
+                        calls: calls.clone(),
+                        set_default_ok,
+                        barrier: None,
+                    }),
+            );
+
+            let mut warm = TestClient::get("http://localhost/status")
+                .send(&service)
+                .await;
+            assert_eq!(warm.status_code, Some(StatusCode::OK));
+            assert_eq!(warm.take_string().await.unwrap(), "call-1");
+            assert_eq!(store.saves(), 1);
+
+            let mut res_201 = TestClient::get("http://localhost/status")
+                .add_header("x-pre-status", "201", true)
+                .send(&service)
+                .await;
+            assert_eq!(res_201.status_code, Some(StatusCode::CREATED));
+            assert_eq!(res_201.take_string().await.unwrap(), "call-2");
+
+            let mut res_202 = TestClient::get("http://localhost/status")
+                .add_header("x-pre-status", "202", true)
+                .send(&service)
+                .await;
+            assert_eq!(res_202.status_code, Some(StatusCode::ACCEPTED));
+            assert_eq!(res_202.take_string().await.unwrap(), "call-3");
+
+            let mut hit = TestClient::get("http://localhost/status")
+                .send(&service)
+                .await;
+            assert_eq!(hit.status_code, Some(StatusCode::OK));
+            assert_eq!(hit.take_string().await.unwrap(), "call-1");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(store.saves(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepopulated_cookie_changes_bypass_private_cache_while_request_cookies_still_hit() {
+        #[derive(Debug)]
+        struct PrivateHandler {
+            calls: Arc<AtomicUsize>,
+            entered: Option<Arc<Notify>>,
+            release: Option<Arc<Notify>>,
+        }
+
+        #[async_trait]
+        impl Handler for PrivateHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if req.headers().contains_key("x-hold") {
+                    if let Some(entered) = &self.entered {
+                        entered.notify_one();
+                    }
+                    if let Some(release) = &self.release {
+                        release.notified().await;
+                    }
+                }
+                res.render(format!("private-{call}"));
+            }
+        }
+
+        let store = RecordingStore::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            Router::with_path("profile")
+                .hoop(outer_prepopulate)
+                .hoop(Cache::new(store.clone(), RequestIssuer::default()).cache_private(true))
+                .get(PrivateHandler {
+                    calls: calls.clone(),
+                    entered: None,
+                    release: None,
+                }),
+        );
+
+        // 1. Normal `cache_private(true)` requests carrying an incoming `Cookie` header (even when
+        // outer middleware inspects `req.cookies()` and `res.cookies()`) have `has_cookie_changes()
+        // == false`, so the first request populates the cache and the second hits it!
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/profile")
+                .add_header(COOKIE, "sid=alice", true)
+                .add_header("x-read-cookies", "1", true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert!(!res.headers().contains_key(SET_COOKIE));
+            assert_eq!(res.take_string().await.unwrap(), "private-1");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.saves(), 1);
+        let loads_after_hit = store.loads();
+
+        // 2. Outer `res.add_cookie(...)` against the pre-warmed `cache_private(true)` entry
+        // bypasses lookup and storage, runs downstream, and preserves the outer `Set-Cookie`.
+        let mut added = TestClient::get("http://localhost/profile")
+            .add_header(COOKIE, "sid=alice", true)
+            .add_header("x-add-cookie", "fresh-banner", true)
+            .send(&service)
+            .await;
+        assert_eq!(added.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            added.headers()[SET_COOKIE].to_str().unwrap(),
+            "outer_notice=fresh-banner"
+        );
+        assert_eq!(added.take_string().await.unwrap(), "private-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.loads(), loads_after_hit);
+        assert_eq!(store.saves(), 1);
+
+        // 3. Outer `res.remove_cookie(...)` also bypasses the pre-warmed entry and emits the
+        //    removal cookie.
+        let mut removed = TestClient::get("http://localhost/profile")
+            .add_header(COOKIE, "sid=alice", true)
+            .add_header("x-remove-cookie", "sid", true)
+            .send(&service)
+            .await;
+        assert_eq!(removed.status_code, Some(StatusCode::OK));
+        let removal_header = removed.headers()[SET_COOKIE].to_str().unwrap();
+        assert!(removal_header.starts_with("sid="));
+        assert!(removal_header.contains("Max-Age=0"));
+        assert_eq!(removed.take_string().await.unwrap(), "private-3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.loads(), loads_after_hit);
+        assert_eq!(store.saves(), 1);
+
+        // 4. Subsequent normal `Cookie: sid=alice` request still hits the intact pre-warmed entry.
+        let mut hit = TestClient::get("http://localhost/profile")
+            .add_header(COOKIE, "sid=alice", true)
+            .send(&service)
+            .await;
+        assert_eq!(hit.status_code, Some(StatusCode::OK));
+        assert!(!hit.headers().contains_key(SET_COOKIE));
+        assert_eq!(hit.take_string().await.unwrap(), "private-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 5. Concurrent check: while a cold `cache_private(true)` leader is in-flight, an arriving
+        // request with outer `res.add_cookie(...)` does not join coalescing.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let concurrent_calls = Arc::new(AtomicUsize::new(0));
+        let router = Arc::new(
+            Router::with_path("profile")
+                .hoop(outer_prepopulate)
+                .hoop(
+                    Cache::new(RecordingStore::default(), RequestIssuer::default())
+                        .cache_private(true),
+                )
+                .get(PrivateHandler {
+                    calls: concurrent_calls.clone(),
+                    entered: Some(entered.clone()),
+                    release: Some(release.clone()),
+                }),
+        );
+        let leader_router = router.clone();
+        let leader = tokio::spawn(async move {
+            let mut res = TestClient::get("http://localhost/profile")
+                .add_header(COOKIE, "sid=alice", true)
+                .add_header("x-hold", "1", true)
+                .send(leader_router)
+                .await;
+            res.take_string().await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+
+        let mut concurrent_cookie = tokio::time::timeout(
+            Duration::from_secs(3),
+            TestClient::get("http://localhost/profile")
+                .add_header(COOKIE, "sid=alice", true)
+                .add_header("x-add-cookie", "no-coalesce", true)
+                .send(router),
+        )
+        .await
+        .expect("outer cookie change must bypass in-flight leader");
+        assert_eq!(
+            concurrent_cookie.headers()[SET_COOKIE].to_str().unwrap(),
+            "outer_notice=no-coalesce"
+        );
+        assert_eq!(concurrent_cookie.take_string().await.unwrap(), "private-2");
+
+        release.notify_one();
+        assert_eq!(leader.await.unwrap(), "private-1");
+        assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
     }
 }

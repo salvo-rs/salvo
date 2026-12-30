@@ -1,4 +1,5 @@
 //! Only GET responses are cached by default, including for extension methods.
+#![cfg(feature = "moka-store")]
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use std::sync::Arc;
