@@ -55,13 +55,12 @@ pub(crate) use self::type_tree::TypeTree;
 /// OpenAPI operation metadata. The generated endpoint can be registered on a
 /// router and later collected with `OpenApi::merge_router`.
 ///
-/// Parameters and local bindings may reuse the function's name. In functions
-/// with such bindings, use `Self` or a qualified path to refer to the generated
-/// handler value or match its constructor. The name check examines parsed Rust
-/// patterns before nested macros expand. Blocks with a same-named or glob import
-/// retain their existing name resolution. If this prevents a local binding,
-/// use an explicit import with a different name or move the import outside the
-/// handler function.
+/// Parameters and local variables can reuse the function's name, including
+/// bindings introduced by nested macros. Inside the function, the bare name
+/// no longer refers to the generated handler value. For a non-generic function
+/// named `list`, use `Self` or a qualified path such as `self::list` (at module
+/// scope) to construct or match the handler. For a generic handler, construct
+/// the current specialization with `Self::new()`.
 ///
 /// Function doc comments are used for generated operation text: the first
 /// paragraph becomes the summary and the remaining paragraphs become the
@@ -321,50 +320,53 @@ mod tests {
                 #[allow(non_camel_case_types)]
                 #[derive(Debug)]
                 struct hello;
-                impl hello {
-                    async fn hello() {
-                        {res.render_plain_text("Hello World");}
-                    }
-                }
                 const _: () = {
-                    trait __SalvoEndpointMetadata_type_68656c6c6f {
-                        const CREATOR: ::salvo::oapi::EndpointCreator;
-                        fn __salvo_endpoint_create_type_68656c6c6f(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Operation;
-                    }
-                    impl __SalvoEndpointMetadata_type_68656c6c6f for hello {
-                        const CREATOR: ::salvo::oapi::EndpointCreator = <Self as __SalvoEndpointMetadata_type_68656c6c6f>::__salvo_endpoint_create_type_68656c6c6f;
-                        fn __salvo_endpoint_create_type_68656c6c6f(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Operation {
-                            let status_codes: &[::salvo::http::StatusCode] = &[];
-                            let mut operation = ::salvo::oapi::Operation::new();
-                            if operation.operation_id.is_none() {
-                                operation.assign_auto_operation_id(components.assign_name::<hello>(::salvo::oapi::naming::NameRule::Auto));
-                            }
-                            if !status_codes.is_empty() {
-                                operation.retain_status_codes(status_codes);
-                            }
-                            if operation.responses.is_empty() {
-                                operation.responses.insert("default", ::salvo::oapi::Response::new("Response"));
-                            }
-                            operation
+                    #[allow(dead_code, non_snake_case)]
+                    fn hello() {}
+                    impl hello {
+                        async fn hello() {
+                            {res.render_plain_text("Hello World");}
                         }
                     }
-                    #[::salvo::async_trait]
-                    impl ::salvo::Handler for hello {
-                        fn type_data(&self) -> ::std::option::Option<&(dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync)> {
-                            ::std::option::Option::Some(&<Self as __SalvoEndpointMetadata_type_68656c6c6f>::CREATOR)
+                    const _: () = {
+                        trait __SalvoEndpointMetadata_type_68656c6c6f {
+                            const CREATOR: ::salvo::oapi::EndpointCreator;
+                            fn __salvo_endpoint_create_type_68656c6c6f(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Operation;
                         }
-                        async fn handle(
-                            &self,
-                            __macro_gen_req: &mut ::salvo::Request,
-                            __macro_gen_depot: &mut ::salvo::Depot,
-                            __macro_gen_res: &mut ::salvo::Response,
-                            __macro_gen_ctrl: &mut ::salvo::FlowCtrl
-                        ) {
-                            Self::hello().await
+                        impl __SalvoEndpointMetadata_type_68656c6c6f for hello {
+                            const CREATOR: ::salvo::oapi::EndpointCreator = <Self as __SalvoEndpointMetadata_type_68656c6c6f>::__salvo_endpoint_create_type_68656c6c6f;
+                            fn __salvo_endpoint_create_type_68656c6c6f(components: &mut ::salvo::oapi::Components) -> ::salvo::oapi::Operation {
+                                let status_codes: &[::salvo::http::StatusCode] = &[];
+                                let mut operation = ::salvo::oapi::Operation::new();
+                                if operation.operation_id.is_none() {
+                                    operation.assign_auto_operation_id(components.assign_name::<hello>(::salvo::oapi::naming::NameRule::Auto));
+                                }
+                                if !status_codes.is_empty() {
+                                    operation.retain_status_codes(status_codes);
+                                }
+                                if operation.responses.is_empty() {
+                                    operation.responses.insert("default", ::salvo::oapi::Response::new("Response"));
+                                }
+                                operation
+                            }
                         }
-                    }
+                        #[::salvo::async_trait]
+                        impl ::salvo::Handler for hello {
+                            fn type_data(&self) -> ::std::option::Option<&(dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync)> {
+                                ::std::option::Option::Some(&<Self as __SalvoEndpointMetadata_type_68656c6c6f>::CREATOR)
+                            }
+                            async fn handle(
+                                &self,
+                                __macro_gen_req: &mut ::salvo::Request,
+                                __macro_gen_depot: &mut ::salvo::Depot,
+                                __macro_gen_res: &mut ::salvo::Response,
+                                __macro_gen_ctrl: &mut ::salvo::FlowCtrl
+                            ) {
+                                Self::hello().await
+                            }
+                        }
+                    };
                 };
-
             }
             .to_string()
         );

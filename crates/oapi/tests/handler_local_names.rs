@@ -49,6 +49,13 @@ async fn zero_argument_handlers_allow_locals_named_after_the_function() {
     }
 }
 
+// The attribute macro only sees the invocation, not the binding it introduces.
+macro_rules! bind_local {
+    ($name:ident) => {
+        let $name = "expanded";
+    };
+}
+
 macro_rules! binding_cases {
     ($attribute:path) => {
         #[$attribute]
@@ -106,13 +113,13 @@ macro_rules! binding_cases {
                     nested_module
                 }
             }
-            let _: Self = nested_module;
+            let _: Self = self::nested_module;
             child::value().to_owned()
         }
 
         #[$attribute]
         fn shadowed_item() -> String {
-            let _: Self = shadowed_item;
+            let _: Self = Self;
             {
                 fn shadowed_item() {}
                 shadowed_item();
@@ -128,7 +135,7 @@ macro_rules! binding_cases {
 
         #[$attribute]
         fn r#shadowed_import() -> String {
-            let _: Self = r#shadowed_import;
+            let _: Self = self::r#shadowed_import;
             {
                 use self::support::source as shadowed_import;
                 shadowed_import();
@@ -139,7 +146,7 @@ macro_rules! binding_cases {
 
         #[$attribute]
         fn wildcard_import() -> String {
-            let _: Self = wildcard_import;
+            let _: Self = Self;
             {
                 use self::support::*;
                 wildcard_import();
@@ -149,15 +156,9 @@ macro_rules! binding_cases {
         }
 
         #[$attribute]
-        fn unused_expansion() -> String {
-            #[allow(unused_macros)]
-            macro_rules! unused {
-                () => {
-                    let unused_expansion = "unused";
-                };
-            }
-            let _: Self = unused_expansion;
-            "unexpanded".to_owned()
+        fn expanded() -> String {
+            bind_local!(expanded);
+            expanded.to_owned()
         }
 
         #[$attribute]
@@ -166,7 +167,7 @@ macro_rules! binding_cases {
             trait Declaration {
                 fn accept(trait_declaration: u8);
             }
-            let _: Self = trait_declaration;
+            let _: Self = self::trait_declaration;
             "trait declaration".to_owned()
         }
 
@@ -182,7 +183,7 @@ macro_rules! binding_cases {
                 .push(Router::with_path("item").get(shadowed_item))
                 .push(Router::with_path("import").get(r#shadowed_import))
                 .push(Router::with_path("wildcard").get(wildcard_import))
-                .push(Router::with_path("unexpanded").get(unused_expansion))
+                .push(Router::with_path("expanded").get(expanded))
                 .push(Router::with_path("trait-declaration").get(trait_declaration))
         }
     };
@@ -199,7 +200,7 @@ mod endpoints {
 }
 
 #[tokio::test]
-async fn parsed_binding_patterns_work_without_changing_independent_scopes() {
+async fn local_bindings_work_in_patterns_nested_macros_and_inner_scopes() {
     let router = Router::new()
         .push(Router::with_path("handlers").push(handlers::router()))
         .push(Router::with_path("endpoints").push(endpoints::router()));
@@ -218,7 +219,7 @@ async fn parsed_binding_patterns_work_without_changing_independent_scopes() {
             ("item", "item"),
             ("import", "import"),
             ("wildcard", "wildcard"),
-            ("unexpanded", "unexpanded"),
+            ("expanded", "expanded"),
             ("trait-declaration", "trait declaration"),
         ] {
             if prefix == "endpoints" {

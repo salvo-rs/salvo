@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The OpenAPI `smallvec` feature now supports smallvec 2 only. Update direct
   dependencies to `smallvec = "2"` and replace `SmallVec<[T; N]>` with
   `SmallVec<T, N>`. The inline capacity does not limit the JSON array length.
+- Inside a function annotated with `#[handler]` or `#[endpoint]`, use `Self`
+  or a qualified path such as `self::list` to refer to the handler value.
+  Use `Self::new()` for a generic handler. The bare name is now available
+  for local bindings introduced by nested macros. Router registration such
+  as `.get(list)` stays the same.
 
 ## [2.0.0-rc.4] - 2026-12-27
 

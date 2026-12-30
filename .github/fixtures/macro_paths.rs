@@ -43,7 +43,7 @@ fn foreign_handler() -> String {
     unsafe extern "C" {
         fn declaration(foreign_handler: u8);
     }
-    let _: Self = foreign_handler;
+    let _: Self = self::foreign_handler;
     {
         #[allow(dead_code)]
         unsafe extern "C" {
@@ -60,7 +60,7 @@ fn foreign_endpoint() -> String {
     unsafe extern "C" {
         fn declaration(foreign_endpoint: u8);
     }
-    let _: Self = foreign_endpoint;
+    let _: Self = self::foreign_endpoint;
     {
         #[allow(dead_code)]
         unsafe extern "C" {

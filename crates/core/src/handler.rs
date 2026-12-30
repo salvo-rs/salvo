@@ -76,6 +76,23 @@
 //! }
 //! ```
 //!
+//! Parameters and locals can share the handler's name. Inside the function,
+//! use `Self` to refer to the handler value, even when there is no local
+//! binding with that name. Generic handlers use `Self::new()`.
+//!
+//! ```
+//! use salvo_core::prelude::*;
+//!
+//! #[handler]
+//! async fn list() -> &'static str {
+//!     let _handler = Self;
+//!     let list = "items";
+//!     list
+//! }
+//!
+//! let _router = Router::new().get(list);
+//! ```
+//!
 //! `#[handler]` can also be added to an `impl` block. In that form, the `handle`
 //! method becomes the [`Handler::handle`] implementation for the struct:
 //!
