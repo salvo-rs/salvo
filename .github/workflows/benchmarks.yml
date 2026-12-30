@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Benchmark suite to run (all, criterion, static_roots, cache_headers, cache_chunks, guard_state, stream_pressure, runtime_costs)
+        description: Benchmark suite to run (all, criterion, static_roots, cache_headers, cache_chunks, guard_state, stream_pressure, buffered_etag, runtime_costs)
         type: string
         default: all
       baseline:
@@ -53,9 +53,16 @@ jobs:
           lscpu >> benchmark-artifacts/environment.txt
           cargo generate-lockfile 2>&1 | tee benchmark-artifacts/resolve.log
           cp Cargo.lock benchmark-artifacts/Cargo.lock
-          cargo bench --locked -p salvo_core --bench router_detect --bench service_dispatch -- \
+          cargo bench --locked -p salvo_core \
+            --bench router_detect \
+            --bench service_dispatch \
+            --bench extractors_and_multipart -- \
             --noplot --sample-size 20 --warm-up-time 1 --measurement-time 2 \
             2>&1 | tee benchmark-artifacts/criterion.log
+          cargo bench --locked -p salvo-oapi \
+            --bench openapi_merge -- \
+            --noplot --sample-size 20 --warm-up-time 1 --measurement-time 2 \
+            2>&1 | tee -a benchmark-artifacts/criterion.log
       - name: Upload benchmark results and environment
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -68,7 +75,7 @@ jobs:
           retention-days: 30
 
   microbenchmarks:
-    if: ${{ !github.event.inputs.suite || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'static_roots' || github.event.inputs.suite == 'cache_headers' || github.event.inputs.suite == 'cache_chunks' || github.event.inputs.suite == 'guard_state' || github.event.inputs.suite == 'stream_pressure' }}
+    if: ${{ !github.event.inputs.suite || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'static_roots' || github.event.inputs.suite == 'cache_headers' || github.event.inputs.suite == 'cache_chunks' || github.event.inputs.suite == 'guard_state' || github.event.inputs.suite == 'stream_pressure' || github.event.inputs.suite == 'buffered_etag' }}
     name: Crate microbenchmarks
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -89,14 +96,20 @@ jobs:
           cargo generate-lockfile
           run_bench() {
             local dir="$1" pkg="$2" bench="$3" samples="$4"
+            local out_file="${5:-samples.csv}"
+            if [[ $# -ge 5 ]]; then
+              shift 5
+            else
+              shift 4
+            fi
             mkdir -p "target/${dir}"
             git rev-parse HEAD > "target/${dir}/commit.txt"
             rustc -Vv > "target/${dir}/rustc.txt"
             lscpu > "target/${dir}/cpu.txt"
             cp Cargo.lock "target/${dir}/Cargo.lock"
-            cargo build --release --locked -p "$pkg" --bench "$bench" --message-format=json > "target/${dir}/build.jsonl"
+            cargo build --release --locked -p "$pkg" --bench "$bench" "$@" --message-format=json > "target/${dir}/build.jsonl"
             executable=$(python3 -c 'import json,sys; rows=(json.loads(line) for line in open(sys.argv[1])); print(next(r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")==sys.argv[2] and r.get("executable")))' "target/${dir}/build.jsonl" "$bench")
-            SALVO_BENCH_SAMPLES="$samples" /usr/bin/time -v -o "target/${dir}/resources.txt" "$executable" | tee "target/${dir}/samples.csv"
+            SALVO_BENCH_SAMPLES="$samples" /usr/bin/time -v -o "target/${dir}/resources.txt" "$executable" | tee "target/${dir}/${out_file}"
           }
           if [[ "$SUITE" == "all" || "$SUITE" == "static_roots" ]]; then
             run_bench perf-p01 salvo-serve-static static_roots 128
@@ -113,6 +126,9 @@ jobs:
           if [[ "$SUITE" == "all" || "$SUITE" == "stream_pressure" ]]; then
             run_bench perf-p05 salvo-compression stream_pressure 16
             python3 crates/compression/benches/check_stream_pressure_csv.py target/perf-p05/samples.csv crates/compression/benches/results/stream_pressure-windows.csv
+          fi
+          if [[ "$SUITE" == "all" || "$SUITE" == "buffered_etag" ]]; then
+            run_bench perf-p07 salvo_extra buffered_etag 100 samples.txt --features caching-headers
           fi
       - name: Preserve microbenchmark evidence
         if: always()

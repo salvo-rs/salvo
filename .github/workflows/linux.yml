@@ -50,6 +50,11 @@ jobs:
         uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-udeps
         with:
           tool: cargo-udeps
+      - name: Check unused dependencies on minimal library features
+        run: |
+          cargo udeps -p salvo --no-default-features --lib
+          cargo udeps -p salvo_core --no-default-features --lib
+          cargo udeps --workspace --exclude salvo-acme --exclude salvo-jwt-auth --no-default-features --lib
       - name: Check unused dependencies on default features
         run: cargo udeps
       - name: Check unused dependencies on preset features
