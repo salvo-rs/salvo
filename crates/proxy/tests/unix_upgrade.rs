@@ -131,7 +131,7 @@ async fn unix_client_reuses_keep_alive_socket_across_http_requests() {
 }
 
 #[tokio::test]
-async fn unix_client_pool_does_not_conflate_symlink_parent_dir_with_sibling_socket() {
+async fn unix_client_with_socket_path_supports_symlink_parent_dir_without_sibling_collision() {
     use std::convert::Infallible;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -140,20 +140,20 @@ async fn unix_client_pool_does_not_conflate_symlink_parent_dir_with_sibling_sock
     use salvo_core::test::{ResponseExt, TestClient};
 
     let directory = tempfile::tempdir().unwrap();
-    let srv_dir = directory.path().join("srv");
-    let other_dir = directory.path().join("other");
-    let other_child = other_dir.join("child");
+    let srv_dir = directory.path().join("s");
+    let other_dir = directory.path().join("o");
+    let other_child = other_dir.join("c");
     std::fs::create_dir_all(&srv_dir).unwrap();
     std::fs::create_dir_all(&other_child).unwrap();
 
-    // `srv/link -> ../other/child`, so `srv/link/../app.sock` resolves in the kernel
-    // to `other/app.sock`, NOT `srv/app.sock`.
-    let link_path = srv_dir.join("link");
+    // `s/l -> ../o/c`, so `s/l/../a.sock` resolves in the kernel to `o/a.sock`,
+    // NOT `s/a.sock`.
+    let link_path = srv_dir.join("l");
     std::os::unix::fs::symlink(&other_child, &link_path).unwrap();
 
-    let other_sock = other_dir.join("app.sock");
-    let srv_sock = srv_dir.join("app.sock");
-    let via_symlink_parent = link_path.join("..").join("app.sock");
+    let other_sock = other_dir.join("a.sock");
+    let srv_sock = srv_dir.join("a.sock");
+    let via_symlink_parent = link_path.join("..").join("a.sock");
 
     let spawn_backend = |sock: std::path::PathBuf, label: &'static str| {
         let listener = tokio::net::UnixListener::bind(sock).unwrap();
@@ -187,15 +187,14 @@ async fn unix_client_pool_does_not_conflate_symlink_parent_dir_with_sibling_sock
     let (other_accepted, other_task) = spawn_backend(other_sock, "other");
     let (srv_accepted, srv_task) = spawn_backend(srv_sock.clone(), "srv");
 
-    // Both proxies deliberately share `UnixSockClient` (and its global `DEFAULT_UNIX_POOL`).
-    let upstream_via_link = format!("http://unix{}", via_symlink_parent.to_str().unwrap());
-    let upstream_direct_srv = format!("http://unix{}", srv_sock.to_str().unwrap());
-    let svc_via_link = Service::new(
-        Router::with_path("{**rest}").goal(Proxy::new(upstream_via_link, UnixSockClient)),
-    );
-    let svc_direct_srv = Service::new(
-        Router::with_path("{**rest}").goal(Proxy::new(upstream_direct_srv, UnixSockClient)),
-    );
+    let svc_via_link = Service::new(Router::with_path("{**rest}").goal(Proxy::new(
+        "http://unix/",
+        UnixSockClient::with_socket_path(&via_symlink_parent),
+    )));
+    let svc_direct_srv = Service::new(Router::with_path("{**rest}").goal(Proxy::new(
+        "http://unix/",
+        UnixSockClient::with_socket_path(&srv_sock),
+    )));
 
     for step in ["first", "second"] {
         let mut r_other = TestClient::get(format!("http://localhost/{step}"))

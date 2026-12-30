@@ -1243,4 +1243,100 @@ mod tests {
             assert_eq!(res.status_code, Some(expected), "upstream={upstream:?}");
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_pool_does_not_conflate_real_symlink_parent_dir_with_sibling_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let srv_dir = directory.path().join("s");
+        let other_dir = directory.path().join("o");
+        let other_child = other_dir.join("c");
+        std::fs::create_dir_all(&srv_dir).unwrap();
+        std::fs::create_dir_all(&other_child).unwrap();
+
+        // `s/l -> ../o/c`, so `s/l/../a.sock` resolves in the kernel to `o/a.sock`,
+        // whereas lexical `..` popping would have collided with `s/a.sock`.
+        let link_path = srv_dir.join("l");
+        std::os::unix::fs::symlink(&other_child, &link_path).unwrap();
+
+        let other_sock = other_dir.join("a.sock");
+        let srv_sock = srv_dir.join("a.sock");
+        let via_symlink_parent = link_path.join("..").join("a.sock");
+
+        let spawn_backend = |sock: PathBuf, label: &'static str| {
+            let listener = tokio::net::UnixListener::bind(sock).unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_clone = Arc::clone(&accepted);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_id = accepted_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: hyper::Request<Incoming>| async move {
+                            let body = format!("{label}:conn={conn_id}:{}", req.uri().path());
+                            Ok::<_, Infallible>(hyper::Response::new(ResBody::from(body)))
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            (accepted, handle)
+        };
+
+        let (other_accepted, other_task) = spawn_backend(other_sock, "other");
+        let (srv_accepted, srv_task) = spawn_backend(srv_sock.clone(), "srv");
+
+        let shared_pool = Arc::new(UnixConnPool::new(8, Duration::from_secs(30)));
+        for step in ["/first", "/second"] {
+            let req_other = hyper::Request::builder()
+                .method(Method::GET)
+                .uri("http://unix/")
+                .body(ReqBody::None)
+                .unwrap();
+            let res_other = execute_pooled_with(
+                &shared_pool,
+                req_other,
+                None,
+                via_symlink_parent.clone(),
+                step.to_owned(),
+                connect_unix_stream,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&read_body_bytes(res_other).await).unwrap(),
+                format!("other:conn=1:{step}")
+            );
+
+            let req_srv = hyper::Request::builder()
+                .method(Method::GET)
+                .uri("http://unix/")
+                .body(ReqBody::None)
+                .unwrap();
+            let res_srv = execute_pooled_with(
+                &shared_pool,
+                req_srv,
+                None,
+                srv_sock.clone(),
+                step.to_owned(),
+                connect_unix_stream,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&read_body_bytes(res_srv).await).unwrap(),
+                format!("srv:conn=1:{step}")
+            );
+        }
+
+        assert_eq!(other_accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(srv_accepted.load(Ordering::SeqCst), 1);
+        other_task.abort();
+        srv_task.abort();
+    }
 }
