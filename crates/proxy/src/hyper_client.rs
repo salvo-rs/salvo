@@ -14,6 +14,22 @@ use tokio::io::copy_bidirectional;
 
 use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
 
+#[derive(Clone, Debug)]
+enum UpgradeClient<C> {
+    Eager(Arc<HyperUtilClient<C, ReqBody>>),
+    Lazy(Arc<LazyLock<HyperUtilClient<C, ReqBody>>>),
+}
+
+impl<C> UpgradeClient<C> {
+    #[inline]
+    fn get(&self) -> &HyperUtilClient<C, ReqBody> {
+        match self {
+            Self::Eager(client) => client,
+            Self::Lazy(client) => LazyLock::force(client),
+        }
+    }
+}
+
 /// A [`Client`] implementation based on [`hyper_util::client::legacy::Client`].
 ///
 /// This client provides proxy capabilities using the Hyper HTTP client library.
@@ -26,7 +42,7 @@ use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
 pub struct HyperClient<C> {
     inner: HyperUtilClient<C, ReqBody>,
     // Keep Upgrade requests out of the pool that can negotiate HTTP/2.
-    upgrades: Option<Arc<LazyLock<HyperUtilClient<C, ReqBody>>>>,
+    upgrades: Option<UpgradeClient<C>>,
 }
 
 /// Returns the [`CryptoProvider`] used to build the default HTTPS connector.
@@ -74,7 +90,9 @@ fn build_default_https_connector_with<T>(
     }
 }
 
-fn default_client(http1_only: bool) -> HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody> {
+fn try_default_client(
+    http1_only: bool,
+) -> Result<HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody>, Error> {
     let builder = build_default_https_connector_with(
         || {
             Ok(HttpsConnectorBuilder::new()
@@ -88,20 +106,38 @@ fn default_client(http1_only: bool) -> HyperUtilClient<HttpsConnector<HttpConnec
                 .https_or_http())
         },
     )
-    .expect("failed to build the default https connector for proxy hyper client");
+    .map_err(Error::Io)?;
     let https = if http1_only {
         builder.enable_http1().build()
     } else {
         builder.enable_all_versions().build()
     };
-    HyperUtilClient::builder(TokioExecutor::new()).build(https)
+    Ok(HyperUtilClient::builder(TokioExecutor::new()).build(https))
+}
+
+fn default_client(http1_only: bool) -> HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody> {
+    try_default_client(http1_only)
+        .expect("failed to build the default https connector for proxy hyper client")
+}
+
+impl HyperClient<HttpsConnector<HttpConnector>> {
+    /// Construct a [`HyperClient`] with the default HTTPS connector without panicking
+    /// when TLS root certificates or a `rustls` [`CryptoProvider`] cannot be initialized.
+    pub fn try_default() -> Result<Self, Error> {
+        Ok(Self {
+            inner: try_default_client(false)?,
+            upgrades: Some(UpgradeClient::Eager(Arc::new(try_default_client(true)?))),
+        })
+    }
 }
 
 impl Default for HyperClient<HttpsConnector<HttpConnector>> {
     fn default() -> Self {
         Self {
             inner: default_client(false),
-            upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
+            upgrades: Some(UpgradeClient::Lazy(Arc::new(LazyLock::new(|| {
+                default_client(true)
+            })))),
         }
     }
 }
@@ -117,19 +153,35 @@ where
     /// Requests forwarding NTLM or Negotiate credentials receive `400 Bad Request`
     /// because upstream connections are shared across clients.
     pub fn use_hyper_client(upstreams: U) -> Self {
-        Self::new(upstreams, Default::default()).response_timeout(Some(std::time::Duration::from_secs(30)))
+        Self::new(upstreams, Default::default())
+            .response_timeout(Some(std::time::Duration::from_secs(30)))
+    }
+
+    /// Fallibly create a new `Proxy` using [`HyperClient::try_default`].
+    pub fn try_use_hyper_client(upstreams: U) -> Result<Self, Error> {
+        Ok(Self::new(upstreams, HyperClient::try_default()?)
+            .response_timeout(Some(std::time::Duration::from_secs(30))))
     }
 }
 
 impl<C> HyperClient<C> {
     /// Use a custom client for all requests. Its connector must support HTTP/1.1
-    /// without negotiating HTTP/2 when proxying Upgrade requests.
+    /// without negotiating HTTP/2 when proxying Upgrade requests, or attach a
+    /// dedicated HTTP/1.1 upgrade client via [`Self::with_upgrade_client`].
     #[must_use]
     pub fn new(inner: HyperUtilClient<C, ReqBody>) -> Self {
         Self {
             inner,
             upgrades: None,
         }
+    }
+
+    /// Attach a dedicated HTTP/1.1 client used exclusively for requests carrying an
+    /// `Upgrade` header, keeping protocol upgrades out of an HTTP/2-capable connection pool.
+    #[must_use]
+    pub fn with_upgrade_client(mut self, upgrades: HyperUtilClient<C, ReqBody>) -> Self {
+        self.upgrades = Some(UpgradeClient::Eager(Arc::new(upgrades)));
+        self
     }
 }
 
@@ -154,7 +206,7 @@ where
             .cloned();
 
         let client = match (&self.upgrades, &request_upgrade_type) {
-            (Some(client), Some(_)) => LazyLock::force(client),
+            (Some(client), Some(_)) => client.get(),
             _ => &self.inner,
         };
         let mut response = client

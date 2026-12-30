@@ -24,8 +24,8 @@ use crate::options::TusOptions;
 use crate::stores::{DataStore, Extension, UploadInfo};
 use crate::{H_TUS_RESUMABLE, TUS_VERSION};
 
-pub(crate) const EXPOSE_HEADERS: &str = "Location, Upload-Offset, Upload-Length, Upload-Metadata, Upload-Expires, Tus-Resumable, Tus-Version, Tus-Extension, Tus-Max-Size";
-pub(crate) const DEFAULT_ALLOW_HEADERS: &str = "Tus-Resumable, Upload-Length, Upload-Defer-Length, Upload-Offset, Upload-Metadata, Upload-Concat, Content-Type, Content-Length, X-HTTP-Method-Override";
+pub(crate) const EXPOSE_HEADERS: &str = "Location, Upload-Offset, Upload-Length, Upload-Metadata, Upload-Expires, Tus-Resumable, Tus-Version, Tus-Extension, Tus-Max-Size, Tus-Checksum-Algorithm";
+pub(crate) const DEFAULT_ALLOW_HEADERS: &str = "Tus-Resumable, Upload-Length, Upload-Defer-Length, Upload-Offset, Upload-Metadata, Upload-Concat, Upload-Checksum, Content-Type, Content-Length, X-HTTP-Method-Override";
 const MAX_UPLOAD_METADATA_HEADER_LEN: usize = 64 * 1024;
 const MAX_UPLOAD_METADATA_ENTRIES: usize = 128;
 

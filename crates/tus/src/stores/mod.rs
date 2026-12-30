@@ -111,6 +111,8 @@ pub enum Extension {
     Concatenation,
     /// Termination extension.
     Termination,
+    /// Checksum verification extension.
+    Checksum,
 }
 
 impl Extension {
@@ -124,6 +126,7 @@ impl Extension {
             Self::CreationDeferLength => "creation-defer-length",
             Self::Concatenation => "concatenation",
             Self::Termination => "termination",
+            Self::Checksum => "checksum",
         }
     }
 
@@ -187,6 +190,14 @@ pub trait DataStore: Send + Sync + 'static {
             Err(_) if exceeded.load(Ordering::Relaxed) => Err(TusError::PayloadTooLarge),
             result => result,
         }
+    }
+    /// Opens a byte stream for reading the stored payload of `id`.
+    ///
+    /// Non-`"file"` storage backends (such as in-memory or object-storage stores)
+    /// can implement this method so `GET /{id}` downloads stream stored bytes
+    /// without requiring a local filesystem path.
+    async fn get_reader(&self, _id: &str) -> TusResult<Option<ByteStream>> {
+        Ok(None)
     }
     /// Returns metadata for an existing upload.
     async fn get_upload_file_info(&self, id: &str) -> TusResult<UploadInfo>;
