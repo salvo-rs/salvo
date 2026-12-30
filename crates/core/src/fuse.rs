@@ -38,8 +38,8 @@ pub struct FuseInfo {
 /// field from there:
 ///
 /// - [`default`](Self::default) — the **safe defaults** a server applies out of the box: only the
-///   TLS-handshake and HTTP/1 header timeouts, which stop slow-handshake / Slowloris attacks and
-///   never trip on a legitimate client.
+///   TLS-handshake, HTTP/1 header, and WebTransport session-establishment timeouts, which stop
+///   slow-handshake / Slowloris attacks and never trip on a legitimate client.
 /// - [`strict`](Self::strict) — **every** timeout, adding idle, write-stall and request-body
 ///   limits. The strongest protection, but it can close valid long-lived or slow connections.
 /// - [`disabled`](Self::disabled) — no timeouts at all.
@@ -84,10 +84,18 @@ pub struct FuseConfig {
     pub write_stall_timeout: Option<Duration>,
     /// Maximum gap between request-body frames.
     pub request_body_timeout: Option<Duration>,
+    /// Maximum time to wait for a peer's HTTP/3 `SETTINGS` frame while establishing a
+    /// WebTransport session.
+    ///
+    /// Enforced while accepting an extended `CONNECT :protocol = webtransport` request. Once
+    /// the session is established, this timer ends and long-lived WebTransport sessions are
+    /// unaffected.
+    pub web_transport_handshake_timeout: Option<Duration>,
 }
 
 impl Default for FuseConfig {
-    /// The safe defaults: the TLS-handshake and HTTP/1 header timeouts only.
+    /// The safe defaults: the TLS-handshake, HTTP/1 header, and WebTransport handshake timeouts
+    /// only.
     ///
     /// These defend against slow-handshake and slow-header (Slowloris) attacks and cannot trip
     /// on any legitimate client — no real client takes ten seconds to handshake or thirty to
@@ -103,6 +111,7 @@ impl Default for FuseConfig {
             connection_idle_timeout: None,
             write_stall_timeout: None,
             request_body_timeout: None,
+            web_transport_handshake_timeout: Some(Duration::from_secs(10)),
         }
     }
 }
@@ -123,6 +132,7 @@ impl FuseConfig {
             connection_idle_timeout: Some(Duration::from_secs(30)),
             write_stall_timeout: Some(Duration::from_secs(30)),
             request_body_timeout: Some(Duration::from_secs(60)),
+            web_transport_handshake_timeout: Some(Duration::from_secs(10)),
         }
     }
 
@@ -135,6 +145,7 @@ impl FuseConfig {
             connection_idle_timeout: None,
             write_stall_timeout: None,
             request_body_timeout: None,
+            web_transport_handshake_timeout: None,
         }
     }
 
@@ -170,6 +181,17 @@ impl FuseConfig {
     #[must_use]
     pub fn with_request_body_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.request_body_timeout = timeout.into();
+        self
+    }
+
+    /// Sets the maximum time to wait for a peer's HTTP/3 `SETTINGS` frame while establishing a
+    /// WebTransport session.
+    #[must_use]
+    pub fn with_web_transport_handshake_timeout(
+        mut self,
+        timeout: impl Into<Option<Duration>>,
+    ) -> Self {
+        self.web_transport_handshake_timeout = timeout.into();
         self
     }
 }
@@ -280,6 +302,7 @@ mod tests {
         // Slowloris-family defenses that never trip a legitimate client stay on...
         assert!(config.tls_handshake_timeout.is_some());
         assert!(config.http1_header_timeout.is_some());
+        assert!(config.web_transport_handshake_timeout.is_some());
         // ...while the timeouts that can close valid long-lived / slow connections stay off.
         assert!(config.connection_idle_timeout.is_none());
         assert!(config.write_stall_timeout.is_none());
@@ -294,6 +317,25 @@ mod tests {
         assert!(config.connection_idle_timeout.is_some());
         assert!(config.write_stall_timeout.is_some());
         assert!(config.request_body_timeout.is_some());
+        assert!(config.web_transport_handshake_timeout.is_some());
+    }
+
+    #[test]
+    fn disabled_clears_web_transport_handshake_timeout_and_builder_overrides_it() {
+        let disabled = FuseConfig::disabled();
+        assert!(disabled.web_transport_handshake_timeout.is_none());
+
+        let custom = disabled.with_web_transport_handshake_timeout(Duration::from_millis(250));
+        assert_eq!(
+            custom.web_transport_handshake_timeout,
+            Some(Duration::from_millis(250))
+        );
+        assert!(
+            custom
+                .with_web_transport_handshake_timeout(None)
+                .web_transport_handshake_timeout
+                .is_none()
+        );
     }
 
     #[tokio::test]
