@@ -88,7 +88,8 @@ use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use futures_util::sink::{Sink, SinkExt};
@@ -708,12 +709,27 @@ const MAX_BUFFERED_INBOUND_BYTES: usize = 1024 * 1024;
 /// peer cannot starve the async executor in a single poll turn.
 const SINK_INBOUND_POLL_BUDGET: usize = 64;
 
+struct DualWaker(Waker, Waker);
+
+impl Wake for DualWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+}
+
 #[derive(Default)]
 struct InboundQueue {
     items: VecDeque<Result<Message, Error>>,
     buffered_bytes: usize,
     closed: bool,
     overflowed: bool,
+    recv_waker: Option<Waker>,
 }
 
 impl InboundQueue {
@@ -746,6 +762,26 @@ impl InboundQueue {
     fn push_error(&mut self, err: Error) {
         self.items.push_back(Err(err));
         self.closed = true;
+    }
+
+    #[inline]
+    fn register_recv_waker(&mut self, waker: &Waker) {
+        match &mut self.recv_waker {
+            Some(existing) if existing.will_wake(waker) => {}
+            slot => *slot = Some(waker.clone()),
+        }
+    }
+
+    #[inline]
+    fn clear_recv_waker(&mut self) {
+        self.recv_waker = None;
+    }
+
+    #[inline]
+    fn wake_recv(&mut self) {
+        if let Some(waker) = self.recv_waker.take() {
+            waker.wake();
+        }
     }
 }
 
@@ -820,8 +856,26 @@ impl WebSocket {
         {
             return;
         }
+        // Preserve any parked `Stream` task's wakeup registration on the underlying
+        // transport if `inner.poll_next` returns `Poll::Pending`, while also waking
+        // the `Sink` task when heartbeat frames arrive.
+        let combined_waker = self
+            .buffered_inbound
+            .recv_waker
+            .as_ref()
+            .filter(|rw| !rw.will_wake(cx.waker()))
+            .map(|rw| Waker::from(Arc::new(DualWaker(cx.waker().clone(), rw.clone()))));
+
         for _ in 0..SINK_INBOUND_POLL_BUDGET {
-            match Pin::new(&mut self.inner).poll_next(cx) {
+            let poll_res = if self.buffered_inbound.recv_waker.is_some()
+                && let Some(ref combined) = combined_waker
+            {
+                let mut read_cx = Context::from_waker(combined);
+                Pin::new(&mut self.inner).poll_next(&mut read_cx)
+            } else {
+                Pin::new(&mut self.inner).poll_next(cx)
+            };
+            match poll_res {
                 Poll::Ready(Some(Ok(item))) => {
                     if let Some(hb) = &mut self.heartbeat {
                         hb.on_inbound_activity();
@@ -835,7 +889,9 @@ impl WebSocket {
                         continue;
                     }
                     let msg = Message { inner: item };
-                    if !self.buffered_inbound.try_push_message(msg) {
+                    let pushed = self.buffered_inbound.try_push_message(msg);
+                    self.buffered_inbound.wake_recv();
+                    if !pushed {
                         tracing::debug!(
                             "websocket inbound buffer limit exceeded during sink heartbeat polling; closing connection"
                         );
@@ -858,10 +914,12 @@ impl WebSocket {
                 }
                 Poll::Ready(Some(Err(e))) => {
                     self.buffered_inbound.push_error(Error::other(e));
+                    self.buffered_inbound.wake_recv();
                     return;
                 }
                 Poll::Ready(None) => {
                     self.buffered_inbound.closed = true;
+                    self.buffered_inbound.wake_recv();
                     return;
                 }
                 Poll::Pending => return,
@@ -890,6 +948,7 @@ impl WebSocket {
             hb.pending_ping = false;
             hb.need_flush = false;
             hb.closed_after_timeout = true;
+            self.buffered_inbound.wake_recv();
 
             if Pin::new(&mut self.inner).poll_ready(cx).is_ready() {
                 let _ = Pin::new(&mut self.inner).start_send(protocol::Message::Close(Some(
@@ -963,6 +1022,7 @@ impl Stream for WebSocket {
         let this = &mut *self;
 
         if let Some(item) = this.buffered_inbound.pop_front() {
+            this.buffered_inbound.clear_recv_waker();
             return Poll::Ready(Some(item));
         }
 
@@ -972,11 +1032,13 @@ impl Stream for WebSocket {
                 .as_ref()
                 .is_some_and(|hb| hb.closed_after_timeout)
         {
+            this.buffered_inbound.clear_recv_waker();
             return Poll::Ready(None);
         }
 
         match Pin::new(&mut this.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(item))) => {
+                this.buffered_inbound.clear_recv_waker();
                 if let Some(hb) = &mut this.heartbeat {
                     hb.on_inbound_activity();
                     if item.is_ping() {
@@ -986,17 +1048,21 @@ impl Stream for WebSocket {
                 Poll::Ready(Some(Ok(Message { inner: item })))
             }
             Poll::Ready(Some(Err(e))) => {
+                this.buffered_inbound.clear_recv_waker();
                 tracing::debug!("websocket poll error: {}", e);
                 Poll::Ready(Some(Err(Error::other(e))))
             }
             Poll::Ready(None) => {
+                this.buffered_inbound.clear_recv_waker();
                 tracing::debug!("websocket closed");
                 Poll::Ready(None)
             }
             Poll::Pending => {
                 if let Err(err) = this.drive_heartbeat(cx) {
+                    this.buffered_inbound.clear_recv_waker();
                     return Poll::Ready(Some(Err(err)));
                 }
+                this.buffered_inbound.register_recv_waker(cx.waker());
                 Poll::Pending
             }
         }
@@ -1055,9 +1121,14 @@ impl Sink<Message> for WebSocket {
 
     #[inline]
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.inner)
+        let this = &mut *self;
+        let res = Pin::new(&mut this.inner)
             .poll_close(cx)
-            .map_err(Error::other)
+            .map_err(Error::other);
+        if res.is_ready() {
+            this.buffered_inbound.wake_recv();
+        }
+        res
     }
 }
 
@@ -2305,6 +2376,211 @@ mod tests {
             "unexpected second_err: {second_err}"
         );
         assert!(ended);
+
+        drop(client);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_split_wakes_parked_recv_task_on_sink_buffering_and_idle_sink() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        let parked_tx = std::sync::Mutex::new(Some(parked_tx));
+        let (phase2_tx, phase2_rx) = tokio::sync::oneshot::channel::<()>();
+        let phase2_rx = std::sync::Mutex::new(Some(phase2_rx));
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct SplitHeartbeatHandler {
+            parked_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            phase2_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            result_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Vec<String>>>>,
+        }
+
+        #[async_trait]
+        impl Handler for SplitHeartbeatHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let parked_tx = self.parked_tx.lock().unwrap().take().unwrap();
+                let phase2_rx = self.phase2_rx.lock().unwrap().take().unwrap();
+                let result_tx = self.result_tx.lock().unwrap().take().unwrap();
+
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(40))
+                    .pong_timeout(Duration::from_millis(160))
+                    .upgrade(req, res, move |ws| async move {
+                        let (mut write_half, mut read_half) = ws.split();
+
+                        // Phase 1: deterministically verify with explicit distinct wakers that
+                        // `SplitSink::poll_ready` buffering an inbound message wakes the parked
+                        // `SplitStream` waker even after clearing prior I/O wakeups.
+                        let recv_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+                        let recv_waker = Waker::from(Arc::clone(&recv_flag));
+                        {
+                            let mut cx_recv = Context::from_waker(&recv_waker);
+                            assert!(Pin::new(&mut read_half).poll_next(&mut cx_recv).is_pending());
+                        }
+
+                        parked_tx.send(()).unwrap();
+                        phase2_rx.await.unwrap();
+
+                        // Clear any socket-level wakeup so only `poll_inbound_for_sink` can set it.
+                        recv_flag.0.store(false, Ordering::SeqCst);
+
+                        {
+                            let send_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+                            let send_waker = Waker::from(send_flag);
+                            let mut cx_send = Context::from_waker(&send_waker);
+                            // `SplitSink::poll_ready` buffers 1 item in its local slot without
+                            // locking `BiLock`; `poll_flush` locks `BiLock` and polls `WebSocket`.
+                            let _ = Pin::new(&mut write_half).poll_flush(&mut cx_send);
+                        }
+
+                        assert!(
+                            recv_flag.0.load(Ordering::SeqCst),
+                            "buffering inbound data during SplitSink poll must wake SplitStream's waker"
+                        );
+
+                        let mut seen = Vec::new();
+                        let first = read_half.next().await.unwrap().unwrap();
+                        seen.push(first.as_str().unwrap().to_owned());
+
+                        // Phase 2: spawn independent send & recv tasks; send one outbound message
+                        // while no inbound data is ready (ensuring SplitSink's poll does not steal
+                        // the transport read waker from SplitStream), then keep SplitSink completely
+                        // idle while the client later sends a second message.
+                        let (idle_sent_tx, idle_sent_rx) = tokio::sync::oneshot::channel::<()>();
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+                        let recv_handle = tokio::spawn(async move {
+                            let mut idle_sent_tx = Some(idle_sent_tx);
+                            let second = future::poll_fn(|cx| {
+                                let poll = Pin::new(&mut read_half).poll_next(cx);
+                                if poll.is_pending()
+                                    && let Some(tx) = idle_sent_tx.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                poll
+                            })
+                            .await
+                            .unwrap()
+                            .unwrap();
+                            seen.push(second.as_str().unwrap().to_owned());
+                            let _ = done_tx.send(());
+                            seen
+                        });
+
+                        idle_sent_rx.await.unwrap();
+                        // Send one message while `recv_handle` is already parked, then stop polling
+                        // `write_half` until `recv_handle` receives the peer's subsequent message.
+                        write_half
+                            .send(Message::text("server-ready-for-second"))
+                            .await
+                            .unwrap();
+                        done_rx.await.unwrap();
+                        let _ = write_half.close().await;
+
+                        let seen = recv_handle.await.unwrap();
+                        let _ = result_tx.send(seen);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(SplitHeartbeatHandler {
+                    parked_tx,
+                    phase2_rx,
+                    result_tx,
+                }))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        parked_rx.await.unwrap();
+        client
+            .send(protocol::Message::text("first-via-sink-buffer"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        // Give loopback TCP a moment so `SplitSink::poll_ready` immediately reads the frame.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        phase2_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = client.next().await {
+                if frame.is_ping() {
+                    client.flush().await.unwrap();
+                } else if frame.is_text() && frame.into_text().unwrap().as_str() == "server-ready-for-second" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client should receive server-ready-for-second");
+
+        client
+            .send(protocol::Message::text("second-while-sink-idle"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        let seen = tokio::time::timeout(Duration::from_secs(3), result_rx)
+            .await
+            .expect("split receiver task must not stall awaiting inbound frames")
+            .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "first-via-sink-buffer".to_owned(),
+                "second-while-sink-idle".to_owned()
+            ]
+        );
 
         drop(client);
         server_task.abort();
