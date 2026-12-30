@@ -178,7 +178,11 @@ impl UnixConnPool {
     }
 }
 
-/// Normalize a Unix socket path lexically into a canonical pool key without blocking I/O.
+/// Normalize a Unix socket path lexically into a pool key without blocking I/O.
+///
+/// Redundant `.` segments and duplicate separators are collapsed, while `..`
+/// (`Component::ParentDir`) after any named component is preserved verbatim
+/// because resolving `link/..` on Unix depends on whether `link` is a symlink.
 pub(crate) fn normalize_socket_key(path: &Path) -> PathBuf {
     let base = if path.is_absolute() {
         path.to_path_buf()
@@ -189,14 +193,25 @@ pub(crate) fn normalize_socket_key(path: &Path) -> PathBuf {
     };
 
     let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut has_normal = false;
     for component in base.components() {
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+                has_root = true;
+            }
             Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => {
+                normalized.push(part);
+                has_normal = true;
+            }
             Component::ParentDir => {
-                if !normalized.pop() {
+                // In POSIX, `/..` at the filesystem root resolves to `/`; after any
+                // named component, `..` must be preserved because the preceding
+                // component may be a symbolic link to a different directory tree.
+                if !(has_root && !has_normal) {
                     normalized.push("..");
                 }
             }
@@ -740,14 +755,24 @@ mod tests {
     }
 
     #[test]
-    fn normalize_socket_key_collapses_dot_segments() {
-        let key_a = normalize_socket_key(Path::new("/var/run/./app/../server.sock"));
-        let key_b = normalize_socket_key(Path::new("/var/run/server.sock"));
-        assert_eq!(key_a, key_b);
+    fn normalize_socket_key_collapses_cur_dir_but_preserves_parent_dir() {
+        assert_eq!(
+            normalize_socket_key(Path::new("/var/run/./server.sock")),
+            normalize_socket_key(Path::new("/var/run/server.sock"))
+        );
+        assert_eq!(
+            normalize_socket_key(Path::new("/srv/./link//.././app.sock")),
+            normalize_socket_key(Path::new("/srv/link/../app.sock"))
+        );
+        assert_ne!(
+            normalize_socket_key(Path::new("/srv/link/../app.sock")),
+            normalize_socket_key(Path::new("/srv/app.sock")),
+            "`link/..` must not collapse into `/srv` because `link` may be a symlink"
+        );
     }
 
     #[tokio::test]
-    async fn pool_reuses_keep_alive_connection_and_normalizes_keys() {
+    async fn pool_reuses_keep_alive_connection_and_isolates_parent_dir_paths() {
         let connects = Arc::new(AtomicUsize::new(0));
         let connects_clone = Arc::clone(&connects);
 
@@ -780,14 +805,17 @@ mod tests {
             &pool,
             req1,
             None,
-            PathBuf::from("/run/./sub/../service.sock"),
+            PathBuf::from("/run/./service.sock"),
             "/a".to_owned(),
             &connector,
         )
         .await
         .unwrap();
         assert_eq!(read_body_bytes(res1).await.as_ref(), b"conn=1:/a");
-        assert_eq!(pool.idle_count(&normalize_socket_key(Path::new("/run/service.sock"))), 1);
+        assert_eq!(
+            pool.idle_count(&normalize_socket_key(Path::new("/run/service.sock"))),
+            1
+        );
 
         let req2 = hyper::Request::builder()
             .method(Method::GET)
@@ -806,6 +834,25 @@ mod tests {
         .unwrap();
         assert_eq!(read_body_bytes(res2).await.as_ref(), b"conn=1:/b");
         assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // A `link/..` path must not reuse `/run/service.sock`'s pooled connection.
+        let req3 = hyper::Request::builder()
+            .method(Method::GET)
+            .uri("http://unix/c")
+            .body(ReqBody::None)
+            .unwrap();
+        let res3 = execute_pooled_with(
+            &pool,
+            req3,
+            None,
+            PathBuf::from("/run/link/../service.sock"),
+            "/c".to_owned(),
+            &connector,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_body_bytes(res3).await.as_ref(), b"conn=2:/c");
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
