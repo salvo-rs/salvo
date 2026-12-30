@@ -339,11 +339,28 @@ macro_rules! impl_stream {
                             }
                             Err(mut trailers) => {
                                 // Emit the final compressed bytes before forwarding trailers.
+                                // Drain the inner body to `None` before finishing so wrappers
+                                // such as `ObservedBody` observe clean end-of-stream (`Complete`)
+                                // rather than an unpolled drop, and post-trailer errors propagate.
                                 if let Some(headers) = trailers.0.trailers_mut() {
                                     super::strip_digests(headers);
                                 }
-                                this.trailers = Some(trailers);
-                                this.finish_encoding()
+                                if let Some(dst) = this
+                                    .trailers
+                                    .as_mut()
+                                    .and_then(|existing| existing.0.trailers_mut())
+                                {
+                                    if let Ok(src) = trailers.0.into_trailers() {
+                                        dst.extend(src);
+                                    }
+                                } else {
+                                    this.trailers = Some(trailers);
+                                }
+                                if this.input_finished {
+                                    this.finish_encoding()
+                                } else {
+                                    Ok(None)
+                                }
                             }
                         },
                         Some(Err(error)) => return this.fail(error),

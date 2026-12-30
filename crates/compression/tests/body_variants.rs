@@ -1,6 +1,7 @@
-//! Compression must preserve body semantics for boxed and channel responses.
+//! Compression must preserve body semantics for boxed, channel, and observed responses.
 
 #![cfg(feature = "gzip")]
+#![allow(clippy::unwrap_used)]
 
 use std::io::Read;
 use std::pin::Pin;
@@ -14,7 +15,7 @@ use salvo_core::BoxedError;
 use salvo_core::http::HeaderMap;
 use salvo_core::http::body::{Body, Frame, ResBody};
 use salvo_core::prelude::*;
-use salvo_core::test::TestClient;
+use salvo_core::test::{ResponseExt, TestClient};
 
 const LENGTH: usize = 32 * 1024;
 
@@ -270,4 +271,133 @@ async fn dropping_compressed_channel_body_disconnects_its_sender() {
     assert!(frame.unwrap().unwrap().is_data());
     drop(body);
     assert!(sender.send_data("after cancellation").await.is_err());
+}
+
+struct ObservedEndpoint {
+    payload_len: usize,
+    with_trailers: bool,
+    observations: Arc<Mutex<Vec<(salvo_core::http::body::BodyOutcome, u64)>>>,
+}
+
+#[salvo_core::async_trait]
+impl Handler for ObservedEndpoint {
+    async fn handle(
+        &self,
+        _req: &mut Request,
+        _depot: &mut Depot,
+        res: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        res.add_header("content-type", "text/plain", true).unwrap();
+        let data = Bytes::from(vec![b'z'; self.payload_len]);
+        let inner = if self.with_trailers {
+            res.add_header("trailer", "x-checksum", true).unwrap();
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-checksum", "observed-ok".parse().unwrap());
+            ResBody::Boxed(Box::pin(Frames {
+                data: Some(data),
+                trailers: Some(trailers),
+                fail: false,
+                dropped: Arc::new(AtomicUsize::new(0)),
+            }))
+        } else {
+            // Deliberately omit `Content-Length` header so `Compression` relies on
+            // `ResBody::Observed::size()` for `min_length` and `EncodeStream::with_size_hint`.
+            ResBody::Once(data)
+        };
+        let observations = self.observations.clone();
+        res.body(inner.observe(move |obs| {
+            observations
+                .lock()
+                .unwrap()
+                .push((obs.outcome, obs.bytes_yielded));
+        }));
+    }
+}
+
+#[tokio::test]
+async fn observed_responses_are_compressed_honor_identity_q0_and_report_completion() {
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let service = Service::new(Router::new().hoop(Compression::new().min_length(128)).get(
+        ObservedEndpoint {
+            payload_len: LENGTH,
+            with_trailers: true,
+            observations: observations.clone(),
+        },
+    ));
+
+    let mut response = TestClient::get("http://localhost/")
+        .add_header("accept-encoding", "gzip, identity;q=0", true)
+        .send(&service)
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::OK));
+    assert_eq!(response.headers().get("content-encoding").unwrap(), "gzip");
+    assert!(!response.headers().contains_key("content-length"));
+
+    let (bytes, trailers) = frames(response.take_body()).await;
+    assert_eq!(trailers["x-checksum"], "observed-ok");
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, vec![b'z'; LENGTH]);
+
+    assert_eq!(
+        observations.lock().unwrap().as_slice(),
+        &[(salvo_core::http::body::BodyOutcome::Complete, LENGTH as u64)]
+    );
+}
+
+#[tokio::test]
+async fn observed_responses_respect_min_length_and_early_drop_observation() {
+    // 1. Below `min_length` without explicit `Content-Length` header: skipped when identity is
+    //    allowed, compressed when `identity;q=0` forces encoding.
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let service = Service::new(Router::new().hoop(Compression::new().min_length(1024)).get(
+        ObservedEndpoint {
+            payload_len: 64,
+            with_trailers: false,
+            observations: observations.clone(),
+        },
+    ));
+
+    let mut bypassed = TestClient::get("http://localhost/")
+        .add_header("accept-encoding", "gzip", true)
+        .send(&service)
+        .await;
+    assert!(!bypassed.headers().contains_key("content-encoding"));
+    assert_eq!(bypassed.take_string().await.unwrap(), "z".repeat(64));
+
+    let mut forced = TestClient::get("http://localhost/")
+        .add_header("accept-encoding", "gzip, identity;q=0", true)
+        .send(&service)
+        .await;
+    assert_eq!(forced.headers().get("content-encoding").unwrap(), "gzip");
+    let compressed_bytes = forced.take_bytes(None).await.unwrap();
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(compressed_bytes.as_ref())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, vec![b'z'; 64]);
+
+    // 2. Dropping the compressed response early still fires `BodyOutcome::Dropped`.
+    let drop_observations = Arc::new(Mutex::new(Vec::new()));
+    let drop_service = Service::new(Router::new().hoop(Compression::new().min_length(1)).get(
+        ObservedEndpoint {
+            payload_len: LENGTH,
+            with_trailers: false,
+            observations: drop_observations.clone(),
+        },
+    ));
+    let response = TestClient::get("http://localhost/")
+        .add_header("accept-encoding", "gzip", true)
+        .send(&drop_service)
+        .await;
+    assert_eq!(response.headers().get("content-encoding").unwrap(), "gzip");
+    assert!(drop_observations.lock().unwrap().is_empty());
+    drop(response);
+    assert_eq!(
+        drop_observations.lock().unwrap().as_slice(),
+        &[(salvo_core::http::body::BodyOutcome::Dropped, 0)]
+    );
 }

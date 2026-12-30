@@ -6,6 +6,7 @@ use std::task::{self, Context, Poll, ready};
 
 use bytes::Bytes;
 use futures_channel::{mpsc, oneshot};
+use futures_util::future::FusedFuture;
 use futures_util::stream::{BoxStream, FusedStream, Stream, TryStreamExt};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use sync_wrapper::SyncWrapper;
@@ -248,6 +249,9 @@ impl Body for ResBody {
                 }
 
                 // check trailers after data is terminated
+                if rx.trailers_rx.is_terminated() {
+                    return Poll::Ready(None);
+                }
                 match ready!(Pin::new(&mut rx.trailers_rx).poll(cx)) {
                     Ok(t) => Poll::Ready(Some(Ok(Frame::trailers(t)))),
                     Err(_) => Poll::Ready(None),
