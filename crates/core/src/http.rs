@@ -79,7 +79,7 @@ pub use range::HttpRange;
 pub use request::Request;
 pub use secure_cookie::SecureCookiePolicy;
 pub mod body;
-pub use body::{Body, ReqBody, ResBody};
+pub use body::{Body, BufferedBody, ReqBody, ResBody};
 pub use http::version::Version;
 pub use mime::Mime;
 pub use response::Response;

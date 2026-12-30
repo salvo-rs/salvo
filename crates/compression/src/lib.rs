@@ -673,12 +673,17 @@ impl Compression {
                     return;
                 }
             }
-            body @ (ResBody::Boxed(_) | ResBody::Channel(_)) => {
-                if !force_encoding && self.content_length_is_below_minimum(res) {
+            body @ (ResBody::Boxed(_) | ResBody::Channel(_) | ResBody::Observed(_)) => {
+                let size_hint = body
+                    .size()
+                    .or_else(|| res.headers().typed_get::<ContentLength>().map(|cl| cl.0));
+                if !force_encoding
+                    && self.min_length > 0
+                    && size_hint.is_some_and(|len| len < self.min_length as u64)
+                {
                     res.body(body);
                     return;
                 }
-                let size_hint = res.headers().typed_get::<ContentLength>().map(|cl| cl.0);
                 if let Some((algo, level)) = self.negotiate(req, res) {
                     res.stream(EncodeStream::with_size_hint(algo, level, body, size_hint));
                     res.headers_mut().insert(CONTENT_ENCODING, algo.into());

@@ -54,6 +54,8 @@ pub struct PathState<'a> {
     pub(crate) params: PathParams,
     #[cfg(feature = "matched-path")]
     pub(crate) matched_parts: Vec<String>,
+    #[cfg(feature = "matched-path")]
+    pub(crate) record_matched_parts: bool,
     pub(crate) end_slash: bool, // For rest match, we want include the last slash.
     pub(crate) once_ended: bool, /* Once it has ended, used to determine whether the error code
                                  * returned is 404 or 405. */
@@ -190,6 +192,8 @@ impl<'a> PathState<'a> {
             input_is_decoded: !DECODE,
             #[cfg(feature = "matched-path")]
             matched_parts: vec![],
+            #[cfg(feature = "matched-path")]
+            record_matched_parts: true,
         }
     }
 
@@ -352,6 +356,13 @@ impl<'a> PathState<'a> {
     #[inline]
     pub(crate) fn segment_at(&self, index: usize) -> Option<&str> {
         self.parts.get(index).map(|part| part.as_str(&self.path))
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[inline]
+    pub(crate) fn segment_and_params(&mut self, index: usize) -> (Option<&str>, &mut PathParams) {
+        let seg = self.parts.get(index).map(|part| part.as_str(&self.path));
+        (seg, &mut self.params)
     }
 
     #[inline]

@@ -181,13 +181,13 @@ impl Router {
         .await
     }
 
-    pub(crate) async fn detect_service(
-        &self,
+    pub(crate) async fn detect_service<'a>(
+        &'a self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
-        plan: &PartialRouter,
+        plan: &'a PartialRouter,
         head_fallback: bool,
-    ) -> Option<Arc<[Arc<dyn Handler>]>> {
+    ) -> Option<&'a Node> {
         let mode = if head_fallback {
             DetectMode::HeadFallback
         } else {
@@ -197,8 +197,7 @@ impl Router {
             stack
                 .last()
                 .and_then(|frame| frame.node)
-                .and_then(|node| node.chain.clone())
-                .expect("each goal has a compiled handler chain")
+                .expect("each goal has a compiled partial node")
         })
         .await
     }
@@ -361,13 +360,13 @@ impl Router {
         allowed
     }
 
-    async fn detect_mode<T>(
-        &self,
+    async fn detect_mode<'a, T>(
+        &'a self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
         mode: DetectMode<'_>,
-        node: Option<&Node>,
-        on_match: impl FnOnce(&[DetectFrame<'_>], &Arc<dyn Handler>) -> T,
+        node: Option<&'a Node>,
+        on_match: impl FnOnce(&[DetectFrame<'a>], &Arc<dyn Handler>) -> T,
     ) -> Option<T> {
         if !self.filters_match(req, path_state, mode).await {
             return None;

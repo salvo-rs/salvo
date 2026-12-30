@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
+#[cfg(feature = "routing-regex")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexSet;
@@ -207,17 +209,26 @@ impl From<CombWisp> for WispKind {
     }
 }
 
+#[cfg(feature = "routing-regex")]
+static NEXT_REGEX_BUILDER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A [`WispBuilder`] that builds a [`RegexWisp`] from a shared regex pattern.
 #[derive(Debug)]
 #[cfg(feature = "routing-regex")]
-pub struct RegexWispBuilder(Regex);
+pub struct RegexWispBuilder {
+    checker: Regex,
+    builder_id: u64,
+}
 #[cfg(feature = "routing-regex")]
 impl RegexWispBuilder {
     /// Creates a new `RegexWispBuilder`.
     #[inline]
     #[must_use]
     pub fn new(checker: Regex) -> Self {
-        Self(checker)
+        Self {
+            checker,
+            builder_id: NEXT_REGEX_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
+        }
     }
 }
 #[cfg(feature = "routing-regex")]
@@ -225,7 +236,8 @@ impl WispBuilder for RegexWispBuilder {
     fn build(&self, name: String, _sign: String, _args: Vec<String>) -> Result<WispKind, String> {
         Ok(RegexWisp {
             name,
-            regex: self.0.clone(),
+            regex: self.checker.clone(),
+            builder_id: self.builder_id,
         }
         .into())
     }
@@ -378,7 +390,9 @@ impl PathWisp for CharsWisp {
             state.forward(byte_len);
             state.params.insert_tracked(&self.name, value);
             #[cfg(feature = "matched-path")]
-            push_named_part(&mut state.matched_parts, &self.name);
+            if state.record_matched_parts {
+                push_named_part(&mut state.matched_parts, &self.name);
+            }
             true
         } else {
             false
@@ -387,13 +401,26 @@ impl PathWisp for CharsWisp {
 }
 
 /// Comb wisp is a group of other kinds of wisps within the same URL segment.
-#[derive(Debug)]
 #[cfg(feature = "routing-regex")]
 pub struct CombWisp {
     names: Vec<String>,
     comb_regex: Regex,
+    regex_builder_ids: Box<[u64]>,
+    #[cfg(feature = "matched-path")]
+    static_template: Option<Box<str>>,
     wild_regex: Option<Regex>,
     wild_start: Option<String>,
+}
+#[cfg(feature = "routing-regex")]
+impl Debug for CombWisp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CombWisp")
+            .field("names", &self.names)
+            .field("comb_regex", &self.comb_regex)
+            .field("wild_regex", &self.wild_regex)
+            .field("wild_start", &self.wild_start)
+            .finish()
+    }
 }
 #[cfg(feature = "routing-regex")]
 impl CombWisp {
@@ -404,6 +431,9 @@ impl CombWisp {
     pub fn new(wisps: Vec<WispKind>) -> Result<Self, String> {
         let mut comb_regex = "^".to_owned();
         let mut names = Vec::with_capacity(wisps.len());
+        let mut regex_builder_ids = Vec::new();
+        #[cfg(feature = "matched-path")]
+        let mut template = String::new();
         let mut is_prev_named = false;
         let mut is_greedy = false;
         let mut wild_start = None;
@@ -419,6 +449,8 @@ impl CombWisp {
                         ));
                     }
                     is_prev_named = false;
+                    #[cfg(feature = "matched-path")]
+                    template.push_str(&wisp.0);
                     comb_regex.push_str(&regex::escape(&wisp.0))
                 }
                 WispKind::Named(wisp) => {
@@ -442,6 +474,12 @@ impl CombWisp {
                         wild_start = Some(star_mark.to_owned());
                         names.push(name.to_owned());
                     } else {
+                        #[cfg(feature = "matched-path")]
+                        {
+                            template.push('{');
+                            template.push_str(&wisp.0);
+                            template.push('}');
+                        }
                         comb_regex.push_str(&format!("(?<{}>.*)", regex::escape(&wisp.0)));
                         names.push(wisp.0);
                     }
@@ -461,6 +499,13 @@ impl CombWisp {
                         wild_start = Some(star_mark.to_owned());
                         names.push(name.to_owned());
                     } else {
+                        #[cfg(feature = "matched-path")]
+                        {
+                            template.push('{');
+                            template.push_str(&wisp.name);
+                            template.push('}');
+                        }
+                        regex_builder_ids.push(wisp.builder_id);
                         let regex = strip_unescaped_outer_anchors(wisp.regex.as_str());
                         comb_regex.push_str(&format!("(?<{}>{})", wisp.name, regex));
                         names.push(wisp.name);
@@ -477,13 +522,19 @@ impl CombWisp {
                 }
             }
         }
+        #[cfg(feature = "matched-path")]
+        let static_template = wild_regex.is_none().then(|| template.into_boxed_str());
         if wild_regex.is_none() {
             comb_regex.push('$');
         }
+        let regex_builder_ids = regex_builder_ids.into_boxed_slice();
         Regex::new(&comb_regex)
             .map(|comb_regex| Self {
                 names,
                 comb_regex,
+                regex_builder_ids,
+                #[cfg(feature = "matched-path")]
+                static_template,
                 wild_regex,
                 wild_start,
             })
@@ -512,7 +563,7 @@ impl PathWisp for CombWisp {
                 if let Some(value) = caps.name(name) {
                     state.params.insert_tracked(name, value.as_str().to_owned());
                     #[cfg(feature = "matched-path")]
-                    {
+                    if state.record_matched_parts {
                         if value.start() > start {
                             let Some(literal) = picked.get(start..value.start()) else {
                                 return false;
@@ -530,7 +581,7 @@ impl PathWisp for CombWisp {
                 }
             }
             #[cfg(feature = "matched-path")]
-            {
+            if state.record_matched_parts {
                 if start < picked.len() {
                     let Some(literal) = picked.get(start..) else {
                         return false;
@@ -561,7 +612,9 @@ impl PathWisp for CombWisp {
                 return false;
             }
             #[cfg(feature = "matched-path")]
-            push_named_part(&mut state.matched_parts, wild_name);
+            if state.record_matched_parts {
+                push_named_part(&mut state.matched_parts, wild_name);
+            }
             true
         } else {
             true
@@ -577,12 +630,12 @@ impl PathWisp for NamedWisp {
     #[inline]
     fn detect(&self, state: &mut PathState<'_>) -> bool {
         if self.0.starts_with('*') {
-            if !state.capture_tail(&self.0, |_| true) {
-                return false;
-            }
+            let matched = state.capture_tail(&self.0, |_| true);
             #[cfg(feature = "matched-path")]
-            push_named_part(&mut state.matched_parts, &self.0);
-            true
+            if matched && state.record_matched_parts {
+                push_named_part(&mut state.matched_parts, &self.0);
+            }
+            matched
         } else {
             let picked = state.pick();
             if picked.is_none() {
@@ -592,14 +645,15 @@ impl PathWisp for NamedWisp {
             state.forward(picked.len());
             state.params.insert_tracked(&self.0, picked);
             #[cfg(feature = "matched-path")]
-            push_named_part(&mut state.matched_parts, &self.0);
+            if state.record_matched_parts {
+                push_named_part(&mut state.matched_parts, &self.0);
+            }
             true
         }
     }
 }
 
 /// Regex wisp matches part of a URL segment with a regex pattern and captures it under a name.
-#[derive(Debug)]
 #[non_exhaustive]
 #[cfg(feature = "routing-regex")]
 pub struct RegexWisp {
@@ -607,6 +661,16 @@ pub struct RegexWisp {
     pub name: String,
     /// The regex pattern.
     pub regex: Regex,
+    pub(crate) builder_id: u64,
+}
+#[cfg(feature = "routing-regex")]
+impl Debug for RegexWisp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegexWisp")
+            .field("name", &self.name)
+            .field("regex", &self.regex)
+            .finish()
+    }
 }
 #[cfg(feature = "routing-regex")]
 fn has_unescaped_trailing_dollar(pattern: &str) -> bool {
@@ -665,6 +729,7 @@ impl RegexWisp {
                     }
                 })
                 .map_err(|e| format!("invalid regex: `{regex}`, {e}"))?,
+            builder_id: 0,
         })
     }
 }
@@ -687,12 +752,12 @@ impl PathWisp for RegexWisp {
     #[inline]
     fn detect(&self, state: &mut PathState<'_>) -> bool {
         if self.name.starts_with('*') {
-            if !state.capture_tail(&self.name, |tail| matches_tail(&self.regex, tail)) {
-                return false;
-            }
+            let matched = state.capture_tail(&self.name, |tail| matches_tail(&self.regex, tail));
             #[cfg(feature = "matched-path")]
-            push_named_part(&mut state.matched_parts, &self.name);
-            true
+            if matched && state.record_matched_parts {
+                push_named_part(&mut state.matched_parts, &self.name);
+            }
+            matched
         } else {
             let Some(picked) = state.pick() else {
                 return false;
@@ -703,7 +768,9 @@ impl PathWisp for RegexWisp {
                 state.forward(cap.len());
                 state.params.insert_tracked(&self.name, cap);
                 #[cfg(feature = "matched-path")]
-                push_named_part(&mut state.matched_parts, &self.name);
+                if state.record_matched_parts {
+                    push_named_part(&mut state.matched_parts, &self.name);
+                }
                 true
             } else {
                 false
@@ -724,7 +791,9 @@ impl PathWisp for ConstWisp {
         if picked.starts_with(&self.0) {
             state.forward(self.0.len());
             #[cfg(feature = "matched-path")]
-            state.matched_parts.push(self.0.clone());
+            if state.record_matched_parts {
+                state.matched_parts.push(self.0.clone());
+            }
             true
         } else {
             false
@@ -1219,7 +1288,9 @@ impl PathFilter {
     }
 
     pub(crate) fn compilable_segments(&self) -> Option<Vec<crate::routing::CompiledSegment>> {
-        use crate::routing::{CompiledSegment, WildcardMode};
+        use crate::routing::{CompiledChars, CompiledSegment, WildcardMode};
+        #[cfg(feature = "routing-regex")]
+        use crate::routing::{CompiledComb, CompiledRegex};
 
         if !self.valid {
             return None;
@@ -1250,10 +1321,69 @@ impl PathFilter {
                         out.push(CompiledSegment::Param(name.as_str().into()));
                     }
                 }
+                WispKind::Chars(chars) if chars.method_probe_safe => {
+                    out.push(CompiledSegment::Chars(CompiledChars {
+                        name: chars.name.as_str().into(),
+                        checker: chars.checker.clone(),
+                        min_width: chars.min_width,
+                        max_width: chars.max_width,
+                    }));
+                }
+                #[cfg(feature = "routing-regex")]
+                WispKind::Regex(wisp) if !wisp.name.starts_with('*') => {
+                    out.push(CompiledSegment::Regex(CompiledRegex {
+                        name: wisp.name.as_str().into(),
+                        regex: wisp.regex.clone(),
+                        builder_id: wisp.builder_id,
+                    }));
+                }
+                #[cfg(feature = "routing-regex")]
+                WispKind::Comb(comb) if comb.wild_regex.is_none() => {
+                    out.push(CompiledSegment::Comb(CompiledComb {
+                        names: comb
+                            .names
+                            .iter()
+                            .map(|n| Box::<str>::from(n.as_str()))
+                            .collect(),
+                        regex: comb.comb_regex.clone(),
+                        regex_builder_ids: Arc::from(&*comb.regex_builder_ids),
+                        #[cfg(feature = "matched-path")]
+                        template: comb
+                            .static_template
+                            .clone()
+                            .expect("non-wildcard CombWisp always has a static template"),
+                    }));
+                }
                 _ => return None,
             }
         }
         Some(out)
+    }
+
+    #[cfg(feature = "matched-path")]
+    pub(crate) fn append_static_matched_parts(&self, parts: &mut Vec<String>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        for wisp in self.path_wisps.iter() {
+            match wisp {
+                WispKind::Const(ConstWisp(lit)) => parts.push(lit.clone()),
+                WispKind::Named(NamedWisp(name)) => push_named_part(parts, name),
+                WispKind::Chars(chars) => push_named_part(parts, &chars.name),
+                #[cfg(feature = "routing-regex")]
+                WispKind::Regex(wisp) => push_named_part(parts, &wisp.name),
+                #[cfg(feature = "routing-regex")]
+                WispKind::Comb(comb) => {
+                    let Some(template) = &comb.static_template else {
+                        return false;
+                    };
+                    if !template.is_empty() {
+                        parts.push((**template).to_owned());
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1589,6 +1719,7 @@ mod tests {
         let partial = RegexWisp {
             name: "**rest".into(),
             regex: regex::Regex::new("part").unwrap(),
+            builder_id: 0,
         };
         assert!(!partial.detect(&mut state));
         assert_eq!(state, before);

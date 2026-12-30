@@ -30,7 +30,8 @@ use crate::http::form::{FormData, FormLimits};
 use crate::http::{Mime, ParseError, ParseResult, Response, Version};
 use crate::routing::PathParams;
 use crate::serde::{
-    from_request, from_str_map, from_str_multi_map, from_str_multi_val, from_str_val,
+    from_header_multi_val, from_header_multi_val_with_key, from_request, from_str_map,
+    from_str_multi_map, from_str_multi_val_with_key, from_str_val_with_key,
 };
 use crate::{Depot, Error, FlowCtrl, Handler, async_trait};
 
@@ -689,7 +690,7 @@ impl Request {
     /// single-segment values cannot spoof multi-segment prefixes.
     ///
     /// Prefer this method over `self.uri().path()` inside [`Skipper`](crate::handler::Skipper),
-    /// [`Handler::hoop_when`](crate::Handler::hoop_when), and access-control
+    /// [`Handler::hoop_when`], and access-control
     /// middleware so encoded dot-segments like `/public/%2e%2e/admin` cannot
     /// bypass prefix checks while routing to `/admin`.
     ///
@@ -908,13 +909,23 @@ impl Request {
     where
         T: Deserialize<'de>,
     {
-        let values = self
-            .headers
-            .get_all(key)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>();
-        crate::serde::from_header_multi_val(values).map_err(Into::into)
+        let all = self.headers.get_all(key);
+        let values = all.iter().filter_map(|v| v.to_str().ok());
+        match from_header_multi_val(values) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if let Some(first) = all.iter().next()
+                    && let Some(name) = self
+                        .headers
+                        .iter()
+                        .find_map(|(name, val)| std::ptr::eq(val, first).then(|| name.as_str()))
+                {
+                    let values = all.iter().filter_map(|v| v.to_str().ok());
+                    return from_header_multi_val_with_key(name, values).map_err(Into::into);
+                }
+                Err(err.into())
+            }
+        }
     }
 
     /// Modify a header for this request.
@@ -1379,7 +1390,7 @@ impl Request {
         self.params
             .get(key)
             .ok_or(ParseError::NotExist)
-            .and_then(|v| from_str_val(v).map_err(Into::into))
+            .and_then(|v| from_str_val_with_key(key, v).map_err(Into::into))
     }
 
     /// Get queries reference.
@@ -1435,7 +1446,7 @@ impl Request {
         self.queries()
             .get_vec(key)
             .ok_or(ParseError::NotExist)
-            .and_then(|vs| from_str_multi_val(vs).map_err(Into::into))
+            .and_then(|vs| from_str_multi_val_with_key(key, vs).map_err(Into::into))
     }
 
     /// Gets a form field value by key, deserializing it to type `T`.
@@ -1471,7 +1482,7 @@ impl Request {
         self.form_data()
             .await
             .and_then(|ps| ps.fields.get_vec(key).ok_or(ParseError::NotExist))
-            .and_then(|vs| from_str_multi_val(vs).map_err(Into::into))
+            .and_then(|vs| from_str_multi_val_with_key(key, vs).map_err(Into::into))
     }
 
     /// Gets a value from form data first, falling back to query parameters.

@@ -11,7 +11,7 @@
 use etag::EntityTag;
 use salvo_core::http::header::{ETAG, IF_NONE_MATCH};
 use salvo_core::http::headers::{self, Header, HeaderMapExt};
-use salvo_core::http::{Method, ResBody, StatusCode};
+use salvo_core::http::{BufferedBody, Method, ResBody, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 
 fn can_revalidate(req: &Request, res: &Response) -> bool {
@@ -93,18 +93,21 @@ impl Handler for ETag {
             .and_then(|etag| etag.parse::<EntityTag>().ok());
 
         let etag = res_etag.or_else(|| {
-            let etag = match &res.body {
-                ResBody::Once(bytes) => Some(EntityTag::from_data(bytes)),
-                ResBody::Chunks(bytes) => Some(EntityTag::from_data_chunks(bytes.iter().map(AsRef::as_ref))),
-                ResBody::Stream(_) => {
-                    tracing::debug!("etag not supported for streaming body");
-                    None
+            let etag = match res.body.as_buffered() {
+                Some(BufferedBody::Once(bytes)) => Some(EntityTag::from_data(bytes)),
+                Some(BufferedBody::Chunks(bytes)) => {
+                    Some(EntityTag::from_data_chunks(bytes.iter().map(AsRef::as_ref)))
                 }
-                ResBody::None => {
+                Some(BufferedBody::None) => {
                     tracing::debug!("etag not supported for empty body");
                     None
                 }
-                _ => None,
+                None => {
+                    if res.body.is_stream() {
+                        tracing::debug!("etag not supported for streaming body");
+                    }
+                    None
+                }
             };
 
             if let Some(etag) = &etag {
@@ -537,5 +540,39 @@ mod tests {
         assert_eq!(response.status_code, Some(StatusCode::OK));
         let etag = response.headers().get(ETAG).unwrap();
         assert_ne!(etag, "\"forged\"");
+    }
+
+    #[cfg(feature = "concurrency-limiter")]
+    #[tokio::test]
+    async fn etag_inspects_through_observed_body_and_releases_concurrency_permit() {
+        use crate::concurrency_limiter::max_concurrency;
+
+        let service = Service::new(
+            Router::with_hoop(CachingHeaders::new())
+                .hoop(max_concurrency(1).include_body(true))
+                .get(hello),
+        );
+
+        // 1. 200 OK computes ETag through ObservedBody and holds permit until body is consumed.
+        let mut first = TestClient::get("http://localhost/").send(&service).await;
+        assert_eq!(first.status_code, Some(StatusCode::OK));
+        let etag = first.headers().get(ETAG).unwrap().clone();
+        let blocked = TestClient::get("http://localhost/").send(&service).await;
+        assert_eq!(blocked.status_code, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(first.take_string().await.unwrap(), "Hello World");
+
+        // 2. Matching If-None-Match computes ETag, replaces body with None (releasing permit immediately), and returns 304.
+        let not_modified = TestClient::get("http://localhost/")
+            .add_header(IF_NONE_MATCH, etag.clone(), true)
+            .send(&service)
+            .await;
+        assert_eq!(not_modified.status_code, Some(StatusCode::NOT_MODIFIED));
+        assert!(not_modified.body.is_none());
+
+        // 3. Permit was released by 304 replacement, so the next request succeeds immediately.
+        let mut next = TestClient::get("http://localhost/").send(&service).await;
+        assert_eq!(next.status_code, Some(StatusCode::OK));
+        assert_eq!(next.headers().get(ETAG), Some(&etag));
+        assert_eq!(next.take_string().await.unwrap(), "Hello World");
     }
 }

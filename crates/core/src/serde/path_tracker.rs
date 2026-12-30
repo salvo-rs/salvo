@@ -104,6 +104,24 @@ where
     deserialize_tracked(de, attach_field_path)
 }
 
+pub(crate) fn deserialize_with_root_key<'de, D, T>(key: &str, de: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let root = PathNode {
+        parent: None,
+        segment: PathSegment::Field(key),
+    };
+    let mut captured_path = None;
+    T::deserialize(TrackedDeserializer {
+        de,
+        parent: Some(&root),
+        captured_path: &mut captured_path,
+    })
+    .map_err(|err| attach_field_path(err, captured_path.as_deref()))
+}
+
 fn deserialize_tracked<'de, D, T>(
     de: D,
     map_error: impl FnOnce(D::Error, Option<&str>) -> D::Error,

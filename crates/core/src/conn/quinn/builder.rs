@@ -159,9 +159,12 @@ impl Builder {
         // remain available when their CONNECT handler takes over the connection.
         let mut resolving = FuturesUnordered::new();
         let mut shutting_down = false;
+        let mut accept_done = false;
         loop {
-            if shutting_down && resolving.is_empty() && requests.is_empty() {
-                raw_conn.close(0u32.into(), b"graceful shutdown");
+            if (shutting_down || accept_done) && resolving.is_empty() && requests.is_empty() {
+                if shutting_down {
+                    raw_conn.close(0u32.into(), b"graceful shutdown");
+                }
                 break;
             }
             let waiting_headers = !resolving.is_empty();
@@ -170,6 +173,17 @@ impl Builder {
                     if waiting_headers {
                         match conn.settings() {
                             Cow::Borrowed(settings) if settings.enable_webtransport() => {
+                                // Keep bidi acceptance paused for early WebTransport streams while
+                                // still driving peer control frames (GOAWAY / protocol errors).
+                                while let Poll::Ready(result) = conn.inner.poll_control(cx) {
+                                    match result {
+                                        Ok(salvo_http3::proto::frame::Frame::Goaway(_)) => {
+                                            conn.set_closing();
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => return Poll::Ready(Some(Err(error))),
+                                    }
+                                }
                                 return Poll::Pending;
                             }
                             Cow::Owned(_) => {
@@ -187,13 +201,15 @@ impl Builder {
                     let accepted = conn.accept();
                     tokio::pin!(accepted);
                     accepted.poll(cx).map(Some)
-                }) => {
+                }), if !accept_done => {
                     let Some(accepted) = accepted else {
                         continue;
                     };
                     match accepted {
                         Ok(Some(resolver)) => resolving.push(resolver.resolve_request()),
-                        Ok(None) => break,
+                        Ok(None) => {
+                            accept_done = true;
+                        }
                         Err(error) => {
                             if is_benign_connection_close(&error) {
                                 tracing::debug!(%error, "HTTP/3 connection closed");
@@ -205,6 +221,7 @@ impl Builder {
                     }
                     None
                 }
+                _ = raw_conn.closed(), if accept_done => return Ok(()),
                 resolved = resolving.next(), if !resolving.is_empty() => resolved,
                 completed = requests.join_next(), if !requests.is_empty() => {
                     if let Some(Err(error)) = completed {
@@ -352,22 +369,6 @@ impl Builder {
                     } else {
                         tracing::error!("error resolving request: {error:?}");
                     }
-                }
-            }
-        }
-        // GOAWAY may end acceptance before handlers finish. A disconnected
-        // peer can no longer receive responses, so drop the JoinSet promptly.
-        while !requests.is_empty() {
-            tokio::select! {
-                _ = raw_conn.closed() => return Ok(()),
-                completed = requests.join_next() => {
-                    if let Some(Err(error)) = completed {
-                        tracing::error!(?error, "HTTP/3 request task failed");
-                    }
-                }
-                _ = conn_ctrl.aborted() => {
-                    raw_conn.close(0u32.into(), b"aborted by handler");
-                    return Ok(());
                 }
             }
         }

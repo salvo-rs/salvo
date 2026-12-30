@@ -53,8 +53,10 @@ pub use req::h3::H3ReqBody;
 mod observed;
 mod res;
 pub use hyper::body::Incoming as HyperBody;
+#[doc(hidden)]
+pub use observed::ObservedBody;
 pub use observed::{BodyObservation, BodyOutcome};
-pub use res::ResBody;
+pub use res::{BufferedBody, ResBody};
 mod channel;
 use std::ops::{Deref, DerefMut};
 
