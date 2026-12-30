@@ -172,6 +172,103 @@ async fn health_aware_upstreams_fallback_to_least_recently_failed_preventing_bla
     assert!(!upstreams.is_ejected("http://n3"));
 }
 
+#[tokio::test]
+async fn health_aware_upstreams_distributes_evenly_across_healthy_nodes_when_subset_ejected() {
+    let req = Request::new();
+    let depot = Depot::new();
+
+    // Case 1: Contiguous leading block of ejected nodes `[F0, F1, F2, A, B]`
+    // must NOT bias traffic onto `A` (must alternate `A, B, A, B...` 50/50).
+    let contiguous = HealthAwareUpstreams::new([
+        "http://f0",
+        "http://f1",
+        "http://f2",
+        "http://a",
+        "http://b",
+    ])
+    .failure_threshold(1)
+    .ejection_duration(Duration::from_secs(60));
+    for failed in ["http://f0", "http://f1", "http://f2"] {
+        contiguous.report_result(failed, false);
+        assert!(contiguous.is_ejected(failed));
+    }
+
+    let mut count_a = 0usize;
+    let mut count_b = 0usize;
+    for i in 0..100 {
+        let chosen = contiguous.elect(&req, &depot).await.unwrap();
+        let expected = if i % 2 == 0 { "http://a" } else { "http://b" };
+        assert_eq!(chosen, expected, "iteration {i} broke round-robin");
+        if chosen == "http://a" {
+            count_a += 1;
+        } else if chosen == "http://b" {
+            count_b += 1;
+        }
+    }
+    assert_eq!(count_a, 50);
+    assert_eq!(count_b, 50);
+
+    // Case 2: Interleaved ejected nodes `[F0, A, F1, B, F2, C]`
+    // must rotate `A, B, C, A, B, C...` evenly (30 each over 90 elections).
+    let interleaved = HealthAwareUpstreams::new([
+        "http://f0",
+        "http://a",
+        "http://f1",
+        "http://b",
+        "http://f2",
+        "http://c",
+    ])
+    .failure_threshold(1)
+    .ejection_duration(Duration::from_secs(60));
+    for failed in ["http://f0", "http://f1", "http://f2"] {
+        interleaved.report_result(failed, false);
+        assert!(interleaved.is_ejected(failed));
+    }
+
+    let mut counts = [0usize; 3];
+    let expected_cycle = ["http://a", "http://b", "http://c"];
+    for i in 0..90 {
+        let chosen = interleaved.elect(&req, &depot).await.unwrap();
+        assert_eq!(chosen, expected_cycle[i % 3], "iteration {i} mismatch");
+        match chosen {
+            "http://a" => counts[0] += 1,
+            "http://b" => counts[1] += 1,
+            "http://c" => counts[2] += 1,
+            other => panic!("unexpected upstream elected: {other}"),
+        }
+    }
+    assert_eq!(counts, [30, 30, 30]);
+
+    // Case 3: > 16 healthy nodes (`20` nodes with `3` ejected -> `17` healthy nodes)
+    // exercises `overflow_healthy` beyond the 16-slot stack buffer.
+    let all_nodes: Vec<String> = (0..20).map(|i| format!("http://node-{i}")).collect();
+    let large = HealthAwareUpstreams::new(all_nodes.iter().cloned())
+        .failure_threshold(1)
+        .ejection_duration(Duration::from_secs(60));
+    let ejected_indices = [0usize, 5, 16];
+    for idx in ejected_indices {
+        large.report_result(&all_nodes[idx], false);
+        assert!(large.is_ejected(&all_nodes[idx]));
+    }
+    let expected_healthy: Vec<String> = (0..20)
+        .filter(|idx| !ejected_indices.contains(idx))
+        .map(|idx| all_nodes[idx].clone())
+        .collect();
+    assert_eq!(expected_healthy.len(), 17);
+
+    let mut per_healthy_hits = vec![0usize; expected_healthy.len()];
+    for i in 0..(expected_healthy.len() * 4) {
+        let chosen = large.elect(&req, &depot).await.unwrap();
+        let slot = i % expected_healthy.len();
+        assert_eq!(
+            chosen, expected_healthy[slot],
+            "large cluster iteration {i}"
+        );
+        per_healthy_hits[slot] += 1;
+    }
+    assert!(per_healthy_hits.iter().all(|&hits| hits == 4));
+}
+
 #[cfg(feature = "hyper-client")]
 #[tokio::test]
 async fn proxy_reports_status_timeouts_and_transport_errors_to_health_aware_upstreams() {
@@ -209,18 +306,27 @@ async fn proxy_reports_status_timeouts_and_transport_errors_to_health_aware_upst
         Proxy::new(health.clone(), client).response_timeout(Some(Duration::from_millis(80)));
     let service = Service::new(Router::with_path("{**rest}").goal(proxy));
 
-    // Request 1 hits url_a -> 503 Service Unavailable -> url_a ejected!
+    // Request 1 (ticket = 0, 3 healthy) hits url_a -> 503 Service Unavailable -> url_a ejected!
     let r1 = TestClient::get("http://gateway.test/ping")
         .send(&service)
         .await;
     assert_eq!(r1.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
     assert!(health.is_ejected(&url_a));
 
-    // Request 2 hits dead_url -> transport error (502 Bad Gateway) -> dead_url ejected!
-    let r2 = TestClient::get("http://gateway.test/ping")
+    // Request 2 (ticket = 1, 2 remaining non-ejected `[dead_url, url_b]`, 1 % 2 == 1) hits url_b!
+    let mut r2 = TestClient::get("http://gateway.test/ping")
         .send(&service)
         .await;
-    assert_eq!(r2.status_code, Some(StatusCode::BAD_GATEWAY));
+    assert_eq!(r2.status_code, Some(StatusCode::OK));
+    assert_eq!(r2.take_string().await.unwrap(), "node-b");
+    assert!(!health.is_ejected(&dead_url));
+
+    // Request 3 (ticket = 2, 2 % 2 == 0) hits dead_url -> transport error (502 Bad Gateway) ->
+    // dead_url ejected!
+    let r3 = TestClient::get("http://gateway.test/ping")
+        .send(&service)
+        .await;
+    assert_eq!(r3.status_code, Some(StatusCode::BAD_GATEWAY));
     assert!(health.is_ejected(&dead_url));
 
     // Subsequent requests route cleanly to healthy url_b!

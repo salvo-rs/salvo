@@ -528,17 +528,22 @@ impl Upstreams for HealthAwareUpstreams {
         if len == 0 {
             return Err(Error::other("upstreams is empty"));
         }
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let ticket = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let tie_start = ticket % len;
         let now = Instant::now();
 
-        let mut fallback_idx = start % len;
+        let mut stack_healthy = [0usize; 16];
+        let mut overflow_healthy: Vec<usize> = Vec::new();
+        let mut healthy_count = 0usize;
+
+        let mut fallback_idx = tie_start;
         let mut oldest_failure: Option<Instant> = None;
+        let mut best_tie_rank = len;
         let mut fallback_set = false;
 
-        for offset in 0..len {
-            let idx = start.wrapping_add(offset) % len;
+        for (idx, node) in self.nodes.iter().enumerate() {
             let (is_ejected, last_failure_at) = {
-                let guard = self.nodes[idx]
+                let guard = node
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -548,22 +553,47 @@ impl Upstreams for HealthAwareUpstreams {
                 )
             };
             if !is_ejected {
-                return Ok(self.nodes[idx].url.as_str());
+                if let Some(slot) = stack_healthy.get_mut(healthy_count) {
+                    *slot = idx;
+                } else {
+                    overflow_healthy.push(idx);
+                }
+                healthy_count += 1;
+                continue;
             }
+            if healthy_count > 0 {
+                continue;
+            }
+            let rotational_rank = (idx + len - tie_start) % len;
             let prefers_candidate = if !fallback_set {
                 true
             } else {
                 match (last_failure_at, oldest_failure) {
                     (None, Some(_)) => true,
-                    (Some(candidate_ts), Some(best_ts)) => candidate_ts < best_ts,
-                    _ => false,
+                    (Some(_), None) => false,
+                    (None, None) => rotational_rank < best_tie_rank,
+                    (Some(candidate_ts), Some(best_ts)) => {
+                        candidate_ts < best_ts
+                            || (candidate_ts == best_ts && rotational_rank < best_tie_rank)
+                    }
                 }
             };
             if prefers_candidate {
                 fallback_idx = idx;
                 oldest_failure = last_failure_at;
+                best_tie_rank = rotational_rank;
                 fallback_set = true;
             }
+        }
+
+        if healthy_count > 0 {
+            let slot = ticket % healthy_count;
+            let chosen = if slot < stack_healthy.len() {
+                stack_healthy[slot]
+            } else {
+                overflow_healthy[slot - stack_healthy.len()]
+            };
+            return Ok(self.nodes[chosen].url.as_str());
         }
 
         Ok(self.nodes[fallback_idx].url.as_str())
