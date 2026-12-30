@@ -42,6 +42,20 @@ impl HmacCipher {
         self
     }
 
+    /// Fallibly sets the length of the token (must be at least `8` bytes).
+    ///
+    /// Returns an error instead of panicking if `token_size < 8`.
+    #[inline]
+    pub fn try_token_size(mut self, token_size: usize) -> Result<Self, salvo_core::Error> {
+        if token_size < 8 {
+            return Err(salvo_core::Error::other(
+                "csrf token_size must be at least 8 bytes",
+            ));
+        }
+        self.token_size = token_size;
+        Ok(self)
+    }
+
     #[inline]
     fn hmac(&self) -> Hmac<Sha256> {
         Hmac::<Sha256>::new_from_slice(&self.hmac_key).expect("HMAC can take key of any size")
@@ -149,5 +163,14 @@ mod tests {
         let hmac_cipher = HmacCipher::new(hmac_key);
         let (token, proof) = hmac_cipher.generate();
         assert!(hmac_cipher.verify(&token, &proof));
+    }
+
+    #[test]
+    fn try_token_size_rejects_too_small_and_accepts_valid() {
+        assert!(HmacCipher::new([0u8; 32]).try_token_size(0).is_err());
+        assert!(HmacCipher::new([0u8; 32]).try_token_size(7).is_err());
+        let cipher = HmacCipher::new([0u8; 32]).try_token_size(8).unwrap();
+        let (token, proof) = cipher.generate();
+        assert!(cipher.verify(&token, &proof));
     }
 }

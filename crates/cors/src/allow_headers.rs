@@ -6,7 +6,7 @@ use salvo_core::http::header::{self, HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
 use super::inner::HeaderValueInner;
-use super::{Any, WILDCARD, separated_by_commas};
+use super::{Any, CorsError, WILDCARD, separated_by_commas};
 
 /// Holds configuration for how to set the [`Access-Control-Allow-Headers`][mdn] header.
 ///
@@ -28,6 +28,16 @@ impl AllowHeaders {
         Self(HeaderValueInner::Exact(WILDCARD.clone()))
     }
 
+    /// Set a single allowed header name without panicking on invalid input.
+    pub fn try_exact<T>(header: T) -> Result<Self, CorsError>
+    where
+        T: TryInto<HeaderName>,
+        T::Error: Into<CorsError>,
+    {
+        let name = header.try_into().map_err(Into::into)?;
+        Ok(Self(HeaderValueInner::Exact(HeaderValue::from(name))))
+    }
+
     /// Set multiple allowed headers
     ///
     /// See [`Cors::allow_headers`] for more details.
@@ -42,6 +52,20 @@ impl AllowHeaders {
             None => Self(HeaderValueInner::None),
             Some(v) => Self(HeaderValueInner::Exact(v)),
         }
+    }
+
+    /// Fallibly set multiple allowed headers without panicking on invalid header names.
+    pub fn try_list<I, T>(headers: I) -> Result<Self, CorsError>
+    where
+        I: IntoIterator<Item = T>,
+        T: TryInto<HeaderName>,
+        T::Error: Into<CorsError>,
+    {
+        let names = headers
+            .into_iter()
+            .map(|h| h.try_into().map_err(Into::into))
+            .collect::<Result<Vec<_>, CorsError>>()?;
+        Ok(Self::list(names))
     }
 
     /// Set allow headers by a closure
@@ -158,7 +182,27 @@ mod tests {
     use salvo_core::{Depot, Request};
 
     use super::super::inner::HeaderValueInner;
-    use super::{AllowHeaders, Any};
+    use super::{AllowHeaders, Any, CorsError};
+
+    #[test]
+    fn try_exact_and_try_list_validate_header_names() {
+        use std::error::Error as StdError;
+
+        let exact = AllowHeaders::try_exact("x-custom-header").unwrap();
+        assert!(matches!(exact.0, HeaderValueInner::Exact(ref v) if v == "x-custom-header"));
+
+        let list = AllowHeaders::try_list(["content-type", "authorization"]).unwrap();
+        assert!(
+            matches!(list.0, HeaderValueInner::Exact(ref v) if v == "content-type,authorization")
+        );
+
+        let bad_exact = AllowHeaders::try_exact("bad header\nname").unwrap_err();
+        assert!(matches!(bad_exact, CorsError::InvalidHeaderName(_)));
+        assert!(StdError::source(&bad_exact).is_some());
+
+        let bad_list = AllowHeaders::try_list(["content-type", "invalid header"]).unwrap_err();
+        assert!(matches!(bad_list, CorsError::InvalidHeaderName(_)));
+    }
 
     #[test]
     fn test_from_any() {

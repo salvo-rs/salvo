@@ -6,7 +6,7 @@ use salvo_core::http::header::{self, HeaderName, HeaderValue};
 use salvo_core::{Depot, Request};
 
 use super::inner::HeaderValueInner;
-use super::{Any, WILDCARD, separated_by_commas};
+use super::{Any, CorsError, WILDCARD, separated_by_commas};
 
 /// Holds configuration for how to set the [`Access-Control-Allow-Methods`][mdn] header.
 ///
@@ -38,6 +38,17 @@ impl AllowMethods {
         Self(HeaderValueInner::Exact(value))
     }
 
+    /// Fallibly set a single allowed method without panicking on invalid input.
+    pub fn try_exact<M>(method: M) -> Result<Self, CorsError>
+    where
+        M: TryInto<Method>,
+        M::Error: Into<CorsError>,
+    {
+        let method = method.try_into().map_err(Into::into)?;
+        let value = HeaderValue::from_str(method.as_str())?;
+        Ok(Self(HeaderValueInner::Exact(value)))
+    }
+
     /// Set multiple allowed methods
     ///
     /// See [`Cors::allow_methods`] for more details.
@@ -54,6 +65,26 @@ impl AllowMethods {
             None => Self(HeaderValueInner::None),
             Some(v) => Self(HeaderValueInner::Exact(v)),
         }
+    }
+
+    /// Fallibly set multiple allowed methods without panicking on invalid input.
+    pub fn try_list<I, M>(methods: I) -> Result<Self, CorsError>
+    where
+        I: IntoIterator<Item = M>,
+        M: TryInto<Method>,
+        M::Error: Into<CorsError>,
+    {
+        let methods = methods
+            .into_iter()
+            .map(|m| {
+                let method = m.try_into().map_err(Into::into)?;
+                HeaderValue::from_str(method.as_str()).map_err(CorsError::from)
+            })
+            .collect::<Result<Vec<_>, CorsError>>()?;
+        Ok(match separated_by_commas(methods.into_iter()) {
+            None => Self(HeaderValueInner::None),
+            Some(v) => Self(HeaderValueInner::Exact(v)),
+        })
     }
 
     /// Set allow methods by a closure
@@ -145,8 +176,27 @@ mod tests {
     use salvo_core::http::{Method, header};
     use salvo_core::{Depot, Request};
 
-    use super::{AllowMethods, Any};
+    use super::{AllowMethods, Any, CorsError};
     use crate::inner::HeaderValueInner;
+
+    #[test]
+    fn try_exact_and_try_list_validate_methods() {
+        use std::error::Error as StdError;
+
+        let exact = AllowMethods::try_exact("PATCH").unwrap();
+        assert!(matches!(exact.0, HeaderValueInner::Exact(ref v) if v == "PATCH"));
+        assert!(AllowMethods::try_exact(Method::GET).is_ok());
+
+        let list = AllowMethods::try_list(["GET", "DELETE"]).unwrap();
+        assert!(matches!(list.0, HeaderValueInner::Exact(ref v) if v == "GET,DELETE"));
+
+        let bad_exact = AllowMethods::try_exact("BAD METHOD").unwrap_err();
+        assert!(matches!(bad_exact, CorsError::InvalidMethod(_)));
+        assert!(StdError::source(&bad_exact).is_some());
+
+        let bad_list = AllowMethods::try_list(["GET", "INVALID\nMETHOD"]).unwrap_err();
+        assert!(matches!(bad_list, CorsError::InvalidMethod(_)));
+    }
 
     #[test]
     fn test_from_any() {

@@ -364,6 +364,47 @@ mod test {
         assert_eq!(depot.get_typed::<String>().unwrap(), "typed");
     }
 
+    #[test]
+    fn test_depot_insert_key_types_and_inner_map_contract() {
+        use std::borrow::Cow;
+
+        struct CustomKey(&'static str);
+
+        impl From<CustomKey> for String {
+            fn from(key: CustomKey) -> Self {
+                key.0.to_owned()
+            }
+        }
+
+        fn insert_non_static_str(depot: &mut Depot, key: &str, value: u32) {
+            depot.insert(key, value);
+        }
+
+        fn insert_non_static_cow(depot: &mut Depot, key: Cow<'_, str>, value: u32) {
+            depot.insert(key, value);
+        }
+
+        let mut depot = Depot::new();
+
+        let local = format!("k-{}", 1);
+        depot.insert(local.as_str(), 10_u32);
+        insert_non_static_str(&mut depot, local.as_str(), 10_u32);
+
+        let cow_local = format!("cow-{}", 2);
+        depot.insert(Cow::Borrowed(cow_local.as_str()), 20_u32);
+        insert_non_static_cow(&mut depot, Cow::Borrowed(cow_local.as_str()), 20_u32);
+
+        depot.insert(CustomKey("custom-key"), 30_u32);
+
+        let map: &HashMap<String, Box<dyn Any + Send + Sync>> = depot.inner();
+        assert!(map.get(&local).is_some());
+        assert!(map.get(&cow_local).is_some());
+
+        assert_eq!(depot.get::<u32>(&local).copied().unwrap(), 10);
+        assert_eq!(depot.get::<u32>(&cow_local).copied().unwrap(), 20);
+        assert_eq!(depot.get::<u32>("custom-key").copied().unwrap(), 30);
+    }
+
     #[tokio::test]
     async fn test_middleware_use_depot() {
         #[handler]

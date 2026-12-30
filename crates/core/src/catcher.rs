@@ -115,7 +115,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
 use std::fmt::{self, Debug, Formatter};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -175,6 +175,7 @@ const SALVO_LINK: &str = r#"<a href="https://salvo.rs" target="_blank">salvo</a>
 pub struct Catcher {
     goal: Arc<dyn Handler>,
     hoops: Vec<Arc<dyn Handler>>,
+    cached_chain: OnceLock<Arc<[Arc<dyn Handler>]>>,
 }
 impl Default for Catcher {
     /// Creates a new `Catcher` with [`DefaultGoal`] as its handler.
@@ -182,6 +183,7 @@ impl Default for Catcher {
         Self {
             goal: Arc::new(DefaultGoal::new()),
             hoops: vec![],
+            cached_chain: OnceLock::new(),
         }
     }
 }
@@ -196,6 +198,7 @@ impl Catcher {
         Self {
             goal: Arc::new(goal),
             hoops: vec![],
+            cached_chain: OnceLock::new(),
         }
     }
 
@@ -208,6 +211,7 @@ impl Catcher {
     /// Get current catcher's middlewares mutable reference.
     #[inline]
     pub fn hoops_mut(&mut self) -> &mut Vec<Arc<dyn Handler>> {
+        self.cached_chain = OnceLock::new();
         &mut self.hoops
     }
 
@@ -216,6 +220,7 @@ impl Catcher {
     #[must_use]
     pub fn hoop<H: Handler>(mut self, hoop: H) -> Self {
         self.hoops.push(Arc::new(hoop));
+        self.cached_chain = OnceLock::new();
         self
     }
 
@@ -232,6 +237,7 @@ impl Catcher {
             inner: hoop,
             filter,
         }));
+        self.cached_chain = OnceLock::new();
         self
     }
 
@@ -243,10 +249,16 @@ impl Catcher {
         res: &mut Response,
         conn: crate::ConnCtrl,
     ) {
-        let mut ctrl = FlowCtrl::for_catcher(
-            self.hoops.iter().chain([&self.goal]).cloned().collect(),
-            conn,
-        );
+        let chain = self
+            .cached_chain
+            .get_or_init(|| {
+                let mut handlers = Vec::with_capacity(self.hoops.len() + 1);
+                handlers.extend(self.hoops.iter().cloned());
+                handlers.push(self.goal.clone());
+                Arc::from(handlers)
+            })
+            .clone();
+        let mut ctrl = FlowCtrl::for_catcher_chain(chain, conn);
         ctrl.call_next(req, depot, res).await;
     }
 }
@@ -786,6 +798,45 @@ mod tests {
         }
 
         assert_eq!(access(&service, "notfound").await, "Custom 404 Error Page");
+    }
+
+    #[tokio::test]
+    async fn catcher_reuses_cached_chain_and_invalidates_on_hoop_mutations() {
+        let mut catcher = Catcher::default();
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        res.status_code(StatusCode::NOT_FOUND);
+        catcher
+            .catch(&mut req, &mut depot, &mut res, crate::ConnCtrl::new())
+            .await;
+
+        let first_ptr = catcher.cached_chain.get().map(Arc::as_ptr).unwrap();
+
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        res.status_code(StatusCode::NOT_FOUND);
+        catcher
+            .catch(&mut req, &mut depot, &mut res, crate::ConnCtrl::new())
+            .await;
+        assert_eq!(
+            catcher.cached_chain.get().map(Arc::as_ptr).unwrap(),
+            first_ptr
+        );
+
+        catcher.hoops_mut().push(Arc::new(handle404));
+        assert!(catcher.cached_chain.get().is_none());
+
+        let mut req = Request::new();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        res.status_code(StatusCode::NOT_FOUND);
+        catcher
+            .catch(&mut req, &mut depot, &mut res, crate::ConnCtrl::new())
+            .await;
+        assert!(catcher.cached_chain.get().is_some());
+        assert_eq!(catcher.hoops().len(), 1);
     }
 
     #[cfg(feature = "rfc9457")]

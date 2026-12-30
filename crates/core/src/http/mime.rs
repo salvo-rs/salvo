@@ -66,6 +66,8 @@ fn without_quality(mime: &Mime) -> Mime {
         .unwrap_or_else(|_| mime.essence_str().parse().expect("MIME essence is valid"))
 }
 
+const MAX_ACCEPT_RANGES: usize = 64;
+
 fn accepted_ranges(req: &Request) -> Vec<(Mime, u16)> {
     let mut ranges = Vec::new();
     for field in req.headers().get_all(crate::http::header::ACCEPT) {
@@ -88,6 +90,9 @@ fn accepted_ranges(req: &Request) -> Vec<(Mime, u16)> {
                             .map(|q| quality(q.as_str()))
                             .unwrap_or(1000);
                         ranges.push((mime, quality));
+                        if ranges.len() >= MAX_ACCEPT_RANGES {
+                            return ranges;
+                        }
                     }
                     start = index + 1;
                 }
@@ -207,5 +212,79 @@ mod tests {
             .insert(ACCEPT, HeaderValue::from_static("application/javascript"));
         let mime = guess_accept_mime(&req, None);
         assert_eq!(mime, "application/javascript".parse::<Mime>().unwrap());
+    }
+
+    #[test]
+    fn negotiate_accept_mime_honors_q_zero_specificity_exclusions() {
+        let offered = [mime::TEXT_HTML, mime::TEXT_PLAIN, mime::APPLICATION_JSON];
+
+        // RFC 9110 §12.5.1: explicit `text/html;q=0` is more specific than `*/*;q=0.8`,
+        // so `text/html` must be excluded and fallback `text/plain` selected.
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("text/html;q=0, */*;q=0.8"));
+        assert_eq!(
+            negotiate_accept_mime(&req, &offered),
+            Some(mime::TEXT_PLAIN)
+        );
+
+        // Subtype wildcard exclusion `text/*;q=0` excludes both `text/html` and `text/plain`,
+        // selecting `application/json` under `*/*;q=0.8`.
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("text/*;q=0, */*;q=0.8"));
+        assert_eq!(
+            negotiate_accept_mime(&req, &offered),
+            Some(mime::APPLICATION_JSON)
+        );
+
+        // Explicit exclusion without wildcard match returns `None`.
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("text/html;q=0"));
+        assert_eq!(negotiate_accept_mime(&req, &[mime::TEXT_HTML]), None);
+    }
+
+    #[test]
+    fn accepted_ranges_caps_at_max_accept_ranges() {
+        let mut many_ranges: Vec<String> = (0..MAX_ACCEPT_RANGES)
+            .map(|idx| format!("application/x-filler-{idx};q=0.1"))
+            .collect();
+        // Append trailing high-priority ranges past the cap; they must be ignored.
+        for idx in 0..128 {
+            many_ranges.push(format!("text/plain;q=1.0, application/x-extra-{idx};q=0.9"));
+        }
+        let header_val = HeaderValue::from_str(&many_ranges.join(", ")).unwrap();
+
+        let mut req = Request::default();
+        req.headers_mut().insert(ACCEPT, header_val);
+        req.headers_mut()
+            .append(ACCEPT, HeaderValue::from_static("application/json;q=1.0"));
+
+        let parsed = accepted_ranges(&req);
+        assert_eq!(parsed.len(), MAX_ACCEPT_RANGES);
+        assert_eq!(
+            negotiate_accept_mime(&req, &[mime::TEXT_PLAIN, mime::APPLICATION_JSON]),
+            None
+        );
+
+        // A valid match placed within the first `MAX_ACCEPT_RANGES` entries still succeeds,
+        // including `q=0` exclusions paired with `*/*`.
+        let mut within_cap: Vec<String> = (0..(MAX_ACCEPT_RANGES - 2))
+            .map(|idx| format!("application/x-filler-{idx};q=0.1"))
+            .collect();
+        within_cap.push("text/html;q=0".to_owned());
+        within_cap.push("*/*;q=0.5".to_owned());
+        within_cap.push("text/html;q=1.0".to_owned());
+        let mut req = Request::default();
+        req.headers_mut().insert(
+            ACCEPT,
+            HeaderValue::from_str(&within_cap.join(", ")).unwrap(),
+        );
+        assert_eq!(accepted_ranges(&req).len(), MAX_ACCEPT_RANGES);
+        assert_eq!(
+            negotiate_accept_mime(&req, &[mime::TEXT_HTML, mime::TEXT_PLAIN]),
+            Some(mime::TEXT_PLAIN)
+        );
     }
 }

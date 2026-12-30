@@ -36,8 +36,15 @@
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::fmt::{self, Display, Formatter};
+
 use bytes::{BufMut, BytesMut};
-use salvo_core::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use salvo_core::http::header::{
+    self, HeaderMap, HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue,
+};
+use salvo_core::http::method::InvalidMethod;
 use salvo_core::http::{Method, Request, Response, StatusCode};
 use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 
@@ -61,6 +68,93 @@ pub use self::max_age::MaxAge;
 pub use self::vary::Vary;
 
 static WILDCARD: HeaderValue = HeaderValue::from_static("*");
+
+/// Error returned when constructing or validating a CORS configuration.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CorsError {
+    /// An invalid HTTP header name was supplied.
+    InvalidHeaderName(InvalidHeaderName),
+    /// An invalid HTTP header value was supplied.
+    InvalidHeaderValue(InvalidHeaderValue),
+    /// An invalid HTTP method was supplied.
+    InvalidMethod(InvalidMethod),
+    /// Wildcard origin (`*`) was passed to [`AllowOrigin::try_list`] instead of
+    /// [`AllowOrigin::any`].
+    WildcardOriginInList,
+    /// `Access-Control-Allow-Credentials: true` cannot be combined with
+    /// `Access-Control-Allow-Headers: *`.
+    CredentialsWithWildcardHeaders,
+    /// `Access-Control-Allow-Credentials: true` cannot be combined with
+    /// `Access-Control-Allow-Methods: *`.
+    CredentialsWithWildcardMethods,
+    /// `Access-Control-Allow-Credentials: true` cannot be combined with
+    /// `Access-Control-Allow-Origin: *`.
+    CredentialsWithWildcardOrigin,
+    /// `Access-Control-Allow-Credentials: true` cannot be combined with
+    /// `Access-Control-Expose-Headers: *`.
+    CredentialsWithWildcardExposeHeaders,
+}
+
+impl Display for CorsError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHeaderName(err) => write!(f, "invalid CORS header name: {err}"),
+            Self::InvalidHeaderValue(err) => write!(f, "invalid CORS header value: {err}"),
+            Self::InvalidMethod(err) => write!(f, "invalid CORS method: {err}"),
+            Self::WildcardOriginInList => f.write_str(
+                "Wildcard origin (`*`) cannot be passed to `AllowOrigin::try_list`. Use `AllowOrigin::any()` instead",
+            ),
+            Self::CredentialsWithWildcardHeaders => f.write_str(
+                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Headers: *`",
+            ),
+            Self::CredentialsWithWildcardMethods => f.write_str(
+                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Methods: *`",
+            ),
+            Self::CredentialsWithWildcardOrigin => f.write_str(
+                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Origin: *`",
+            ),
+            Self::CredentialsWithWildcardExposeHeaders => f.write_str(
+                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Expose-Headers: *`",
+            ),
+        }
+    }
+}
+
+impl StdError for CorsError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::InvalidHeaderName(err) => Some(err),
+            Self::InvalidHeaderValue(err) => Some(err),
+            Self::InvalidMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<Infallible> for CorsError {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl From<InvalidHeaderName> for CorsError {
+    fn from(err: InvalidHeaderName) -> Self {
+        Self::InvalidHeaderName(err)
+    }
+}
+
+impl From<InvalidHeaderValue> for CorsError {
+    fn from(err: InvalidHeaderValue) -> Self {
+        Self::InvalidHeaderValue(err)
+    }
+}
+
+impl From<InvalidMethod> for CorsError {
+    fn from(err: InvalidMethod) -> Self {
+        Self::InvalidMethod(err)
+    }
+}
 
 /// Represents a wildcard value (`*`) used with some CORS headers such as
 /// [`Cors::allow_methods`].
@@ -417,36 +511,40 @@ impl Cors {
     }
 
     /// Returns a new `CorsHandler` using current cors settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `allow_credentials(true)` is combined with wildcard (`*`) origins,
+    /// headers, methods, or exposed headers. Use [`Self::try_into_handler`] for a
+    /// non-panicking alternative.
     pub fn into_handler(self) -> CorsHandler {
         CorsHandler::new(self, CallNext::default())
     }
 
-    fn ensure_usable_cors_rules(&self) {
+    /// Fallibly validates current CORS settings and returns a new [`CorsHandler`].
+    ///
+    /// Returns [`Err(CorsError)`](CorsError) instead of panicking when static
+    /// `allow_credentials(true)` rules conflict with a wildcard (`*`) header.
+    pub fn try_into_handler(&self) -> Result<CorsHandler, CorsError> {
+        CorsHandler::try_new(self.clone(), CallNext::default())
+    }
+
+    fn validate_cors_rules(&self) -> Result<(), CorsError> {
         if self.allow_credentials.is_true() {
-            assert!(
-                !self.allow_headers.is_wildcard(),
-                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` \
-                 with `Access-Control-Allow-Headers: *`"
-            );
-
-            assert!(
-                !self.allow_methods.is_wildcard(),
-                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` \
-                 with `Access-Control-Allow-Methods: *`"
-            );
-
-            assert!(
-                !self.allow_origin.is_wildcard(),
-                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` \
-                 with `Access-Control-Allow-Origin: *`"
-            );
-
-            assert!(
-                !self.expose_headers.is_wildcard(),
-                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` \
-                 with `Access-Control-Expose-Headers: *`"
-            );
+            if self.allow_headers.is_wildcard() {
+                return Err(CorsError::CredentialsWithWildcardHeaders);
+            }
+            if self.allow_methods.is_wildcard() {
+                return Err(CorsError::CredentialsWithWildcardMethods);
+            }
+            if self.allow_origin.is_wildcard() {
+                return Err(CorsError::CredentialsWithWildcardOrigin);
+            }
+            if self.expose_headers.is_wildcard() {
+                return Err(CorsError::CredentialsWithWildcardExposeHeaders);
+            }
         }
+        Ok(())
     }
 }
 
@@ -478,9 +576,21 @@ pub struct CorsHandler {
 }
 impl CorsHandler {
     /// Create a new `CorsHandler`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `allow_credentials(true)` is combined with wildcard (`*`) origins,
+    /// headers, methods, or exposed headers. Use [`Self::try_new`] for a
+    /// non-panicking alternative.
     pub fn new(cors: Cors, call_next: CallNext) -> Self {
-        cors.ensure_usable_cors_rules();
-        Self { cors, call_next }
+        Self::try_new(cors, call_next).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Fallibly create a new `CorsHandler`, returning [`CorsError`] if the static
+    /// CORS configuration is invalid.
+    pub fn try_new(cors: Cors, call_next: CallNext) -> Result<Self, CorsError> {
+        cors.validate_cors_rules()?;
+        Ok(Self { cors, call_next })
     }
 }
 
@@ -1353,5 +1463,63 @@ mod tests {
             .send(&explicit_null_mirror)
             .await;
         assert_eq!(opted_in.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+    }
+
+    #[test]
+    fn try_into_handler_and_try_new_reject_credentials_with_wildcards() {
+        let origin_err = Cors::new()
+            .allow_origin(Any)
+            .allow_credentials(true)
+            .try_into_handler()
+            .unwrap_err();
+        assert!(matches!(
+            origin_err,
+            CorsError::CredentialsWithWildcardOrigin
+        ));
+        assert!(
+            origin_err
+                .to_string()
+                .contains("Access-Control-Allow-Origin: *")
+        );
+        assert!(StdError::source(&origin_err).is_none());
+
+        let headers_err = Cors::new()
+            .allow_headers(Any)
+            .allow_credentials(true)
+            .try_into_handler()
+            .unwrap_err();
+        assert!(matches!(
+            headers_err,
+            CorsError::CredentialsWithWildcardHeaders
+        ));
+
+        let methods_err = Cors::new()
+            .allow_methods(Any)
+            .allow_credentials(true)
+            .try_into_handler()
+            .unwrap_err();
+        assert!(matches!(
+            methods_err,
+            CorsError::CredentialsWithWildcardMethods
+        ));
+
+        let expose_err = CorsHandler::try_new(
+            Cors::new().expose_headers(Any).allow_credentials(true),
+            CallNext::After,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            expose_err,
+            CorsError::CredentialsWithWildcardExposeHeaders
+        ));
+
+        let valid = Cors::new()
+            .allow_origin(AllowOrigin::try_exact("https://trusted.example").unwrap())
+            .allow_headers(AllowHeaders::try_list(["authorization", "content-type"]).unwrap())
+            .allow_methods(AllowMethods::try_list(["GET", "POST"]).unwrap())
+            .expose_headers(ExposeHeaders::try_exact("x-request-id").unwrap())
+            .allow_credentials(true);
+        assert!(valid.try_into_handler().is_ok());
+        assert!(CorsHandler::try_new(valid, CallNext::Before).is_ok());
     }
 }
