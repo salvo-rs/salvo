@@ -120,7 +120,7 @@ h3-datagram = { workspace = true, optional = true }
 headers = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["client", "server"] }
+hyper = { workspace = true, features = ["server"] }
 indexmap = { workspace = true }
 mime = { workspace = true }
 mime-infer = { workspace = true, optional = true }
@@ -177,6 +177,7 @@ base64 = { workspace = true }
 brotli = { workspace = true, features = ["default"] }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true, features = ["default"] }
+hyper = { workspace = true, features = ["client"] }
 rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 serde_urlencoded = { workspace = true }
 tempfile = { workspace = true }

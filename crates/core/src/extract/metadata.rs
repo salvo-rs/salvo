@@ -86,6 +86,8 @@ pub struct Metadata {
     pub rename_all: Option<RenameRule>,
     /// Rename rule for all fields of this type defined by serde.
     pub serde_rename_all: Option<RenameRule>,
+    /// Reject unconsumed keys in map-like request sources (`#[serde(deny_unknown_fields)]`).
+    pub deny_unknown_fields: bool,
 }
 
 impl Metadata {
@@ -98,6 +100,7 @@ impl Metadata {
             fields: vec![],
             rename_all: None,
             serde_rename_all: None,
+            deny_unknown_fields: false,
         }
     }
 
@@ -143,10 +146,76 @@ impl Metadata {
         self
     }
 
+    /// Configure whether unconsumed keys in map-like request sources should be rejected.
+    #[must_use]
+    pub const fn deny_unknown_fields(mut self, deny_unknown_fields: bool) -> Self {
+        self.deny_unknown_fields = deny_unknown_fields;
+        self
+    }
+
+    /// Check whether every field in this metadata comes solely from a JSON body without
+    /// Salvo-specific renames, aliases, delimiters, or flattened sub-extractors.
+    pub(crate) fn is_pure_json_body(&self) -> bool {
+        if self.rename_all.is_some() || self.fields.is_empty() {
+            return false;
+        }
+        self.fields.iter().all(|field| {
+            if field.flatten
+                || field.defaulted
+                || field.value_delimiter.is_some()
+                || field.rename.is_some()
+                || !field.aliases.is_empty()
+            {
+                return false;
+            }
+            let sources = if !field.sources.is_empty() {
+                &field.sources
+            } else {
+                &self.default_sources
+            };
+            !sources.is_empty()
+                && sources.iter().all(|source| {
+                    source.from == SourceFrom::Body
+                        && matches!(source.parser, SourceParser::Json | SourceParser::Smart)
+                })
+        })
+    }
+
+    pub(crate) fn has_deny_unknown_fields(&self) -> bool {
+        self.deny_unknown_fields
+            || self.fields.iter().any(|field| {
+                field.flatten && field.metadata.is_some_and(Self::has_deny_unknown_fields)
+            })
+    }
+
+    pub(crate) fn has_leaf_fields(&self) -> bool {
+        self.fields.iter().any(|field| {
+            if field.flatten {
+                field.metadata.is_some_and(Self::has_leaf_fields)
+            } else {
+                true
+            }
+        })
+    }
+
     /// Check is this type has body required.
     pub(crate) fn has_body_required(&self) -> bool {
+        self.has_body_required_with_deny(false)
+    }
+
+    fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
+        let active_deny = inherited_deny || self.deny_unknown_fields;
+        if active_deny
+            && !self.has_leaf_fields()
+            && self
+                .default_sources
+                .iter()
+                .any(|source| source.from == SourceFrom::Body)
+        {
+            return true;
+        }
         self.fields.iter().any(|field| {
-            field.has_body_required()
+            field.has_body_required_with_deny(active_deny)
                 || (field.sources.is_empty()
                     && !field.flatten
                     && self
@@ -267,11 +336,14 @@ impl Field {
     }
 
     /// Check is this field has body required.
-    pub(crate) fn has_body_required(&self) -> bool {
+    pub(crate) fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
         self.sources.iter().any(|s| s.from == SourceFrom::Body)
             // Flattened fields deserialize from the same request payload, so their
             // descendants must participate in deciding whether to read the body.
-            || (self.flatten && self.metadata.is_some_and(Metadata::has_body_required))
+            || (self.flatten
+                && self
+                    .metadata
+                    .is_some_and(|metadata| metadata.has_body_required_with_deny(inherited_deny)))
     }
 }
 

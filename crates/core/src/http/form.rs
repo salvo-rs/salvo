@@ -123,6 +123,12 @@ pub struct FormData {
     #[cfg(feature = "multipart")]
     #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
     pub files: MultiMap<String, FilePart>,
+    // Declared after `files` so `files` drop first and enqueue their unretained paths
+    // into `SharedTempDir::pending_deletes` before `RequestTempGuard::drop` flushes
+    // them in a single `spawn_blocking` job (without implementing `Drop` on `FormData`,
+    // keeping `pub fields` and `pub files` movable out of `FormData`).
+    #[cfg(feature = "multipart")]
+    shared_temp_dir: Option<RequestTempGuard>,
 }
 
 impl FormData {
@@ -137,6 +143,8 @@ impl FormData {
             fields: MultiMap::new(),
             #[cfg(feature = "multipart")]
             files: MultiMap::new(),
+            #[cfg(feature = "multipart")]
+            shared_temp_dir: None,
         }
     }
 
@@ -206,11 +214,24 @@ impl FormData {
             }
             if let Some(name) = field.name().map(|s| s.to_owned()) {
                 if field.file_name().is_some() {
-                    form_data.files.insert(
-                        name,
-                        FilePart::create_with_directory(&mut field, create_directory.clone())
-                            .await?,
-                    );
+                    let (file_part, guard) = if let Some(guard) = &form_data.shared_temp_dir {
+                        let part =
+                            FilePart::create_in_shared_directory(&mut field, guard.shared_dir())
+                                .await?;
+                        (part, None)
+                    } else {
+                        let (part, shared_dir) = FilePart::create_with_shared_directory(
+                            &mut field,
+                            create_directory.clone(),
+                            true,
+                        )
+                        .await?;
+                        (part, Some(RequestTempGuard(Some(shared_dir))))
+                    };
+                    if let Some(guard) = guard {
+                        form_data.shared_temp_dir = Some(guard);
+                    }
+                    form_data.files.insert(name, file_part);
                 } else {
                     form_data.fields.insert(name, field.text().await?);
                 }
@@ -229,6 +250,12 @@ impl Default for FormData {
 cfg_feature! {
     #![feature = "multipart"]
 
+#[derive(Clone, Debug)]
+enum CachedContentType {
+    Cached(Option<Mime>),
+    Dirty,
+}
+
 /// A file that is to be inserted into a `multipart/*` or alternatively an uploaded file that
 /// was received as part of `multipart/*` parsing.
 #[derive(Clone, Debug)]
@@ -236,6 +263,7 @@ pub struct FilePart {
     name: Option<String>,
     /// The headers of the part
     headers: HeaderMap,
+    content_type: CachedContentType,
     /// A temporary file containing the file content
     path: PathBuf,
     /// Optionally, the size of the file.  This is filled when multiparts are parsed, but is
@@ -246,9 +274,108 @@ pub struct FilePart {
 }
 
 #[derive(Debug)]
+struct SharedTempDir {
+    path: PathBuf,
+    has_retained_files: AtomicBool,
+    batch_active: AtomicBool,
+    cleaned_in_batch: AtomicBool,
+    pending_deletes: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl SharedTempDir {
+    fn from_temp_dir(directory: tempfile::TempDir, batch_active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            path: directory.keep(),
+            has_retained_files: AtomicBool::new(false),
+            batch_active: AtomicBool::new(batch_active),
+            cleaned_in_batch: AtomicBool::new(false),
+            pending_deletes: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl Drop for SharedTempDir {
+    fn drop(&mut self) {
+        let pending = std::mem::take(
+            &mut *self
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let remove_dir = !self.cleaned_in_batch.load(Ordering::Relaxed)
+            && !self.has_retained_files.load(Ordering::Acquire);
+        if pending.is_empty() && !remove_dir {
+            return;
+        }
+        let path = self.path.clone();
+        let cleanup = move || {
+            for file in &pending {
+                remove_temporary_upload_file(file);
+            }
+            if remove_dir {
+                remove_temporary_upload_dir(&path);
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RequestTempGuard(Option<Arc<SharedTempDir>>);
+
+impl RequestTempGuard {
+    fn shared_dir(&self) -> Arc<SharedTempDir> {
+        Arc::clone(self.0.as_ref().expect("shared temp dir initialized"))
+    }
+}
+
+impl Drop for RequestTempGuard {
+    fn drop(&mut self) {
+        let Some(dir) = self.0.take() else {
+            return;
+        };
+        dir.batch_active.store(false, Ordering::Release);
+        let mut paths = std::mem::take(
+            &mut *dir
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let is_last_owner = Arc::strong_count(&dir) == 1;
+        if paths.is_empty() && (!is_last_owner || dir.has_retained_files.load(Ordering::Acquire)) {
+            return;
+        }
+        let cleanup = move || {
+            for path in &paths {
+                remove_temporary_upload_file(path);
+            }
+            paths = std::mem::take(
+                &mut *dir
+                    .pending_deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for path in &paths {
+                remove_temporary_upload_file(path);
+            }
+            finalize_shared_temp_dir(dir);
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct TemporaryUpload {
     path: PathBuf,
-    temp_dir: PathBuf,
+    temp_dir: Option<Arc<SharedTempDir>>,
     delete_on_drop: AtomicBool,
 }
 
@@ -290,15 +417,20 @@ impl FilePart {
     }
     /// Get headers mutable reference.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.content_type = CachedContentType::Dirty;
         &mut self.headers
     }
     /// Get content type.
     #[inline]
     pub fn content_type(&self) -> Option<Mime> {
-        self.headers
-            .get(CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.parse().ok())
+        match &self.content_type {
+            CachedContentType::Cached(mime) => mime.clone(),
+            CachedContentType::Dirty => self
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| v.parse().ok()),
+        }
     }
     /// Get file path.
     #[inline]
@@ -319,7 +451,10 @@ impl FilePart {
     /// after the last clone is dropped.
     #[inline]
     pub fn do_not_delete_on_drop(&mut self) {
-        self.storage.delete_on_drop.store(false, Ordering::Relaxed);
+        self.storage.delete_on_drop.store(false, Ordering::Release);
+        if let Some(dir) = &self.storage.temp_dir {
+            dir.has_retained_files.store(true, Ordering::Release);
+        }
     }
 
     /// Create a new temporary FilePart (when created this way, the file will be
@@ -357,21 +492,65 @@ impl FilePart {
         S::Ok: Into<Bytes>,
         S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        let (part, _) = Self::create_with_shared_directory(field, create_directory, false).await?;
+        Ok(part)
+    }
+
+    async fn create_with_shared_directory<S>(
+        field: &mut Field<'_, S>,
+        create_directory: impl FnOnce() -> std::io::Result<tempfile::TempDir> + Send + 'static,
+        batch_active: bool,
+    ) -> Result<(Self, Arc<SharedTempDir>), ParseError>
+    where
+        S: TryStream,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        Self::create_inner(field, move || {
+            create_directory().map(|dir| SharedTempDir::from_temp_dir(dir, batch_active))
+        })
+        .await
+    }
+
+    async fn create_in_shared_directory<S>(
+        field: &mut Field<'_, S>,
+        shared_dir: Arc<SharedTempDir>,
+    ) -> Result<Self, ParseError>
+    where
+        S: TryStream,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (part, _) = Self::create_inner(field, move || Ok(shared_dir)).await?;
+        Ok(part)
+    }
+
+    async fn create_inner<S>(
+        field: &mut Field<'_, S>,
+        resolve_directory: impl FnOnce() -> std::io::Result<Arc<SharedTempDir>> + Send + 'static,
+    ) -> Result<(Self, Arc<SharedTempDir>), ParseError>
+    where
+        S: TryStream,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let name = field.file_name().map(sanitize_upload_name);
         let extension = upload_extension(name.as_deref()).to_owned();
-        let mut writer = tokio::task::spawn_blocking(move || -> std::io::Result<UploadWriter> {
-            let directory = create_directory()?;
-            let path = directory
-                .path()
-                .join(format!("{}.{}", text_nonce(), extension));
-            let storage = Arc::new(TemporaryUpload {
-                path: path.clone(),
-                temp_dir: directory.keep(),
-                delete_on_drop: AtomicBool::new(true),
-            });
-            let file = std::fs::File::create(path)?;
-            Ok(UploadWriter { file, storage })
-        })
+        let (mut writer, shared_dir) = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(UploadWriter, Arc<SharedTempDir>)> {
+                let directory = resolve_directory()?;
+                let path = directory
+                    .path
+                    .join(format!("{}.{}", text_nonce(), extension));
+                let storage = Arc::new(TemporaryUpload {
+                    path: path.clone(),
+                    temp_dir: Some(Arc::clone(&directory)),
+                    delete_on_drop: AtomicBool::new(true),
+                });
+                let file = std::fs::File::create(path)?;
+                Ok((UploadWriter { file, storage }, directory))
+            },
+        )
         .await
         .map_err(ParseError::other)??;
         const WRITE_BUFFER_SIZE: usize = 64 * 1024;
@@ -406,13 +585,18 @@ impl FilePart {
             })
             .await
             .map_err(ParseError::other)??;
-        Ok(Self {
-            name,
-            headers: field.headers().to_owned(),
-            path: storage.path.clone(),
-            size,
-            storage,
-        })
+        let content_type = CachedContentType::Cached(field.content_type().cloned());
+        Ok((
+            Self {
+                name,
+                headers: field.headers().to_owned(),
+                content_type,
+                path: storage.path.clone(),
+                size,
+                storage,
+            },
+            shared_dir,
+        ))
     }
 }
 
@@ -446,7 +630,7 @@ fn temporary_directory() -> std::io::Result<tempfile::TempDir> {
     Builder::new().prefix("salvo_http_multipart").tempdir()
 }
 
-fn cleanup_temporary_upload(path: &Path, temp_dir: &Path) {
+fn remove_temporary_upload_file(path: &Path) {
     // Log warnings if cleanup fails to help identify potential disk space issues.
     if let Err(e) = std::fs::remove_file(path) {
         // Only log if the file still exists (ENOENT is expected if already cleaned up).
@@ -458,6 +642,9 @@ fn cleanup_temporary_upload(path: &Path, temp_dir: &Path) {
             );
         }
     }
+}
+
+fn remove_temporary_upload_dir(temp_dir: &Path) {
     if let Err(e) = std::fs::remove_dir(temp_dir) {
         // Only log if directory still exists and is not empty.
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -470,16 +657,85 @@ fn cleanup_temporary_upload(path: &Path, temp_dir: &Path) {
     }
 }
 
+fn finalize_shared_temp_dir(temp_dir: Arc<SharedTempDir>) {
+    if let Ok(dir) = Arc::try_unwrap(temp_dir) {
+        let pending = std::mem::take(
+            &mut *dir
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for path in &pending {
+            remove_temporary_upload_file(path);
+        }
+        dir.cleaned_in_batch.store(true, Ordering::Relaxed);
+        if !dir.has_retained_files.load(Ordering::Acquire) {
+            remove_temporary_upload_dir(&dir.path);
+        }
+    }
+}
+
 impl Drop for TemporaryUpload {
     fn drop(&mut self) {
-        if self.delete_on_drop.load(Ordering::Relaxed) {
-            let temp_dir = self.temp_dir.clone();
-            let path = self.path.clone();
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::spawn_blocking(move || cleanup_temporary_upload(&path, &temp_dir));
-            } else {
-                cleanup_temporary_upload(&path, &temp_dir);
+        let temp_dir = self.temp_dir.take();
+        let delete_file = self.delete_on_drop.load(Ordering::Acquire);
+        if let Some(dir) = &temp_dir
+            && dir.batch_active.load(Ordering::Acquire)
+        {
+            if delete_file {
+                dir.pending_deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(self.path.clone());
             }
+            if dir.batch_active.load(Ordering::Acquire) {
+                return;
+            }
+            let reclaimed = std::mem::take(
+                &mut *dir
+                    .pending_deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            if reclaimed.is_empty() {
+                return;
+            }
+            let temp_dir = temp_dir.clone();
+            let cleanup = move || {
+                for path in &reclaimed {
+                    remove_temporary_upload_file(path);
+                }
+                if let Some(dir) = temp_dir {
+                    finalize_shared_temp_dir(dir);
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(cleanup);
+            } else {
+                cleanup();
+            }
+            return;
+        }
+
+        let is_last_dir_owner = temp_dir
+            .as_ref()
+            .is_some_and(|dir| Arc::strong_count(dir) == 1);
+        if !delete_file && !is_last_dir_owner {
+            return;
+        }
+        let path = self.path.clone();
+        let cleanup = move || {
+            if delete_file {
+                remove_temporary_upload_file(&path);
+            }
+            if let Some(dir) = temp_dir {
+                finalize_shared_temp_dir(dir);
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -693,12 +949,10 @@ mod tests {
         sender.send(Ok::<_, std::io::Error>(Bytes::from_static(
             b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\ndata\r\n--b\r\nContent-Disposition: form-data; name=\"pending\"; filename=\"y\"\r\n\r\nwaiting",
         ))).await.unwrap();
-        let second_file_started = Arc::new(tokio::sync::Notify::new());
-        let notify = second_file_started.clone();
         let created = Arc::new(AtomicUsize::new(0));
         let count = created.clone();
-        let first_directory = Arc::new(std::sync::Mutex::new(None));
-        let first = first_directory.clone();
+        let shared_directory = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let shared = shared_directory.clone();
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async {
             receiver.recv().await.map(|frame| (frame, receiver))
         });
@@ -713,48 +967,53 @@ mod tests {
             FormLimits::default(),
             move || {
                 let directory = Builder::new().tempdir_in(&root_path)?;
-                match count.fetch_add(1, Ordering::Relaxed) {
-                    0 => *first.lock().unwrap() = Some(directory.path().to_owned()),
-                    // FormData creates files sequentially, so the first FilePart
-                    // is complete and stored before it starts creating the second.
-                    // Stream polls cannot establish this: multra may read ahead.
-                    1 => notify.notify_one(),
-                    _ => panic!("unexpected third file"),
-                }
+                assert_eq!(
+                    count.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "all files in a request share one TempDir"
+                );
+                *shared.lock().unwrap() = Some(directory.path().to_owned());
                 Ok(directory)
             },
         ));
         tokio::select! {
             result = &mut parse => panic!("multipart parse finished before stream ended: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(5), second_file_started.notified()) => {
-                result.expect("parser did not start the second file");
-            }
+            _ = wait_until(|| {
+                shared_directory
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|dir| std::fs::read_dir(dir).ok())
+                    .is_some_and(|entries| entries.count() == 2)
+            }) => {}
         }
-        assert_eq!(created.load(Ordering::Relaxed), 2);
-        let directory = first_directory.lock().unwrap().clone().unwrap();
-        let files = std::fs::read_dir(directory)
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+        let directory = shared_directory.lock().unwrap().clone().unwrap();
+        let files = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect::<Vec<_>>();
-        assert_eq!(files.len(), 1);
-        assert_eq!(std::fs::read(&files[0]).unwrap(), b"data");
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|p| std::fs::read(p).unwrap() == b"data"));
         drop(parse);
         drop(sender);
         wait_until(|| std::fs::read_dir(root.path()).unwrap().next().is_none()).await;
     }
 
     fn file_part_in(root: &Path) -> FilePart {
-        let temp_dir = Builder::new().tempdir_in(root).unwrap().keep();
-        let path = temp_dir.join("upload.tmp");
+        let shared_dir =
+            SharedTempDir::from_temp_dir(Builder::new().tempdir_in(root).unwrap(), false);
+        let path = shared_dir.path.join("upload.tmp");
         std::fs::write(&path, b"data").unwrap();
         FilePart {
             name: None,
             headers: HeaderMap::new(),
+            content_type: CachedContentType::Cached(None),
             path: path.clone(),
             size: 4,
             storage: Arc::new(TemporaryUpload {
                 path,
-                temp_dir,
+                temp_dir: Some(shared_dir),
                 delete_on_drop: AtomicBool::new(true),
             }),
         }
@@ -1087,5 +1346,68 @@ mod tests {
             .expect("upload permitted by form_data_max_size must not hit multra default caps");
         let uploaded = form.files.get("file").expect("uploaded file present");
         assert_eq!(uploaded.size(), (file_chunks * 1024 * 1024) as u64);
+    }
+
+    #[tokio::test]
+    async fn multipart_uploads_share_one_temp_dir_and_cache_content_type() {
+        use std::sync::atomic::AtomicUsize;
+
+        use http_body_util::BodyExt;
+
+        let root = Builder::new().tempdir().unwrap();
+        let root_path = root.path().to_owned();
+        let created = Arc::new(AtomicUsize::new(0));
+        let count = created.clone();
+
+        let body = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\npng-bytes\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"b\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nkeep-me\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"c\"; filename=\"c.bin\"\r\n\r\nraw-bytes\r\n",
+            "--b--\r\n"
+        );
+        let mut req = crate::test::TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(body)
+            .build();
+        let headers = req.headers().clone();
+        let mut form = FormData::read_with_directory(
+            &headers,
+            req.take_body().into_data_stream(),
+            FormLimits::default(),
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Builder::new().tempdir_in(&root_path)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+
+        let mut file_a = form.files.get_mut("a").unwrap().clone();
+        assert_eq!(file_a.content_type(), Some(mime::IMAGE_PNG));
+        file_a
+            .headers_mut()
+            .insert(CONTENT_TYPE, "application/octet-stream".parse().unwrap());
+        assert_eq!(file_a.content_type(), Some(mime::APPLICATION_OCTET_STREAM));
+        drop(file_a);
+
+        let path_a = form.files.get("a").unwrap().path().clone();
+        let path_c = form.files.get("c").unwrap().path().clone();
+        assert_eq!(form.files.get("c").unwrap().content_type(), None);
+        let file_b = form.files.get_mut("b").unwrap();
+        assert_eq!(file_b.content_type(), Some(mime::TEXT_PLAIN));
+        let path_b = file_b.path().clone();
+        assert_eq!(path_a.parent(), path_b.parent());
+        assert_eq!(path_b.parent(), path_c.parent());
+
+        // Retain file_b while allowing file_a and file_c to be cleaned in the single batch drop.
+        file_b.do_not_delete_on_drop();
+        drop(form);
+
+        wait_until(|| !path_a.exists() && !path_c.exists()).await;
+        assert_eq!(std::fs::read(&path_b).unwrap(), b"keep-me");
+        std::fs::remove_file(&path_b).unwrap();
+        std::fs::remove_dir(path_b.parent().unwrap()).unwrap();
     }
 }

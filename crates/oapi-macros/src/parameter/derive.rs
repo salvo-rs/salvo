@@ -12,8 +12,8 @@ use crate::component::{self, ComponentSchema};
 use crate::doc_comment::CommentAttributes;
 use crate::feature::attributes::{
     self, AdditionalProperties, AllowReserved, DefaultParameterIn, DefaultStyle, Example, Explode,
-    Format, Inline, Nullable, ReadOnly, Rename, RenameAll, SchemaWith, Style, ToParametersNames,
-    ValueType, WriteOnly, XmlAttr,
+    Flatten, Format, Inline, Nullable, ReadOnly, Rename, RenameAll, SchemaWith, Style,
+    ToParametersNames, ValueType, WriteOnly, XmlAttr,
 };
 use crate::feature::validation::{
     ExclusiveMaximum, ExclusiveMinimum, MaxItems, MaxLength, Maximum, MinItems, MinLength, Minimum,
@@ -68,21 +68,7 @@ impl TryToTokens for ToParameters {
         let ident = &self.ident;
         let salvo = crate::salvo_crate();
         let oapi = crate::oapi_crate();
-        let (impl_generics, ty_generics, where_clause) = self.generics.split_for_impl();
-
-        let ex_life = &Lifetime::new("'__macro_gen_ex", Span::call_site());
-        let ex_lifetime = GenericParam::Lifetime(LifetimeParam::new(ex_life.clone()));
-        let mut ex_generics = self.generics.clone();
-        ex_generics.params.insert(0, ex_lifetime);
-        if !self.generics.params.is_empty() {
-            ex_generics
-                .make_where_clause()
-                .predicates
-                .push(syn::parse_quote! {
-                    Self: #salvo::serde::Deserialize<'__macro_gen_ex>
-                });
-        }
-        let (ex_impl_generics, _, ex_where_clause) = ex_generics.split_for_impl();
+        let (_, ty_generics, _) = self.generics.split_for_impl();
 
         // Container-level config is spelled `parameters(...)`, but the singular
         // `parameter(...)` is accepted as an alias so the key matches its
@@ -140,49 +126,184 @@ impl TryToTokens for ToParameters {
                 quote! { #salvo::extract::metadata::SourceFrom::Query }
             };
         let default_source = quote! { #salvo::extract::metadata::Source::new(#default_source_from, #salvo::extract::metadata::SourceParser::MultiMap) };
-        let params = self
+        let entries = self
             .get_struct_fields(names.as_ref())?
             .enumerate()
             .map(|(index, field)| {
                 let field_serde_params = serde_util::parse_value_for_deserialize(&field.attrs).map_err(Diagnostic::from)?;
                 if field_serde_params.as_ref().is_some_and(|params| params.flatten && !params.skip) {
-                    return Err(Diagnostic::spanned(field.span(), DiagLevel::Error,
-                        "serde(flatten) is not supported by ToParameters; list named parameters explicitly or use a custom extractor"));
+                    return Err(Diagnostic::spanned(
+                        field.span(),
+                        DiagLevel::Error,
+                        "serde(flatten) is not supported by ToParameters; use #[salvo(parameter(flatten))] to flatten a ToParameters sub-struct, list named parameters explicitly, or use a custom extractor",
+                    ));
                 }
-                if matches!(&field_serde_params, Some(params) if !params.skip) {
-                    Ok(Some(Parameter {
+                if !matches!(&field_serde_params, Some(params) if !params.skip) {
+                    return Ok(None);
+                }
+                let raw_features = parse_raw_field_features(field)?;
+                let mut is_flatten = false;
+                let mut other_features = false;
+                for feature in &raw_features {
+                    if let Feature::Flatten(Flatten(flag)) = feature {
+                        is_flatten = *flag;
+                    } else {
+                        other_features = true;
+                    }
+                }
+                if is_flatten {
+                    let Some(field_ident) = &field.ident else {
+                        return Err(Diagnostic::spanned(
+                            field.span(),
+                            DiagLevel::Error,
+                            "`#[salvo(parameter(flatten))]` is only supported on named struct fields",
+                        ));
+                    };
+                    if other_features {
+                        return Err(Diagnostic::spanned(
+                            field.span(),
+                            DiagLevel::Error,
+                            "flattened ToParameters field cannot specify additional `#[salvo(parameter(...))]` attributes",
+                        ));
+                    }
+                    let syn::Type::Path(type_path) =
+                        serde_util::proc_macro_util::unwrapped_type(&field.ty)
+                    else {
+                        return Err(Diagnostic::spanned(
+                            field.ty.span(),
+                            DiagLevel::Error,
+                            "flattened ToParameters field must be a struct path type",
+                        ));
+                    };
+                    return Ok(Some(ParameterEntry::Flatten {
                         field,
-                        field_serde_params,
-                        container_attributes: FieldParameterContainerAttributes {
-                            rename_all: rename_all.as_ref().and_then(|feature| {
-                                match feature {
-                                    Feature::RenameAll(rename_all) => Some(*rename_all),
-                                    _ => None
-                                }
-                            }),
-                            default_style: &default_style,
-                            default_parameter_in: &default_parameter_in,
-                            name: names.as_ref().map(|names| names.get(index).ok_or_else(||  Diagnostic::spanned(
-                                ident.span(),
-                                DiagLevel::Error,
-                                format!("There is no name specified in the names(...) container attribute for tuple struct field {index}")
-                            ))).transpose()?,
-                        },
-                        serde_container: serde_container.as_ref(),
-                    }))
-                } else {
-                    Ok(None)
+                        field_name: field_ident.unraw().to_string(),
+                        elided_type_path: serde_util::proc_macro_util::omit_type_path_lifetimes(
+                            type_path,
+                        ),
+                    }));
                 }
+
+                Ok(Some(ParameterEntry::Field(Parameter {
+                    field,
+                    field_serde_params,
+                    container_attributes: FieldParameterContainerAttributes {
+                        rename_all: rename_all.as_ref().and_then(|feature| {
+                            match feature {
+                                Feature::RenameAll(rename_all) => Some(*rename_all),
+                                _ => None
+                            }
+                        }),
+                        default_style: &default_style,
+                        default_parameter_in: &default_parameter_in,
+                        name: names.as_ref().map(|names| names.get(index).ok_or_else(|| Diagnostic::spanned(
+                            ident.span(),
+                            DiagLevel::Error,
+                            format!("There is no name specified in the names(...) container attribute for tuple struct field {index}")
+                        ))).transpose()?,
+                    },
+                    serde_container: serde_container.as_ref(),
+                })))
             })
-            .collect::<DiagResult<Vec<Option<Parameter>>>>()?
+            .collect::<DiagResult<Vec<Option<ParameterEntry>>>>()?
             .into_iter()
             .flatten()
-            .collect::<Vec<Parameter>>();
+            .collect::<Vec<ParameterEntry>>();
 
-        let extract_fields = params
+        let ex_life = &Lifetime::new("'__macro_gen_ex", Span::call_site());
+        let ex_lifetime = GenericParam::Lifetime(LifetimeParam::new(ex_life.clone()));
+        let mut reg_generics = self.generics.clone();
+        let mut ex_generics = self.generics.clone();
+        ex_generics.params.insert(0, ex_lifetime);
+        if !self.generics.params.is_empty() {
+            ex_generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote! {
+                    Self: #salvo::serde::Deserialize<'__macro_gen_ex>
+                });
+            for entry in &entries {
+                if let ParameterEntry::Flatten { field, .. } = entry {
+                    let ty = &field.ty;
+                    reg_generics
+                        .make_where_clause()
+                        .predicates
+                        .push(syn::parse_quote! {
+                            for<'__macro_gen_p> #ty: #oapi::oapi::ToParameters<'__macro_gen_p>
+                        });
+                    ex_generics
+                        .make_where_clause()
+                        .predicates
+                        .push(syn::parse_quote! {
+                            for<'__macro_gen_p> #ty: #oapi::oapi::ToParameters<'__macro_gen_p>
+                        });
+                    ex_generics
+                        .make_where_clause()
+                        .predicates
+                        .push(syn::parse_quote! {
+                            #ty: #salvo::extract::Extractible<'__macro_gen_ex>
+                        });
+                }
+            }
+        }
+        let (reg_impl_generics, _, reg_where_clause) = reg_generics.split_for_impl();
+        let (ex_impl_generics, _, ex_where_clause) = ex_generics.split_for_impl();
+
+        let generic_metadata = self.generics.type_params().next().is_some()
+            || self.generics.const_params().next().is_some();
+        let mut nested_bindings = Vec::new();
+        let mut nested_keys = Vec::new();
+        let mut extract_fields = Vec::with_capacity(entries.len());
+        let has_flatten = entries
             .iter()
-            .map(|param| param.to_extract_field_token_stream(&salvo))
-            .collect::<DiagResult<Vec<TokenStream>>>()?;
+            .any(|entry| matches!(entry, ParameterEntry::Flatten { .. }));
+        let mut param_steps = Vec::with_capacity(entries.len());
+        let mut direct_params = Vec::with_capacity(entries.len());
+
+        for entry in &entries {
+            match entry {
+                ParameterEntry::Field(param) => {
+                    extract_fields.push(param.to_extract_field_token_stream(&salvo)?);
+                    let param_tokens = param.try_to_token_stream()?;
+                    if has_flatten {
+                        param_steps.push(quote! {
+                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(#param_tokens));
+                        });
+                    } else {
+                        direct_params.push(param_tokens);
+                    }
+                }
+                ParameterEntry::Flatten {
+                    field_name,
+                    elided_type_path,
+                    ..
+                } => {
+                    let nested = if generic_metadata {
+                        let binding = Ident::new(
+                            &format!("__salvo_nested_metadata_{}", nested_bindings.len()),
+                            Span::call_site(),
+                        );
+                        nested_bindings.push(quote! {
+                            let #binding = <#elided_type_path as #salvo::extract::Extractible>::metadata();
+                        });
+                        nested_keys.push(quote! { ::std::ptr::from_ref(#binding).addr() });
+                        quote! { #binding }
+                    } else {
+                        quote! { <#elided_type_path as #salvo::extract::Extractible>::metadata() }
+                    };
+                    extract_fields.push(quote! {
+                        #salvo::extract::metadata::Field::new(#field_name)
+                            .metadata(#nested)
+                            .flatten(true)
+                    });
+                    param_steps.push(quote! {
+                        __salvo_params.extend(
+                            <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components)
+                        );
+                    });
+                }
+            }
+        }
 
         fn quote_rename_rule(salvo: &syn::Path, rename_all: RenameRule) -> TokenStream {
             let rename_all = match rename_all {
@@ -223,45 +344,84 @@ impl TryToTokens for ToParameters {
         } else {
             None
         };
+        let deny_unknown_fields = serde_container
+            .as_ref()
+            .is_some_and(|container| container.deny_unknown_fields)
+            .then(|| quote! { .deny_unknown_fields(true) });
 
         let name = ident.to_string();
-        let params = params
-            .iter()
-            .map(TryToTokens::try_to_token_stream)
-            .collect::<DiagResult<Array<TokenStream>>>()?;
-        tokens.extend(quote!{
-            impl #ex_impl_generics #oapi::oapi::ToParameters<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
-                fn to_parameters(components: &mut #oapi::oapi::Components) -> #oapi::oapi::Parameters {
-                    #oapi::oapi::Parameters(#params.into_iter().map(#oapi::oapi::RefOr::Type).collect())
-                }
+        let build_parameters_body = if has_flatten {
+            quote! {
+                let mut __salvo_params = #oapi::oapi::Parameters::new();
+                #(#param_steps)*
+                __salvo_params
             }
-            impl #impl_generics #oapi::oapi::EndpointArgRegister for #ident #ty_generics #where_clause {
-                fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation, _arg: &str) {
-                    // Registering schemas does not deserialize a request, so it
-                    // must not inherit the extraction impl's serde bounds.
-                    operation.parameters.extend(#oapi::oapi::Parameters(
-                        #params.into_iter().map(#oapi::oapi::RefOr::Type).collect()
-                    ));
-                }
+        } else {
+            let params = Array::Owned(direct_params);
+            quote! {
+                #oapi::oapi::Parameters(#params.into_iter().map(#oapi::oapi::RefOr::Type).collect())
             }
-            impl #ex_impl_generics #salvo::Extractible<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
-                fn metadata() -> &'static #salvo::extract::Metadata {
-                    static METADATA: ::std::sync::OnceLock<#salvo::extract::Metadata> = ::std::sync::OnceLock::new();
-                    METADATA.get_or_init(||
-                        #salvo::extract::Metadata::new(#name)
-                            .default_sources(vec![#default_source])
-                            .fields(vec![#(#extract_fields),*])
-                            #rename_all
-                            #serde_rename_all
-                    )
-                }
-                async fn extract(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
-                    #salvo::serde::from_request(req, depot, Self::metadata()).await
-                }
-                async fn extract_with_arg(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot, _arg: &str) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
-                    Self::extract(req, depot).await
-                }
+        };
+        let initialize_metadata = quote! {
+            #salvo::extract::Metadata::new(#name)
+                .default_sources(vec![#default_source])
+                .fields(vec![#(#extract_fields),*])
+                #rename_all
+                #serde_rename_all
+                #deny_unknown_fields
+        };
+        let metadata_body = if nested_bindings.is_empty() {
+            quote! {
+                static METADATA: ::std::sync::OnceLock<#salvo::extract::Metadata> = ::std::sync::OnceLock::new();
+                METADATA.get_or_init(|| #initialize_metadata)
             }
+        } else {
+            let nested_count = nested_keys.len();
+            quote! {
+                #(#nested_bindings)*
+                static METADATA: ::std::sync::OnceLock<::std::sync::Mutex<
+                    ::std::collections::HashMap<[usize; #nested_count], &'static #salvo::extract::Metadata>
+                >> = ::std::sync::OnceLock::new();
+                let mut cache = METADATA.get_or_init(::std::default::Default::default)
+                    .lock().unwrap_or_else(|error| error.into_inner());
+                *cache.entry([#(#nested_keys),*]).or_insert_with(|| {
+                    ::std::boxed::Box::leak(::std::boxed::Box::new(#initialize_metadata))
+                })
+            }
+        };
+        tokens.extend(quote! {
+            const _: () = {
+                impl #reg_impl_generics #ident #ty_generics #reg_where_clause {
+                    fn __salvo_oapi_to_parameters(
+                        components: &mut #oapi::oapi::Components,
+                    ) -> #oapi::oapi::Parameters {
+                        #build_parameters_body
+                    }
+                }
+                impl #ex_impl_generics #oapi::oapi::ToParameters<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
+                    fn to_parameters(components: &mut #oapi::oapi::Components) -> #oapi::oapi::Parameters {
+                        Self::__salvo_oapi_to_parameters(components)
+                    }
+                }
+                impl #reg_impl_generics #oapi::oapi::EndpointArgRegister for #ident #ty_generics #reg_where_clause {
+                    fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation, _arg: &str) {
+                        // Registering schemas does not deserialize a request, so it
+                        // must not inherit the extraction impl's serde bounds.
+                        operation.parameters.extend(Self::__salvo_oapi_to_parameters(components));
+                    }
+                }
+                impl #ex_impl_generics #salvo::Extractible<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
+                    fn metadata() -> &'static #salvo::extract::Metadata {
+                        #metadata_body
+                    }
+                    async fn extract(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                        #salvo::serde::from_request(req, depot, Self::metadata()).await
+                    }
+                    async fn extract_with_arg(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot, _arg: &str) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                        Self::extract(req, depot).await
+                    }
+                }
+            };
         });
         Ok(())
     }
@@ -362,6 +522,7 @@ impl Parse for FieldFeatures {
         Ok(Self(parse_features!(
             // param features
             input as ValueType,
+            Flatten,
             Rename,
             Style,
             attributes::ParameterIn,
@@ -391,6 +552,41 @@ impl Parse for FieldFeatures {
             AdditionalProperties
         )))
     }
+}
+
+fn parse_raw_field_features(field: &Field) -> DiagResult<Vec<Feature>> {
+    Ok(field
+        .attrs
+        .iter()
+        .filter_map(|attr| {
+            if attr.path().is_ident("salvo") {
+                attribute::find_nested_list_any(attr, &["parameter", "parameters"])
+                    .ok()
+                    .flatten()
+                    .map(|metas| {
+                        metas
+                            .parse_args::<FieldFeatures>()
+                            .map_err(Diagnostic::from)
+                            .map(|m| m.into_inner())
+                    })
+            } else {
+                None
+            }
+        })
+        .collect::<DiagResult<Vec<_>>>()?
+        .into_iter()
+        .reduce(|acc, item| acc.merge(item))
+        .unwrap_or_default())
+}
+
+#[derive(Debug)]
+enum ParameterEntry<'a> {
+    Field(Parameter<'a>),
+    Flatten {
+        field: &'a Field,
+        field_name: String,
+        elided_type_path: syn::TypePath,
+    },
 }
 
 #[derive(Debug)]
@@ -502,32 +698,7 @@ impl Parameter<'_> {
     ///
     /// Method returns a tuple containing two [`Vec`]s of [`Feature`].
     fn resolve_field_features(&self) -> DiagResult<(Vec<Feature>, Vec<Feature>)> {
-        let field_features = self
-            .field
-            .attrs
-            .iter()
-            .filter_map(|attr| {
-                if attr.path().is_ident("salvo") {
-                    // Field-level config is spelled `parameter(...)`; the plural
-                    // `parameters(...)` is accepted as an alias so the key matches
-                    // its container-level counterpart.
-                    attribute::find_nested_list_any(attr, &["parameter", "parameters"])
-                        .ok()
-                        .flatten()
-                        .map(|metas| {
-                            metas
-                                .parse_args::<FieldFeatures>()
-                                .map_err(Diagnostic::from)
-                                .map(|m| m.into_inner())
-                        })
-                } else {
-                    None
-                }
-            })
-            .collect::<DiagResult<Vec<_>>>()?
-            .into_iter()
-            .reduce(|acc, item| acc.merge(item))
-            .unwrap_or_default();
+        let field_features = parse_raw_field_features(self.field)?;
 
         if field_features.iter().any(|feature| {
             matches!(
@@ -860,5 +1031,38 @@ mod tests {
             }
         };
         assert!(crate::parameter::to_parameters(input).is_ok());
+    }
+
+    #[test]
+    fn salvo_parameter_flatten_merges_parameters_and_deduplicates_builder() {
+        let input = parse_quote! {
+            struct OuterParams {
+                id: u64,
+                #[salvo(parameter(flatten))]
+                pagination: PaginationParams,
+            }
+        };
+        let tokens = crate::parameter::to_parameters(input).unwrap().to_string();
+        assert_eq!(
+            tokens.matches("Parameter :: new").count(),
+            1,
+            "parameter construction AST must only be expanded once: {tokens}"
+        );
+        assert!(tokens.contains("PaginationParams as"), "{tokens}");
+        assert!(tokens.contains(". flatten (true)"), "{tokens}");
+
+        let invalid_extra_attr = parse_quote! {
+            struct BadFlatten {
+                #[salvo(parameter(flatten, parameter_in = Header))]
+                pagination: PaginationParams,
+            }
+        };
+        assert!(crate::parameter::to_parameters(invalid_extra_attr).is_err());
+
+        let invalid_tuple_flatten = parse_quote! {
+            #[salvo(parameters(names("pagination")))]
+            struct TupleFlatten(#[salvo(parameter(flatten))] PaginationParams);
+        };
+        assert!(crate::parameter::to_parameters(invalid_tuple_flatten).is_err());
     }
 }

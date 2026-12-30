@@ -68,15 +68,16 @@
 //! | `tus` | [tus.io](https://tus.io) resumable upload protocol | ❌ |
 //!
 //! `jwt-auth` and `jwt-auth-ring` enable the same middleware with different
-//! cryptography providers. Enable only one in normal builds. If Cargo feature
-//! unification enables both, call `jwt_auth::install_crypto_provider()` before
-//! any JWT operation.
+//! cryptography providers; `ring`-only builds (`default-features = false` with
+//! `ring`) should select `jwt-auth-ring` instead of `jwt-auth`. Enable only one
+//! in normal builds. If Cargo feature unification enables both, call
+//! `jwt_auth::install_crypto_provider()` before any JWT operation.
 //!
 //! To build an HTTP/1-only server without compiling the `h2` dependency:
 //!
 //! ```toml
 //! [dependencies]
-//! salvo = { version = "1", default-features = false, features = ["server", "http1"] }
+//! salvo = { version = "2", default-features = false, features = ["server", "http1"] }
 //! ```
 //!
 //! Add other features as needed. Cargo features are additive: `preset`, `http2`,

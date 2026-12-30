@@ -13,6 +13,10 @@ keywords      = ["tus", "files-upload", "salvo", "big-files-upload"]
 categories    = ["network-programming", "asynchronous"]
 authors       = ["Tyrese Luo <tyreseluo@outlook.com>", "Salvo Maintainers"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default    = []
 # Store

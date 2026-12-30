@@ -156,6 +156,29 @@ jobs:
             echo 'logging unexpectedly enabled unrelated middleware dependencies'
             exit 1
           fi
+      - name: Verify jwt-auth and jwt-auth-ring crypto provider isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p salvo --no-default-features --features jwt-auth
+          cargo check -p salvo --no-default-features --features jwt-auth-ring
+
+          ring_tree=$(cargo tree -p salvo --no-default-features --features "ring,rustls,jwt-auth-ring" -e normal --prefix none)
+          if grep -Eq '^aws-lc' <<< "$ring_tree"; then
+            echo 'ring-only build unexpectedly pulled in aws-lc dependencies'
+            exit 1
+          fi
+
+          jwt_ring_tree=$(cargo tree -p salvo --features "jwt-auth-ring" -f "{p} [{f}]" -e normal --prefix none)
+          jwt_line=$(grep -E '^salvo-jwt-auth v' <<< "$jwt_ring_tree")
+          if [[ -z "$jwt_line" ]]; then
+            echo 'salvo-jwt-auth missing from jwt-auth-ring dependency tree'
+            exit 1
+          fi
+          if grep -q 'aws-lc-rs' <<< "$jwt_line"; then
+            echo "jwt-auth-ring unexpectedly enabled aws-lc-rs on salvo-jwt-auth: $jwt_line"
+            exit 1
+          fi
       - name: Test extra middleware without workspace feature unification
         run: cargo test -p salvo_extra --lib --no-default-features --features timeout,catch-panic,size-limiter
       - name: Check protocol, routing, and catcher feature combinations

@@ -16,6 +16,10 @@ authors = [
     "Chris Young <chris@veco.id>",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 proc-macro = true
 

@@ -11,7 +11,10 @@ use crate::extract::metadata::{Field, Metadata, Source, SourceFrom, SourceParser
 use crate::http::ParseError;
 use crate::http::form::FormData;
 use crate::http::request::{is_form_content_type, is_json_content_type};
-use crate::serde::{CowValue, FlatValue, VecValue, deserialize_with_path};
+use crate::serde::path_tracker::format_single_field_path;
+use crate::serde::{
+    CowValue, FlatValue, VecValue, deserialize_with_path, from_json_slice_with_path,
+};
 use crate::{Depot, Request};
 
 /// Helper function to extract a value from Depot and convert it to a `Cow<str>`.
@@ -57,6 +60,7 @@ pub async fn from_request<'de, T>(
 where
     T: Deserialize<'de>,
 {
+    let mut is_json_body = false;
     // Ensure body is parsed correctly.
     if metadata.has_body_required()
         && let Some(ctype) = req.content_type()
@@ -65,11 +69,32 @@ where
             req.form_data().await?;
         } else if is_json_content_type(&ctype) {
             req.payload().await?;
+            is_json_body = true;
         }
     }
-    Ok(deserialize_with_path(RequestDeserializer::new(
-        req, depot, metadata,
-    )?)?)
+    if is_json_body
+        && metadata.is_pure_json_body()
+        && let Some(data) = req.payload.get()
+        && data
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|first| first == b'{')
+    {
+        match from_json_slice_with_path::<T>(data) {
+            Ok(value) => return Ok(value),
+            Err(err) if err.is_eof() || err.is_io() => return Err(ParseError::SerdeJson(err)),
+            // Retry data errors as well as syntax-classified conversion errors
+            // (such as `NumberOutOfRange` or invalid numeric/float map keys on
+            // an earlier duplicate member) through the `RawValue` last-value-wins map.
+            Err(_) => {}
+        }
+    }
+    let deserializer = RequestDeserializer::new(req, depot, metadata)?;
+    if metadata.has_deny_unknown_fields() {
+        deserializer.check_unknown_fields()?;
+    }
+    Ok(deserialize_with_path(deserializer)?)
 }
 
 // JSON member names can borrow the input when unescaped, but need owned storage
@@ -263,6 +288,60 @@ impl<'de> RequestDeserializer<'de> {
             field_str_value: None,
             field_vec_value: None,
         }
+    }
+
+    fn check_unknown_fields(&self) -> Result<(), ParseError> {
+        let mut deny_body = false;
+        let mut deny_query = false;
+        collect_denied_sources(self.metadata, false, &mut deny_body, &mut deny_query);
+        if !deny_body && !deny_query {
+            return Ok(());
+        }
+
+        let mut allowed_body = Vec::new();
+        let mut allowed_query = Vec::new();
+        collect_allowed_field_names(
+            self.metadata,
+            &self.metadata.default_sources,
+            &mut allowed_body,
+            &mut allowed_query,
+        );
+
+        if deny_body && let Some(payload) = &self.payload {
+            match payload {
+                Payload::JsonMap(map) => {
+                    for key in map.keys() {
+                        let key_str = key.borrow();
+                        if !allowed_body.iter().any(|allowed| allowed == key_str) {
+                            return Err(unknown_field_parse_error(key_str, &allowed_body));
+                        }
+                    }
+                }
+                Payload::FormData(form_data) => {
+                    for key in form_data.fields.keys() {
+                        if !allowed_body.iter().any(|allowed| allowed == key.as_str()) {
+                            return Err(unknown_field_parse_error(key, &allowed_body));
+                        }
+                    }
+                }
+                Payload::JsonStr(_) if allowed_body.is_empty() => {
+                    return Err(ParseError::Deserialize(ValError::custom(
+                        "expected an empty JSON object for strict empty body extractor",
+                    )));
+                }
+                Payload::JsonStr(_) => {}
+            }
+        }
+
+        if deny_query {
+            for key in self.request.queries().keys() {
+                if !allowed_query.iter().any(|allowed| allowed == key.as_str()) {
+                    return Err(unknown_field_parse_error(key, &allowed_query));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn has_value(mut self) -> Result<bool, ValError> {
@@ -753,6 +832,115 @@ impl<'de> de::MapAccess<'de> for RequestDeserializer<'de> {
             None => Ok(None),
         }
     }
+}
+
+fn effective_field_name<'a>(metadata: &'a Metadata, field: &'a Field) -> Cow<'a, str> {
+    if let Some(rename) = field.rename {
+        Cow::Borrowed(rename)
+    } else if let Some(serde_rename) = field.serde_rename {
+        Cow::Borrowed(serde_rename)
+    } else if let Some(rename_all) = metadata.rename_all {
+        rename_all.apply_to_field(field.decl_name)
+    } else if let Some(serde_rename_all) = metadata.serde_rename_all {
+        serde_rename_all.apply_to_field(field.decl_name)
+    } else {
+        Cow::Borrowed(field.decl_name)
+    }
+}
+
+fn collect_denied_sources(
+    metadata: &Metadata,
+    inherited_deny: bool,
+    deny_body: &mut bool,
+    deny_query: &mut bool,
+) {
+    let active_deny = inherited_deny || metadata.deny_unknown_fields;
+    for field in &metadata.fields {
+        if field.flatten {
+            if let Some(child) = field.metadata {
+                collect_denied_sources(child, active_deny, deny_body, deny_query);
+            }
+            continue;
+        }
+        if !active_deny {
+            continue;
+        }
+        let sources = if !field.sources.is_empty() {
+            &field.sources
+        } else {
+            &metadata.default_sources
+        };
+        for source in sources {
+            match source.from {
+                SourceFrom::Body => *deny_body = true,
+                SourceFrom::Query => *deny_query = true,
+                _ => {}
+            }
+        }
+    }
+    if active_deny && !metadata.has_leaf_fields() {
+        for source in &metadata.default_sources {
+            match source.from {
+                SourceFrom::Body => *deny_body = true,
+                SourceFrom::Query => *deny_query = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_allowed_field_names<'a>(
+    metadata: &'a Metadata,
+    inherited_defaults: &'a [Source],
+    allowed_body: &mut Vec<Cow<'a, str>>,
+    allowed_query: &mut Vec<Cow<'a, str>>,
+) {
+    let defaults = if !metadata.default_sources.is_empty() {
+        metadata.default_sources.as_slice()
+    } else {
+        inherited_defaults
+    };
+    for field in &metadata.fields {
+        if field.flatten {
+            if let Some(child) = field.metadata {
+                collect_allowed_field_names(child, defaults, allowed_body, allowed_query);
+            }
+            continue;
+        }
+        let sources = if !field.sources.is_empty() {
+            field.sources.as_slice()
+        } else {
+            defaults
+        };
+        let wire_name = effective_field_name(metadata, field);
+        if sources.iter().any(|s| s.from == SourceFrom::Body) {
+            allowed_body.push(wire_name.clone());
+            for alias in &field.aliases {
+                allowed_body.push(Cow::Borrowed(alias));
+            }
+        }
+        if sources.iter().any(|s| s.from == SourceFrom::Query) {
+            allowed_query.push(wire_name);
+            for alias in &field.aliases {
+                allowed_query.push(Cow::Borrowed(alias));
+            }
+        }
+    }
+}
+
+fn unknown_field_parse_error(unknown: &str, allowed: &[Cow<'_, str>]) -> ParseError {
+    let path = format_single_field_path(unknown);
+    let detail = if allowed.is_empty() {
+        format!("field `{path}`: unknown field `{unknown}`, there are no fields")
+    } else {
+        let expected = allowed
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("field `{path}`: unknown field `{unknown}`, expected one of {expected}")
+    };
+    ParseError::Deserialize(ValError::custom(detail))
 }
 
 #[cfg(test)]
@@ -1494,37 +1682,278 @@ mod tests {
 
     #[tokio::test]
     async fn json_body_extraction_uses_last_duplicate_field() {
+        use std::collections::HashMap;
+
         #[derive(Deserialize, Extractible)]
         #[salvo(extract(default_source(from = "body", parse = "json")))]
         struct BodyOnly {
             id: i64,
         }
 
-        let mut req = TestClient::post("http://127.0.0.1:8698/items")
-            .add_header("content-type", "application/json", true)
-            .body(r#"{"id":1,"id":2}"#)
-            .build();
+        #[derive(Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct FloatBodyOnly {
+            id: f64,
+        }
 
-        let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
-        assert_eq!(extracted.id, 2);
+        #[derive(Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct NumericMapBodyOnly {
+            counts: HashMap<u32, u32>,
+        }
+
+        for body in [
+            r#"{"id":1,"id":2}"#,
+            r#"{"id":"ignored","id":2}"#,
+            r#"{"id":18446744073709551616,"id":2}"#,
+        ] {
+            let mut req = TestClient::post("http://127.0.0.1:8698/items")
+                .add_header("content-type", "application/json", true)
+                .body(body)
+                .build();
+
+            let extracted: BodyOnly = req.extract(&mut Depot::new()).await.unwrap();
+            assert_eq!(extracted.id, 2);
+        }
+
+        // `serde_json` classifies `NumberOutOfRange` (e.g. `1e400` for `f64`) as
+        // `Category::Syntax`, while `RawValue` retains the raw token and lets a
+        // later duplicate key overwrite it.
+        let mut float_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1e400,"id":2}"#)
+            .build();
+        let float_extracted: FloatBodyOnly = float_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(float_extracted.id, 2.0);
+
+        // Non-numeric map keys also produce a syntax-classified error in `serde_json`
+        // that must still be recoverable when overwritten by a later duplicate key.
+        let mut map_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"counts":{"not_u32":1},"counts":{"7":9}}"#)
+            .build();
+        let map_extracted: NumericMapBodyOnly = map_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(map_extracted.counts.get(&7), Some(&9));
     }
 
     #[tokio::test]
-    async fn deny_unknown_fields_still_ignores_unmapped_json_body_members() {
+    #[allow(clippy::empty_enums)]
+    async fn empty_strict_body_extractor_parses_and_rejects_unexpected_fields() {
         #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
         #[serde(deny_unknown_fields)]
-        #[salvo(extract(default_source(from = "body", parse = "json")))]
-        struct BodyOnly {
+        #[salvo(extract(default_source(from = "body")))]
+        struct EmptyStrictBody {}
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body")))]
+        struct EmptyBodyChild {}
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        struct FlattenedStrictChildParent {
+            #[salvo(extract(source(from = "query")))]
+            page: u32,
+            #[salvo(extract(flatten))]
+            guard: EmptyStrictBody,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        struct StrictParentFlatteningEmptyChild {
+            #[salvo(extract(source(from = "query")))]
+            page: u32,
+            #[salvo(extract(flatten))]
+            child: EmptyBodyChild,
+        }
+
+        let mut ok_empty_obj = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body("{}")
+            .build();
+        assert_eq!(
+            ok_empty_obj
+                .extract::<EmptyStrictBody>(&mut Depot::new())
+                .await
+                .unwrap(),
+            EmptyStrictBody {}
+        );
+
+        let mut bad_json = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"unexpected":1}"#)
+            .build();
+        let json_err = bad_json
+            .extract::<EmptyStrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            json_err.to_string().contains("field `unexpected`:"),
+            "unexpected json error: {json_err}"
+        );
+        assert!(
+            json_err.to_string().contains("there are no fields"),
+            "unexpected json error: {json_err}"
+        );
+
+        let mut bad_form = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/x-www-form-urlencoded", true)
+            .body("unexpected=1")
+            .build();
+        let form_err = bad_form
+            .extract::<EmptyStrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            form_err.to_string().contains("field `unexpected`:"),
+            "unexpected form error: {form_err}"
+        );
+
+        let mut bad_non_obj = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body("[1,2]")
+            .build();
+        assert!(
+            bad_non_obj
+                .extract::<EmptyStrictBody>(&mut Depot::new())
+                .await
+                .is_err()
+        );
+
+        let mut bad_flattened_child =
+            TestClient::post("http://127.0.0.1:8698/items?page=1&extra_query=allowed")
+                .add_header("content-type", "application/json", true)
+                .body(r#"{"unexpected":1}"#)
+                .build();
+        let child_err = bad_flattened_child
+            .extract::<FlattenedStrictChildParent>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            child_err.to_string().contains("field `unexpected`:"),
+            "unexpected child error: {child_err}"
+        );
+
+        let mut bad_inherited_parent = TestClient::post("http://127.0.0.1:8698/items?page=1")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"unexpected":1}"#)
+            .build();
+        let inherited_err = bad_inherited_parent
+            .extract::<StrictParentFlatteningEmptyChild>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            inherited_err.to_string().contains("field `unexpected`:"),
+            "unexpected inherited error: {inherited_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deny_unknown_fields_rejects_unmapped_json_form_and_query_members_with_field_path() {
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[salvo(extract(default_source(from = "body")))]
+        struct StrictBody {
             id: i64,
         }
 
-        let mut req = TestClient::post("http://127.0.0.1:8698/items")
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body")))]
+        struct PermissiveBody {
+            id: i64,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[salvo(extract(default_source(from = "query")))]
+        struct StrictQuery {
+            page: u32,
+        }
+
+        let mut ok_req = TestClient::post("http://127.0.0.1:8698/items?ignored_query=1")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1}"#)
+            .build();
+        let extracted: StrictBody = ok_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(extracted, StrictBody { id: 1 });
+
+        // Without #[serde(deny_unknown_fields)], extra fields remain ignored.
+        let mut permissive_req = TestClient::post("http://127.0.0.1:8698/items")
             .add_header("content-type", "application/json", true)
             .body(r#"{"id":1,"extra":2}"#)
             .build();
+        let permissive: PermissiveBody = permissive_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(permissive, PermissiveBody { id: 1 });
 
-        let mut depot = Depot::new();
-        let extracted: BodyOnly = req.extract(&mut depot).await.unwrap();
-        assert_eq!(extracted, BodyOnly { id: 1 });
+        // Pure JSON fast-path rejects unknown field with `field `extra`:` path.
+        let mut json_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"id":1,"extra":2}"#)
+            .build();
+        let json_err = json_req
+            .extract::<StrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            json_err.to_string().contains("field `extra`:"),
+            "unexpected json error: {json_err}"
+        );
+        assert!(
+            json_err.to_string().contains("unknown field `extra`"),
+            "unexpected json error: {json_err}"
+        );
+
+        // Form body rejects unknown field with `field `extra_form`:` path.
+        let mut form_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/x-www-form-urlencoded", true)
+            .body("id=1&extra_form=2")
+            .build();
+        let form_err = form_req
+            .extract::<StrictBody>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            form_err.to_string().contains("field `extra_form`:"),
+            "unexpected form error: {form_err}"
+        );
+
+        // Query extractor rejects unknown query key with `field `surprise`:` path.
+        let mut query_req =
+            TestClient::get("http://127.0.0.1:8698/items?page=2&surprise=yes").build();
+        let query_err = query_req
+            .extract::<StrictQuery>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            query_err.to_string().contains("field `surprise`:"),
+            "unexpected query error: {query_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pure_json_single_pass_preserves_nested_field_path_errors() {
+        #[allow(dead_code)]
+        #[derive(Deserialize, Extractible, Debug)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct OrderInput {
+            items: Vec<OrderItemInput>,
+        }
+
+        #[allow(dead_code)]
+        #[derive(Deserialize, Debug)]
+        struct OrderItemInput {
+            qty: u32,
+        }
+
+        let mut req = TestClient::post("http://127.0.0.1:8698/orders")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"items":[{"qty":1},{"qty":"oops"}]}"#)
+            .build();
+        let err = req
+            .extract::<OrderInput>(&mut Depot::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("field `items[1].qty`:"),
+            "unexpected error: {err}"
+        );
     }
 }

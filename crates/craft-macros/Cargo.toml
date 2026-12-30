@@ -18,6 +18,10 @@ categories = [
 ]
 authors = ["Andeya Lee <andeyalee@outlook.com>"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 proc-macro = true
 
