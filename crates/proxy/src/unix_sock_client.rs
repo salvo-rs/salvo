@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::time::timeout;
 
 #[cfg(unix)]
-use crate::{Client, Proxy, Upstreams};
+use crate::{Client, Proxy, UpstreamProtocol, Upstreams};
 use crate::{HyperRequest, HyperResponse};
 
 const UNIX_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -544,6 +544,11 @@ where
 impl Client for UnixSockClient {
     type Error = Error;
 
+    #[inline]
+    fn upstream_protocol(&self) -> UpstreamProtocol {
+        UpstreamProtocol::Http1
+    }
+
     async fn execute(
         &self,
         proxied_request: HyperRequest,
@@ -618,6 +623,11 @@ impl PooledUnixSockClient {
 #[cfg(unix)]
 impl Client for PooledUnixSockClient {
     type Error = Error;
+
+    #[inline]
+    fn upstream_protocol(&self) -> UpstreamProtocol {
+        UpstreamProtocol::Http1
+    }
 
     async fn execute(
         &self,
@@ -699,6 +709,11 @@ impl ConfiguredUnixSockClient {
 #[cfg(unix)]
 impl Client for ConfiguredUnixSockClient {
     type Error = Error;
+
+    #[inline]
+    fn upstream_protocol(&self) -> UpstreamProtocol {
+        UpstreamProtocol::Http1
+    }
 
     async fn execute(
         &self,

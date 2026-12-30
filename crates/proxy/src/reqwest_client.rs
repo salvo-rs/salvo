@@ -10,7 +10,7 @@ use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
 use tokio::io::copy_bidirectional;
 
-use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
+use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, UpstreamProtocol, Upstreams};
 
 /// Adapter making a `Send` + `!Sync` [`Body`] `Sync` via an uncontended [`Mutex`],
 /// preserving both data and trailer frames as well as `size_hint` / `is_end_stream`
@@ -73,6 +73,7 @@ pub struct ReqwestClient {
     inner: InnerClient,
     upgrades: Option<Arc<LazyLock<InnerClient>>>,
     cleartext_is_http1: bool,
+    protocol: UpstreamProtocol,
 }
 
 impl<U> Proxy<U, ReqwestClient>
@@ -131,6 +132,7 @@ impl Default for ReqwestClient {
             inner: default_client(false),
             upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
             cleartext_is_http1: true,
+            protocol: UpstreamProtocol::Auto,
         }
     }
 }
@@ -146,12 +148,27 @@ impl ReqwestClient {
             inner,
             upgrades: None,
             cleartext_is_http1: false,
+            protocol: UpstreamProtocol::Auto,
         }
+    }
+
+    /// Set an explicit [`UpstreamProtocol`] mode to bypass automatic HTTP/2 vs HTTP/1.1
+    /// framing detection when the upstream protocol is known ahead of time.
+    #[inline]
+    #[must_use]
+    pub fn upstream_protocol(mut self, protocol: UpstreamProtocol) -> Self {
+        self.protocol = protocol;
+        self
     }
 }
 
 impl Client for ReqwestClient {
     type Error = salvo_core::Error;
+
+    #[inline]
+    fn upstream_protocol(&self) -> UpstreamProtocol {
+        self.protocol
+    }
 
     async fn execute(
         &self,
@@ -196,45 +213,66 @@ impl Client for ReqwestClient {
                 .execute(map_to_reqwest(proxied_request)?)
                 .await
                 .map_err(Error::other)?
-        } else if proxied_request.version() >= Version::HTTP_2 {
-            crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
-            self.inner
-                .execute(map_to_reqwest(proxied_request)?)
-                .await
-                .map_err(Error::other)?
-        } else if is_known_http1 || !crate::has_http1_only_framing(proxied_request.headers()) {
-            self.inner
-                .execute(map_to_reqwest(proxied_request)?)
-                .await
-                .map_err(Error::other)?
         } else {
-            // Check the live connection's negotiated protocol dynamically without
-            // relying on a cached per-origin protocol that could become stale across
-            // reconnects, rolling upgrades, or load-balanced backends.
-            let (mut parts, orig_body) = proxied_request.into_parts();
-            let fallback_parts = parts.clone();
-
-            crate::strip_http1_framing_for_h2(&mut parts.headers);
-            parts.version = Version::HTTP_2;
-            let slot = crate::ProbeBodySlot::new(orig_body);
-            let probe_req: reqwest::Request =
-                hyper::Request::from_parts(parts, slot.make_probe_reqwest_body())
-                    .try_into()
-                    .map_err(Error::other)?;
-
-            match self.inner.execute(probe_req).await {
-                Ok(res) => res,
-                Err(err) if crate::is_hyper_unsupported_version_error(&err) => {
-                    let Some(restored_body) = slot.take_untouched() else {
-                        return Err(Error::other(err));
-                    };
-                    let h1_req = HyperRequest::from_parts(fallback_parts, restored_body);
+            match self.protocol {
+                UpstreamProtocol::Http1 => self
+                    .inner
+                    .execute(map_to_reqwest(proxied_request)?)
+                    .await
+                    .map_err(Error::other)?,
+                UpstreamProtocol::Http2 => {
+                    crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
+                    *proxied_request.version_mut() = Version::HTTP_2;
                     self.inner
-                        .execute(map_to_reqwest(h1_req)?)
+                        .execute(map_to_reqwest(proxied_request)?)
                         .await
                         .map_err(Error::other)?
                 }
-                Err(err) => return Err(Error::other(err)),
+                UpstreamProtocol::Auto => {
+                    if proxied_request.version() >= Version::HTTP_2 {
+                        crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
+                        self.inner
+                            .execute(map_to_reqwest(proxied_request)?)
+                            .await
+                            .map_err(Error::other)?
+                    } else if is_known_http1
+                        || !crate::has_http1_only_framing(proxied_request.headers())
+                    {
+                        self.inner
+                            .execute(map_to_reqwest(proxied_request)?)
+                            .await
+                            .map_err(Error::other)?
+                    } else {
+                        // Check the live connection's negotiated protocol dynamically without
+                        // relying on a cached per-origin protocol that could become stale across
+                        // reconnects, rolling upgrades, or load-balanced backends.
+                        let (mut parts, orig_body) = proxied_request.into_parts();
+                        let fallback_parts = parts.clone();
+
+                        crate::strip_http1_framing_for_h2(&mut parts.headers);
+                        parts.version = Version::HTTP_2;
+                        let slot = crate::ProbeBodySlot::new(orig_body);
+                        let probe_req: reqwest::Request =
+                            hyper::Request::from_parts(parts, slot.make_probe_reqwest_body())
+                                .try_into()
+                                .map_err(Error::other)?;
+
+                        match self.inner.execute(probe_req).await {
+                            Ok(res) => res,
+                            Err(err) if crate::is_hyper_unsupported_version_error(&err) => {
+                                let Some(restored_body) = slot.take_untouched() else {
+                                    return Err(Error::other(err));
+                                };
+                                let h1_req = HyperRequest::from_parts(fallback_parts, restored_body);
+                                self.inner
+                                    .execute(map_to_reqwest(h1_req)?)
+                                    .await
+                                    .map_err(Error::other)?
+                            }
+                            Err(err) => return Err(Error::other(err)),
+                        }
+                    }
+                }
             }
         };
 

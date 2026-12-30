@@ -139,6 +139,43 @@ fn sample_mixed_trailers() -> HeaderMap {
         HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
     );
     trailers.insert("if-range", HeaderValue::from_static("\"etag\""));
+    trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+    trailers.insert("pragma", HeaderValue::from_static("no-cache"));
+    trailers.insert("expires", HeaderValue::from_static("0"));
+    trailers.insert("age", HeaderValue::from_static("42"));
+    trailers.insert(
+        "date",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    trailers.insert(
+        "location",
+        HeaderValue::from_static("https://evil.internal"),
+    );
+    trailers.insert("retry-after", HeaderValue::from_static("120"));
+    trailers.insert("vary", HeaderValue::from_static("*"));
+    trailers.insert("warning", HeaderValue::from_static("199 - \"warn\""));
+    trailers.insert("clear-site-data", HeaderValue::from_static("\"*\""));
+    trailers.insert(
+        "content-disposition",
+        HeaderValue::from_static("attachment"),
+    );
+    trailers.insert(
+        "authentication-info",
+        HeaderValue::from_static("nextnonce=\"1\""),
+    );
+    trailers.insert(
+        "proxy-authentication-info",
+        HeaderValue::from_static("nextnonce=\"2\""),
+    );
+    trailers.insert("true-client-ip", HeaderValue::from_static("10.0.0.2"));
+    trailers.insert("cf-connecting-ip", HeaderValue::from_static("10.0.0.3"));
+    trailers.insert("alt-svc", HeaderValue::from_static("h3=\":443\""));
+    trailers.insert("origin", HeaderValue::from_static("https://evil.internal"));
+    trailers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+    trailers.insert(
+        "http2-settings",
+        HeaderValue::from_static("AAMAAABkAAQAAP__"),
+    );
     trailers.insert(CONNECTION, HeaderValue::from_static("x-local-hop"));
     trailers.insert("x-local-hop", HeaderValue::from_static("drop-me"));
     trailers.insert("x-outer-hop", HeaderValue::from_static("drop-me-too"));
@@ -491,6 +528,505 @@ async fn undeclared_streaming_response_trailers_remove_upstream_content_length_w
         Some(&HeaderValue::from_static("4096"))
     );
     assert!(!head_res.headers().contains_key(TRAILER));
+}
+
+#[tokio::test]
+async fn cache_policy_and_response_control_fields_are_filtered_uniformly_in_declarations_and_frames()
+ {
+    // 1. Exact reproduction of review Blocker 1: `Trailer: cache-control, x-checksum` and trailing
+    //    map `{ cache-control: no-store, x-checksum: ok }` in both directions -> only `x-checksum`
+    //    survives in declarations and trailer frames.
+    let recorded = Arc::new(Mutex::new(None));
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        TRAILER,
+        HeaderValue::from_static("cache-control, pragma, expires, age, vary, date, location, retry-after, warning, clear-site-data, x-checksum"),
+    );
+    let mut res_trailers = HeaderMap::new();
+    res_trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+    res_trailers.insert("pragma", HeaderValue::from_static("no-cache"));
+    res_trailers.insert("expires", HeaderValue::from_static("0"));
+    res_trailers.insert("age", HeaderValue::from_static("10"));
+    res_trailers.insert("vary", HeaderValue::from_static("*"));
+    res_trailers.insert(
+        "date",
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    res_trailers.insert("location", HeaderValue::from_static("/evil"));
+    res_trailers.insert("retry-after", HeaderValue::from_static("60"));
+    res_trailers.insert("warning", HeaderValue::from_static("199 - \"stale\""));
+    res_trailers.insert("clear-site-data", HeaderValue::from_static("\"cache\""));
+    res_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+
+    let client = MockTrailerClient {
+        recorded: Arc::clone(&recorded),
+        response_headers,
+        response_chunks: vec![b"body"],
+        response_trailers: Some(res_trailers),
+    };
+
+    let service = Service::new(
+        Router::with_path("{**rest}")
+            .goal(Proxy::new("http://upstream.invalid", client).forward_trailers(true)),
+    );
+
+    let mut req_trailers = HeaderMap::new();
+    req_trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+    req_trailers.insert("pragma", HeaderValue::from_static("no-cache"));
+    req_trailers.insert("expires", HeaderValue::from_static("0"));
+    req_trailers.insert("age", HeaderValue::from_static("10"));
+    req_trailers.insert("vary", HeaderValue::from_static("*"));
+    req_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+
+    let mut req = TestClient::post("http://localhost/cache-policy")
+        .add_header(TE, "trailers", true)
+        .add_header(
+            TRAILER,
+            "cache-control, pragma, expires, age, vary, date, location, retry-after, warning, clear-site-data, x-checksum",
+            true,
+        )
+        .build();
+    req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(CustomFramesBody::new(&[b"payload"], Some(req_trailers))),
+        fuse_config: None,
+    });
+
+    let mut res = service.handle(req).await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        res.headers().get(TRAILER),
+        Some(&HeaderValue::from_static("x-checksum"))
+    );
+    let (res_bytes, res_trailer_frames) = collect_frames(res.take_body()).await;
+    assert_eq!(res_bytes, b"body");
+    assert_eq!(res_trailer_frames.len(), 1);
+    assert_eq!(res_trailer_frames[0].len(), 1);
+    assert_eq!(res_trailer_frames[0]["x-checksum"], "ok");
+
+    let upstream_req = recorded.lock().unwrap().take().unwrap();
+    assert_eq!(
+        upstream_req.headers.get(TRAILER),
+        Some(&HeaderValue::from_static("x-checksum"))
+    );
+    assert_eq!(upstream_req.body_bytes, b"payload");
+    assert_eq!(upstream_req.trailer_frames.len(), 1);
+    assert_eq!(upstream_req.trailer_frames[0].len(), 1);
+    assert_eq!(upstream_req.trailer_frames[0]["x-checksum"], "ok");
+
+    // 2. Verify legitimate RFC 9110 section 6.5 trailer fields survive in both declarations and
+    //    frames.
+    let recorded_legit = Arc::new(Mutex::new(None));
+    let legit_decl = "x-checksum, grpc-status, grpc-message, grpc-status-details-bin, etag, content-digest, repr-digest, server-timing";
+    let mut legit_map = HeaderMap::new();
+    legit_map.insert("x-checksum", HeaderValue::from_static("ok"));
+    legit_map.insert("grpc-status", HeaderValue::from_static("0"));
+    legit_map.insert("grpc-message", HeaderValue::from_static("ok"));
+    legit_map.insert("grpc-status-details-bin", HeaderValue::from_static("AAAA"));
+    legit_map.insert("etag", HeaderValue::from_static("\"v1\""));
+    legit_map.insert("content-digest", HeaderValue::from_static("sha-256=:abcd:"));
+    legit_map.insert("repr-digest", HeaderValue::from_static("sha-256=:abcd:"));
+    legit_map.insert("server-timing", HeaderValue::from_static("db;dur=3.2"));
+
+    let mut legit_res_headers = HeaderMap::new();
+    legit_res_headers.insert(TRAILER, HeaderValue::from_static(legit_decl));
+    let legit_client = MockTrailerClient {
+        recorded: Arc::clone(&recorded_legit),
+        response_headers: legit_res_headers,
+        response_chunks: vec![b"ok"],
+        response_trailers: Some(legit_map.clone()),
+    };
+    let legit_service = Service::new(
+        Router::with_path("{**rest}")
+            .goal(Proxy::new("http://upstream.invalid", legit_client).forward_trailers(true)),
+    );
+    let mut legit_req = TestClient::post("http://localhost/legit")
+        .add_header(TE, "trailers", true)
+        .add_header(TRAILER, legit_decl, true)
+        .build();
+    legit_req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(CustomFramesBody::new(&[b"req"], Some(legit_map))),
+        fuse_config: None,
+    });
+    let mut legit_res = legit_service.handle(legit_req).await;
+    assert_eq!(
+        legit_res.headers().get(TRAILER),
+        Some(&HeaderValue::from_static(legit_decl))
+    );
+    let (_, legit_res_trailers) = collect_frames(legit_res.take_body()).await;
+    assert_eq!(legit_res_trailers[0].len(), 8);
+    let legit_upstream = recorded_legit.lock().unwrap().take().unwrap();
+    assert_eq!(
+        legit_upstream.headers.get(TRAILER),
+        Some(&HeaderValue::from_static(legit_decl))
+    );
+    assert_eq!(legit_upstream.trailer_frames[0].len(), 8);
+}
+
+#[tokio::test]
+async fn always_ready_one_million_frame_stream_switches_to_live_streaming_within_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct MillionReadyFrames {
+        remaining: usize,
+        chunk: Bytes,
+        final_chunk: Option<Bytes>,
+        polled: Arc<AtomicUsize>,
+    }
+
+    impl Body for MillionReadyFrames {
+        type Data = Bytes;
+        type Error = BoxedError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                self.polled.fetch_add(1, Ordering::Relaxed);
+                return Poll::Ready(Some(Ok(Frame::data(self.chunk.clone()))));
+            }
+            if let Some(tail) = self.final_chunk.take() {
+                self.polled.fetch_add(1, Ordering::Relaxed);
+                return Poll::Ready(Some(Ok(Frame::data(tail))));
+            }
+            Poll::Ready(None)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Immediate200RecordingClient {
+        polled_counter: Arc<AtomicUsize>,
+        invoked_at: Arc<Mutex<Option<(Instant, usize)>>>,
+        captured_body: Arc<Mutex<Option<ReqBody>>>,
+    }
+
+    impl Client for Immediate200RecordingClient {
+        type Error = Infallible;
+
+        fn execute(
+            &self,
+            req: hyper::Request<ReqBody>,
+            _upgraded: Option<hyper::upgrade::OnUpgrade>,
+        ) -> impl std::future::Future<Output = Result<hyper::Response<ResBody>, Self::Error>> + Send
+        {
+            let polled_now = self.polled_counter.load(Ordering::Relaxed);
+            *self.invoked_at.lock().unwrap() = Some((Instant::now(), polled_now));
+            *self.captured_body.lock().unwrap() = Some(req.into_body());
+            std::future::ready(Ok(hyper::Response::new(ResBody::None)))
+        }
+    }
+
+    // 1. Exact reproduction of review Blocker 2: 1,000,000 immediately ready 1-byte frames, no
+    //    Trailer declaration, 50 ms response_timeout.
+    let polled = Arc::new(AtomicUsize::new(0));
+    let invoked_at = Arc::new(Mutex::new(None));
+    let captured_body = Arc::new(Mutex::new(None));
+    let client = Immediate200RecordingClient {
+        polled_counter: Arc::clone(&polled),
+        invoked_at: Arc::clone(&invoked_at),
+        captured_body: Arc::clone(&captured_body),
+    };
+    let proxy = Proxy::new("http://upstream.test", client)
+        .response_timeout(Some(Duration::from_millis(50)))
+        .forward_trailers(true);
+    let service = Service::new(Router::with_path("{**rest}").goal(proxy));
+
+    let mut req = TestClient::post("http://localhost/million").build();
+    req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(MillionReadyFrames {
+            remaining: 1_000_000,
+            chunk: Bytes::from_static(b"x"),
+            final_chunk: None,
+            polled: Arc::clone(&polled),
+        }),
+        fuse_config: None,
+    });
+
+    let started = Instant::now();
+    let res = service.handle(req).await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    let (called_instant, polled_at_dispatch) = invoked_at.lock().unwrap().take().unwrap();
+    let dispatch_elapsed = called_instant.duration_since(started);
+    assert!(
+        dispatch_elapsed < Duration::from_millis(50),
+        "upstream client must be invoked before the 50 ms deadline (took {dispatch_elapsed:?})"
+    );
+    assert_eq!(
+        polled_at_dispatch, 64,
+        "discovery must switch to live streaming after MAX_UNDECLARED_TRAILER_SPOOL_FRAMES (64)"
+    );
+
+    // Verify the live body handed to upstream still yields all 1,000,000 bytes lossless.
+    let mut forwarded_body = captured_body.lock().unwrap().take().unwrap();
+    let mut total_bytes = 0usize;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| Pin::new(&mut forwarded_body).poll_frame(cx)).await
+    {
+        total_bytes += frame.unwrap().into_data().unwrap().len();
+    }
+    assert_eq!(total_bytes, 1_000_000);
+
+    // 2. Also verify 1,000,000 immediately ready EMPTY data frames cannot bypass the frame cap.
+    let empty_polled = Arc::new(AtomicUsize::new(0));
+    let empty_invoked = Arc::new(Mutex::new(None));
+    let empty_captured = Arc::new(Mutex::new(None));
+    let empty_client = Immediate200RecordingClient {
+        polled_counter: Arc::clone(&empty_polled),
+        invoked_at: Arc::clone(&empty_invoked),
+        captured_body: Arc::clone(&empty_captured),
+    };
+    let empty_service = Service::new(
+        Router::with_path("{**rest}").goal(
+            Proxy::new("http://upstream.test", empty_client)
+                .response_timeout(Some(Duration::from_millis(50)))
+                .forward_trailers(true),
+        ),
+    );
+    let mut empty_req = TestClient::post("http://localhost/million-empty").build();
+    empty_req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(MillionReadyFrames {
+            remaining: 1_000_000,
+            chunk: Bytes::new(),
+            final_chunk: Some(Bytes::from_static(b"ok")),
+            polled: Arc::clone(&empty_polled),
+        }),
+        fuse_config: None,
+    });
+    let empty_started = Instant::now();
+    let empty_res = empty_service.handle(empty_req).await;
+    assert_eq!(empty_res.status_code, Some(StatusCode::OK));
+    let (empty_called_at, empty_polled_at_dispatch) = empty_invoked.lock().unwrap().take().unwrap();
+    assert!(empty_called_at.duration_since(empty_started) < Duration::from_millis(50));
+    assert_eq!(empty_polled_at_dispatch, 64);
+    let empty_body = empty_captured.lock().unwrap().take().unwrap();
+    let (drained_empty, _) = collect_frames(empty_body).await;
+    assert_eq!(drained_empty, b"ok");
+}
+
+#[tokio::test]
+async fn expired_request_deadline_during_ready_stream_returns_504_with_zero_upstream_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use salvo_proxy::HealthAwareUpstreams;
+
+    struct SlowReadyFrames {
+        remaining: usize,
+        per_frame_work: Duration,
+        polled: Arc<AtomicUsize>,
+    }
+
+    impl Body for SlowReadyFrames {
+        type Data = Bytes;
+        type Error = BoxedError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= 1;
+            self.polled.fetch_add(1, Ordering::SeqCst);
+            let spin_until = Instant::now() + self.per_frame_work;
+            while Instant::now() < spin_until {
+                std::hint::spin_loop();
+            }
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingImmediate200Client {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Client for CountingImmediate200Client {
+        type Error = Infallible;
+
+        fn execute(
+            &self,
+            _req: hyper::Request<ReqBody>,
+            _upgraded: Option<hyper::upgrade::OnUpgrade>,
+        ) -> impl std::future::Future<Output = Result<hyper::Response<ResBody>, Self::Error>> + Send
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(hyper::Response::new(ResBody::None)))
+        }
+    }
+
+    // 1. Always-ready stream overruns the 40 ms request deadline after 3 ready frames (~45 ms)
+    //    without ever returning Poll::Pending -> Proxy must stop polling frames promptly, return
+    //    504 Gateway Timeout, report unhealthy to Upstreams, and make ZERO upstream client calls.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicUsize::new(0));
+    let health = HealthAwareUpstreams::new(["http://upstream.test"]).failure_threshold(1);
+    let proxy = Proxy::new(
+        health.clone(),
+        CountingImmediate200Client {
+            calls: Arc::clone(&calls),
+        },
+    )
+    .response_timeout(Some(Duration::from_millis(40)))
+    .forward_trailers(true);
+    let service = Service::new(Router::with_path("{**rest}").goal(proxy));
+
+    let mut req = TestClient::post("http://localhost/overrun").build();
+    req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(SlowReadyFrames {
+            remaining: 100,
+            per_frame_work: Duration::from_millis(15),
+            polled: Arc::clone(&polled),
+        }),
+        fuse_config: None,
+    });
+
+    let res = service.handle(req).await;
+    assert_eq!(res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "expired request deadline before dispatch must make zero upstream calls"
+    );
+    let frames_polled = polled.load(Ordering::SeqCst);
+    assert!(
+        (2..10).contains(&frames_polled),
+        "discovery must check elapsed time between ready frames (polled {frames_polled} of 100)"
+    );
+    assert!(health.is_ejected("http://upstream.test"));
+
+    // 2. Also verify pre-dispatch expiry when `Upstreams::elect` itself consumes the deadline (even
+    //    on a bodyless GET where trailer discovery does not run).
+    struct SlowElectUpstreams;
+    impl salvo_proxy::Upstreams for SlowElectUpstreams {
+        type Error = Infallible;
+
+        async fn elect(&self, _: &Request, _: &Depot) -> Result<&str, Self::Error> {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            Ok("http://upstream.test")
+        }
+    }
+
+    let elect_calls = Arc::new(AtomicUsize::new(0));
+    let elect_service = Service::new(
+        Router::with_path("{**rest}").goal(
+            Proxy::new(
+                SlowElectUpstreams,
+                CountingImmediate200Client {
+                    calls: Arc::clone(&elect_calls),
+                },
+            )
+            .response_timeout(Some(Duration::from_millis(20))),
+        ),
+    );
+    let elect_res = elect_service
+        .handle(TestClient::get("http://localhost/elect-timeout").build())
+        .await;
+    assert_eq!(elect_res.status_code, Some(StatusCode::GATEWAY_TIMEOUT));
+    assert_eq!(elect_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn exhausting_discovery_time_budget_before_request_deadline_switches_to_live_streaming() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct PacedReadyFrames {
+        remaining: usize,
+        per_frame_work: Duration,
+        polled: Arc<AtomicUsize>,
+    }
+
+    impl Body for PacedReadyFrames {
+        type Data = Bytes;
+        type Error = BoxedError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= 1;
+            self.polled.fetch_add(1, Ordering::SeqCst);
+            let spin_until = Instant::now() + self.per_frame_work;
+            while Instant::now() < spin_until {
+                std::hint::spin_loop();
+            }
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"y")))))
+        }
+    }
+
+    #[derive(Clone)]
+    struct DrainingRecordingClient {
+        calls: Arc<AtomicUsize>,
+        polled_counter: Arc<AtomicUsize>,
+        polled_at_dispatch: Arc<AtomicUsize>,
+        received_len: Arc<AtomicUsize>,
+    }
+
+    impl Client for DrainingRecordingClient {
+        type Error = Infallible;
+
+        async fn execute(
+            &self,
+            req: hyper::Request<ReqBody>,
+            _upgraded: Option<hyper::upgrade::OnUpgrade>,
+        ) -> Result<hyper::Response<ResBody>, Self::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.polled_at_dispatch
+                .store(self.polled_counter.load(Ordering::SeqCst), Ordering::SeqCst);
+            let (bytes, _) = collect_frames(req.into_body()).await;
+            self.received_len.store(bytes.len(), Ordering::SeqCst);
+            Ok(hyper::Response::new(ResBody::Once(Bytes::from_static(
+                b"ok",
+            ))))
+        }
+    }
+
+    // 45 ready frames (< 64 frame cap, 45 B < 64 KiB byte cap) at 10 ms/frame (~450 ms total)
+    // exceed `MAX_TRAILER_DISCOVERY_WAIT` (350 ms) while remaining well under the 1,500 ms
+    // `response_timeout`. Discovery must stop once its 350 ms budget is exhausted, switch to
+    // live streaming, invoke the upstream once, deliver all 45 bytes, and return 200 OK.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicUsize::new(0));
+    let polled_at_dispatch = Arc::new(AtomicUsize::new(0));
+    let received_len = Arc::new(AtomicUsize::new(0));
+
+    let client = DrainingRecordingClient {
+        calls: Arc::clone(&calls),
+        polled_counter: Arc::clone(&polled),
+        polled_at_dispatch: Arc::clone(&polled_at_dispatch),
+        received_len: Arc::clone(&received_len),
+    };
+    let proxy = Proxy::new("http://upstream.test", client)
+        .response_timeout(Some(Duration::from_millis(1500)))
+        .forward_trailers(true);
+    let service = Service::new(Router::with_path("{**rest}").goal(proxy));
+
+    let mut req = TestClient::post("http://localhost/discovery-budget").build();
+    req.replace_body(ReqBody::Boxed {
+        inner: Box::pin(PacedReadyFrames {
+            remaining: 45,
+            per_frame_work: Duration::from_millis(10),
+            polled: Arc::clone(&polled),
+        }),
+        fuse_config: None,
+    });
+
+    let res = service.handle(req).await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let at_dispatch = polled_at_dispatch.load(Ordering::SeqCst);
+    assert!(
+        at_dispatch < 45,
+        "discovery time cap must hand off to live streaming before all 45 frames are buffered (polled_at_dispatch={at_dispatch})"
+    );
+    assert_eq!(received_len.load(Ordering::SeqCst), 45);
 }
 
 #[cfg(feature = "hyper-client")]
@@ -2451,6 +2987,226 @@ mod hyper_network_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn hyper_client_filters_cache_control_trailers_and_honors_explicit_upstream_protocol() {
+        use hyper_util::client::legacy::Client as HyperUtilClient;
+        use hyper_util::client::legacy::connect::HttpConnector;
+        use hyper_util::rt::TokioExecutor;
+        use salvo_proxy::UpstreamProtocol;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // 1. HTTP/1.1 wire test: `Trailer: cache-control, x-checksum` + `{ cache-control:
+            //    no-store, x-checksum: ok }`
+            let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h1_addr = h1_listener.local_addr().unwrap();
+            let _h1_upstream = AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = h1_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| async move {
+                                let (parts, body) = req.into_parts();
+                                assert_eq!(
+                                    parts.headers.get(TRAILER),
+                                    Some(&HeaderValue::from_static("x-checksum"))
+                                );
+                                let (bytes, trailers) = collect_frames(body).await;
+                                assert_eq!(bytes, b"h1-cache-test");
+                                assert_eq!(trailers.len(), 1);
+                                assert_eq!(trailers[0].len(), 1);
+                                assert_eq!(trailers[0]["x-checksum"], "ok");
+
+                                let mut res_trailers = HeaderMap::new();
+                                res_trailers
+                                    .insert("cache-control", HeaderValue::from_static("no-store"));
+                                res_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+                                Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(TRAILER, "cache-control, x-checksum")
+                                        .body(CustomFramesBody::new(
+                                            &[b"h1-reply"],
+                                            Some(res_trailers),
+                                        ))
+                                        .unwrap(),
+                                )
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            }));
+
+            let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+            let h1_proxy_addr = acceptor.holdings()[0]
+                .local_addr
+                .clone()
+                .into_std()
+                .unwrap();
+            let h1_client =
+                HyperClient::new(HyperUtilClient::builder(TokioExecutor::new()).build_http())
+                    .upstream_protocol(UpstreamProtocol::Http1);
+            let h1_proxy =
+                Proxy::new(format!("http://{h1_addr}"), h1_client).forward_trailers(true);
+            let _h1_proxy_task = AbortOnDrop(tokio::spawn(async move {
+                Server::new(acceptor)
+                    .serve(Router::with_path("{**rest}").goal(h1_proxy))
+                    .await;
+            }));
+
+            let tcp = tokio::net::TcpStream::connect(h1_proxy_addr).await.unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake::<_, CustomFramesBody>(TokioIo::new(tcp))
+                    .await
+                    .unwrap();
+            let _conn_task = AbortOnDrop(tokio::spawn(async move {
+                let _ = conn.await;
+            }));
+
+            let mut req_trailers = HeaderMap::new();
+            req_trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+            req_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/cache-h1")
+                .header(HOST, h1_proxy_addr.to_string())
+                .header(TE, "trailers")
+                .header(TRAILER, "cache-control, x-checksum")
+                .body(CustomFramesBody::new(
+                    &[b"h1-cache-test"],
+                    Some(req_trailers),
+                ))
+                .unwrap();
+            let res = sender.send_request(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers().get(TRAILER),
+                Some(&HeaderValue::from_static("x-checksum"))
+            );
+            let (res_bytes, res_trailers) = collect_frames(res.into_body()).await;
+            assert_eq!(res_bytes, b"h1-reply");
+            assert_eq!(res_trailers.len(), 1);
+            assert_eq!(res_trailers[0].len(), 1);
+            assert_eq!(res_trailers[0]["x-checksum"], "ok");
+
+            // 2. Explicit `UpstreamProtocol::Http2` wire test: HTTP/1.1 downstream with
+            //    `Connection: TE` and `Trailer: cache-control, x-checksum` -> HTTP/2 upstream
+            //    without probing, stripping both `Connection` and `cache-control` in both
+            //    directions.
+            let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h2_addr = h2_listener.local_addr().unwrap();
+            let _h2_upstream = AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = h2_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| async move {
+                                let (parts, body) = req.into_parts();
+                                assert_eq!(parts.version, hyper::Version::HTTP_2);
+                                assert!(!parts.headers.contains_key(CONNECTION));
+                                assert_eq!(
+                                    parts.headers.get(TE),
+                                    Some(&HeaderValue::from_static("trailers"))
+                                );
+                                assert_eq!(
+                                    parts.headers.get(TRAILER),
+                                    Some(&HeaderValue::from_static("x-checksum"))
+                                );
+                                let (bytes, trailers) = collect_frames(body).await;
+                                assert_eq!(bytes, b"h2-cache-test");
+                                assert_eq!(trailers.len(), 1);
+                                assert_eq!(trailers[0].len(), 1);
+                                assert_eq!(trailers[0]["x-checksum"], "ok");
+
+                                let mut res_trailers = HeaderMap::new();
+                                res_trailers
+                                    .insert("cache-control", HeaderValue::from_static("no-store"));
+                                res_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+                                Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(TRAILER, "cache-control, x-checksum")
+                                        .body(CustomFramesBody::new(
+                                            &[b"h2-reply"],
+                                            Some(res_trailers),
+                                        ))
+                                        .unwrap(),
+                                )
+                            },
+                        );
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            }));
+
+            let h2_client = HyperClient::new(
+                HyperUtilClient::builder(TokioExecutor::new())
+                    .http2_only(true)
+                    .build(HttpConnector::new()),
+            )
+            .upstream_protocol(UpstreamProtocol::Http2);
+            let acceptor2 = TcpListener::new("127.0.0.1:0").bind().await;
+            let h2_proxy_addr = acceptor2.holdings()[0]
+                .local_addr
+                .clone()
+                .into_std()
+                .unwrap();
+            let h2_proxy =
+                Proxy::new(format!("http://{h2_addr}"), h2_client).forward_trailers(true);
+            let _h2_proxy_task = AbortOnDrop(tokio::spawn(async move {
+                Server::new(acceptor2)
+                    .serve(Router::with_path("{**rest}").goal(h2_proxy))
+                    .await;
+            }));
+
+            let tcp2 = tokio::net::TcpStream::connect(h2_proxy_addr).await.unwrap();
+            let (mut sender2, conn2) =
+                hyper::client::conn::http1::handshake::<_, CustomFramesBody>(TokioIo::new(tcp2))
+                    .await
+                    .unwrap();
+            let _conn2_task = AbortOnDrop(tokio::spawn(async move {
+                let _ = conn2.await;
+            }));
+
+            let mut req2_trailers = HeaderMap::new();
+            req2_trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+            req2_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+            let req2 = hyper::Request::builder()
+                .method("POST")
+                .uri("/cache-h2")
+                .header(HOST, h2_proxy_addr.to_string())
+                .header(CONNECTION, "TE")
+                .header(TE, "trailers")
+                .header(TRAILER, "cache-control, x-checksum")
+                .body(CustomFramesBody::new(
+                    &[b"h2-cache-test"],
+                    Some(req2_trailers),
+                ))
+                .unwrap();
+            let res2 = sender2.send_request(req2).await.unwrap();
+            assert_eq!(res2.status(), StatusCode::OK);
+            assert_eq!(
+                res2.headers().get(TRAILER),
+                Some(&HeaderValue::from_static("x-checksum"))
+            );
+            let (res2_bytes, res2_trailers) = collect_frames(res2.into_body()).await;
+            assert_eq!(res2_bytes, b"h2-reply");
+            assert_eq!(res2_trailers.len(), 1);
+            assert_eq!(res2_trailers[0].len(), 1);
+            assert_eq!(res2_trailers[0]["x-checksum"], "ok");
+        })
+        .await
+        .expect("HyperClient cache-control trailer filter test timed out");
+    }
 }
 
 #[cfg(feature = "reqwest-client")]
@@ -2802,5 +3558,118 @@ mod reqwest_wire_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_filters_cache_control_trailers_and_honors_explicit_upstream_protocol() {
+        use salvo_core::conn::Listener;
+        use salvo_core::rt::tokio::TokioExecutor;
+        use salvo_proxy::UpstreamProtocol;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h2_addr = h2_listener.local_addr().unwrap();
+            let _h2_upstream = AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = h2_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| async move {
+                                let (parts, body) = req.into_parts();
+                                assert_eq!(parts.version, hyper::Version::HTTP_2);
+                                assert!(!parts.headers.contains_key(CONNECTION));
+                                assert_eq!(
+                                    parts.headers.get(TRAILER),
+                                    Some(&HeaderValue::from_static("x-checksum"))
+                                );
+                                let (bytes, trailers) = collect_frames(body).await;
+                                assert_eq!(bytes, b"reqwest-cache");
+                                assert_eq!(trailers.len(), 1);
+                                assert_eq!(trailers[0].len(), 1);
+                                assert_eq!(trailers[0]["x-checksum"], "ok");
+
+                                let mut res_trailers = HeaderMap::new();
+                                res_trailers
+                                    .insert("cache-control", HeaderValue::from_static("no-store"));
+                                res_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+                                Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(TRAILER, "cache-control, x-checksum")
+                                        .body(CustomFramesBody::new(
+                                            &[b"reqwest-h2-reply"],
+                                            Some(res_trailers),
+                                        ))
+                                        .unwrap(),
+                                )
+                            },
+                        );
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            }));
+
+            let inner = reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let client = ReqwestClient::new(inner).upstream_protocol(UpstreamProtocol::Http2);
+            let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+            let proxy_addr = acceptor.holdings()[0]
+                .local_addr
+                .clone()
+                .into_std()
+                .unwrap();
+            let proxy = Proxy::new(format!("http://{h2_addr}"), client).forward_trailers(true);
+            let _proxy_task = AbortOnDrop(tokio::spawn(async move {
+                Server::new(acceptor)
+                    .serve(Router::with_path("{**rest}").goal(proxy))
+                    .await;
+            }));
+
+            let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake::<_, CustomFramesBody>(TokioIo::new(tcp))
+                    .await
+                    .unwrap();
+            let _conn_task = AbortOnDrop(tokio::spawn(async move {
+                let _ = conn.await;
+            }));
+
+            let mut req_trailers = HeaderMap::new();
+            req_trailers.insert("cache-control", HeaderValue::from_static("no-store"));
+            req_trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/reqwest-cache-h2")
+                .header(HOST, proxy_addr.to_string())
+                .header(CONNECTION, "TE")
+                .header(TE, "trailers")
+                .header(TRAILER, "cache-control, x-checksum")
+                .body(CustomFramesBody::new(
+                    &[b"reqwest-cache"],
+                    Some(req_trailers),
+                ))
+                .unwrap();
+            let res = sender.send_request(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers().get(TRAILER),
+                Some(&HeaderValue::from_static("x-checksum"))
+            );
+            let (res_bytes, res_trailers) = collect_frames(res.into_body()).await;
+            assert_eq!(res_bytes, b"reqwest-h2-reply");
+            assert_eq!(res_trailers.len(), 1);
+            assert_eq!(res_trailers[0].len(), 1);
+            assert_eq!(res_trailers[0]["x-checksum"], "ok");
+        })
+        .await
+        .expect("ReqwestClient cache-control trailer filter test timed out");
     }
 }

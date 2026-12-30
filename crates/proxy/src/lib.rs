@@ -277,6 +277,20 @@ pub(crate) fn encode_url_path(path: &str) -> String {
     out
 }
 
+/// Upstream HTTP protocol framing mode used when forwarding requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpstreamProtocol {
+    /// Detect the negotiated upstream protocol automatically per hop.
+    #[default]
+    Auto,
+    /// Upstream connections always use HTTP/1.x framing.
+    Http1,
+    /// Upstream connections always use HTTP/2 framing, allowing HTTP/1.1-only connection
+    /// headers to be stripped immediately without probing and undeclared trailers to stream
+    /// without HTTP/1.1 `Trailer` header discovery.
+    Http2,
+}
+
 /// Client trait for implementing different HTTP clients for proxying.
 ///
 /// Implement this trait to create custom proxy clients with different
@@ -293,6 +307,16 @@ pub trait Client: Send + Sync + 'static {
         req: HyperRequest,
         upgraded: Option<OnUpgrade>,
     ) -> impl Future<Output = Result<HyperResponse, Self::Error>> + Send;
+
+    /// Return the configured [`UpstreamProtocol`] framing guarantee for this client.
+    ///
+    /// Defaults to [`UpstreamProtocol::Auto`]. Clients configured for
+    /// [`UpstreamProtocol::Http2`] allow [`Proxy`] to stream undeclared HTTP/2 request
+    /// trailers directly without running HTTP/1.1 `Trailer` declaration discovery.
+    #[inline]
+    fn upstream_protocol(&self) -> UpstreamProtocol {
+        UpstreamProtocol::Auto
+    }
 }
 
 /// Upstreams trait for selecting target servers.
@@ -1300,13 +1324,18 @@ where
             connection_headers,
         );
         let mut has_forwarded_trailer_header = false;
-        let should_spool_req_trailers = self.forward_trailers_enabled
+        let should_discover_req_trailers = self.forward_trailers_enabled
             && body_can_carry_trailers
+            && self.client.upstream_protocol() != UpstreamProtocol::Http2
             && !is_event_stream(req.headers())
             && (req.version() >= Version::HTTP_2 || !req.headers().contains_key(TRAILER));
-        if should_spool_req_trailers {
-            let (spooled, discovered) =
-                spool_sanitized_body(body, is_grpc_content_type(req.headers()), deadline).await;
+        if should_discover_req_trailers {
+            let (spooled, discovered) = discover_undeclared_trailers_for_http1(
+                body,
+                is_grpc_content_type(req.headers()),
+                deadline,
+            )
+            .await;
             if spooled.is_end_stream() {
                 body = ReqBody::None;
             } else {
@@ -1399,11 +1428,16 @@ where
                     res.status_code(StatusCode::BAD_REQUEST);
                     return;
                 }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    self.upstreams.report_result(&elected_upstream, false);
+                    res.status_code(StatusCode::GATEWAY_TIMEOUT);
+                    return;
+                }
                 let execute = self
                     .client
                     .execute(proxied_request, req.extensions_mut().remove());
                 let result = if let Some(deadline) = deadline {
-                    let Ok(result) = tokio::time::timeout_at(deadline, execute).await else {
+                    let Ok(result) = strict_timeout_at(deadline, execute).await else {
                         self.upstreams.report_result(&elected_upstream, false);
                         res.status_code(StatusCode::GATEWAY_TIMEOUT);
                         return;
@@ -1463,11 +1497,11 @@ where
                         // byte-bounded coalescing to discover trailer field names while still
                         // releasing long-lived or interactive streams on sustained stall.
                         if can_emit_response_trailers
-                            && req.version() == Version::HTTP_11
+                            && req.version() <= Version::HTTP_11
                             && !is_event_stream(&headers)
                             && (version >= Version::HTTP_2 || !headers.contains_key(TRAILER))
                         {
-                            let (spooled, discovered) = spool_sanitized_body(
+                            let (spooled, discovered) = discover_undeclared_trailers_for_http1(
                                 wrapped_body,
                                 is_grpc_content_type(&headers),
                                 deadline,
@@ -1586,20 +1620,41 @@ pub(crate) fn is_forbidden_trailer_field(
         return true;
     }
     let lower = name.as_str();
-    if lower.starts_with("x-forwarded-") {
+    if lower.starts_with(':') || lower.starts_with("x-forwarded-") {
         return true;
     }
     matches!(
         lower,
-        "host"
+        // Legacy hop-by-hop / HTTP/2 upgrade settings
+        "proxy-connection"
+            | "http2-settings"
+            // Message framing & routing (RFC 9110 section 6.5.1)
             | "content-length"
+            | "host"
+            // Cache controls & response control data (RFC 9110 section 6.5.1, RFC 9111 sections 5 & 7.1)
+            | "cache-control"
+            | "pragma"
+            | "expires"
+            | "age"
+            | "date"
+            | "location"
+            | "retry-after"
+            | "vary"
+            | "warning"
+            | "clear-site-data"
+            // Authentication & cookies (RFC 9110 section 6.5.1, RFC 6265)
             | "authorization"
+            | "www-authenticate"
+            | "authentication-info"
+            | "proxy-authentication-info"
             | "cookie"
             | "set-cookie"
-            | "www-authenticate"
+            // Payload processing & representation framing (RFC 9110 section 6.5.1)
             | "content-encoding"
             | "content-type"
             | "content-range"
+            | "content-disposition"
+            // Request modifiers & preconditions (RFC 9110 sections 6.5.1 & 13)
             | "expect"
             | "max-forwards"
             | "range"
@@ -1608,9 +1663,24 @@ pub(crate) fn is_forbidden_trailer_field(
             | "if-modified-since"
             | "if-unmodified-since"
             | "if-range"
+            // Proxy / client-IP / origin metadata
             | "forwarded"
             | "x-real-ip"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "alt-svc"
+            | "origin"
     )
+}
+
+/// Shared trailer field policy applied identically to `Trailer` header declarations
+/// and trailing `HeaderMap` frames in both request and response directions.
+#[inline]
+pub(crate) fn is_permitted_trailer_field(
+    name: &HeaderName,
+    connection_headers: &[HeaderName],
+) -> bool {
+    !is_forbidden_trailer_field(name, connection_headers)
 }
 
 fn has_te_trailers(headers: &HeaderMap) -> bool {
@@ -1643,7 +1713,7 @@ fn sanitize_trailer_header_value(
             let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) else {
                 continue;
             };
-            if is_forbidden_trailer_field(&name, connection_headers) {
+            if !is_permitted_trailer_field(&name, connection_headers) {
                 continue;
             }
             if !allowed.contains(&name) {
@@ -1667,10 +1737,8 @@ fn sanitize_trailer_map(trailers: &mut HeaderMap, outer_connection_headers: &[He
     let forbidden: Vec<HeaderName> = trailers
         .keys()
         .filter(|name| {
-            is_forbidden_trailer_field(name, outer_connection_headers)
-                || local_connection_headers
-                    .iter()
-                    .any(|header| header == *name)
+            !is_permitted_trailer_field(name, outer_connection_headers)
+                || !is_permitted_trailer_field(name, &local_connection_headers)
         })
         .cloned()
         .collect();
@@ -1857,10 +1925,15 @@ fn wrap_res_body_for_trailers(
     }
 }
 
-/// Maximum payload bytes spooled in memory to discover undeclared HTTP/2+ trailer
-/// field names when downgrading to an HTTP/1.1 hop (matches gRPC's 4 MiB default
-/// max message size). Larger streams switch seamlessly to live chunked forwarding.
-const MAX_UNDECLARED_TRAILER_SPOOL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum payload bytes buffered in memory to discover undeclared HTTP/2+ trailer
+/// field names when translating onto an HTTP/1.1 hop. Larger streams switch
+/// immediately to live chunked forwarding.
+const MAX_UNDECLARED_TRAILER_SPOOL_BYTES: usize = 64 * 1024;
+
+/// Maximum number of ready frames inspected during HTTP/1.1 undeclared-trailer
+/// discovery before switching immediately to live streaming, preventing always-ready
+/// small-frame or empty-frame streams from spinning through unbounded frames.
+const MAX_UNDECLARED_TRAILER_SPOOL_FRAMES: usize = 64;
 
 /// Maximum per-frame idle wait before undeclared-trailer discovery stops buffering
 /// and releases buffered headers/chunks for live interactive streaming. Must exceed
@@ -1869,9 +1942,8 @@ const MAX_UNDECLARED_TRAILER_SPOOL_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_TRAILER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Maximum total wall-clock wait spent in undeclared-trailer discovery so trickle
-/// streams cannot delay header/data forwarding indefinitely even if chunks arrive
-/// faster than [`IDLE_TRAILER_DISCOVERY_TIMEOUT`].
-const MAX_TRAILER_DISCOVERY_WAIT: Duration = Duration::from_millis(600);
+/// streams switch to live forwarding promptly within a bounded discovery budget.
+const MAX_TRAILER_DISCOVERY_WAIT: Duration = Duration::from_millis(350);
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
@@ -2169,6 +2241,27 @@ pub(crate) fn is_hyper_unsupported_version_error(err: &(dyn StdError + 'static))
     false
 }
 
+async fn strict_timeout_at<F>(deadline: tokio::time::Instant, fut: F) -> Result<F::Output, ()>
+where
+    F: Future,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+    std::future::poll_fn(|cx| {
+        if tokio::time::Instant::now() >= deadline || sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        if let Poll::Ready(output) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(output));
+        }
+        if tokio::time::Instant::now() >= deadline || sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 async fn poll_frame_with_deadline<B>(
     body: &mut B,
     deadline: tokio::time::Instant,
@@ -2178,13 +2271,13 @@ where
 {
     let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
     std::future::poll_fn(|cx| {
-        // Always poll `body` first with the real task waker so ready frames are
-        // drained immediately without overwriting inner waker slots with a no-op
-        // waker, even when `deadline` has already elapsed.
+        if tokio::time::Instant::now() >= deadline || sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
         if let Poll::Ready(frame) = Pin::new(&mut *body).poll_frame(cx) {
             return Poll::Ready(Ok(frame));
         }
-        if sleep.as_mut().poll(cx).is_ready() {
+        if tokio::time::Instant::now() >= deadline || sleep.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(()));
         }
         Poll::Pending
@@ -2192,7 +2285,12 @@ where
     .await
 }
 
-async fn spool_sanitized_body<B>(
+/// Bounded hop-downgrade adapter that inspects up to [`MAX_UNDECLARED_TRAILER_SPOOL_BYTES`],
+/// [`MAX_UNDECLARED_TRAILER_SPOOL_FRAMES`], and [`MAX_TRAILER_DISCOVERY_WAIT`] (capped by
+/// `outer_deadline`) to synthesize HTTP/1.1 `Trailer` header declarations for short
+/// undeclared-trailer messages while switching seamlessly to live streaming once any
+/// discovery budget is exhausted.
+async fn discover_undeclared_trailers_for_http1<B>(
     mut body: B,
     fallback_grpc_trailers_on_live_handoff: bool,
     outer_deadline: Option<tokio::time::Instant>,
@@ -2203,6 +2301,7 @@ where
 {
     let mut chunks = std::collections::VecDeque::new();
     let mut buffered_bytes: usize = 0;
+    let mut polled_frames: usize = 0;
     let mut collected_trailers: Option<HeaderMap> = None;
     let discovery_cap = tokio::time::Instant::now() + MAX_TRAILER_DISCOVERY_WAIT;
     let hard_cap = outer_deadline.map_or(discovery_cap, |d| d.min(discovery_cap));
@@ -2220,7 +2319,22 @@ where
     };
 
     loop {
-        let wait_until = hard_cap.min(tokio::time::Instant::now() + IDLE_TRAILER_DISCOVERY_TIMEOUT);
+        let now = tokio::time::Instant::now();
+        if now >= hard_cap {
+            let fallback_header = live_handoff_header(&collected_trailers);
+            return (
+                PrefixedSanitizedBody {
+                    chunks,
+                    buffered_len: buffered_bytes as u64,
+                    trailers: collected_trailers,
+                    pending_error: None,
+                    rest: Some(body),
+                },
+                fallback_header,
+            );
+        }
+
+        let wait_until = hard_cap.min(now + IDLE_TRAILER_DISCOVERY_TIMEOUT);
         let Ok(next_frame) = poll_frame_with_deadline(&mut body, wait_until).await else {
             // Stream stalled past the idle/total discovery budget (e.g. interactive
             // bidirectional stream or long-lived feed): release headers and any
@@ -2240,6 +2354,7 @@ where
 
         match next_frame {
             Some(Ok(frame)) => {
+                polled_frames = polled_frames.saturating_add(1);
                 if frame.is_trailers() {
                     if let Ok(map) = frame.into_trailers()
                         && !map.is_empty()
@@ -2254,19 +2369,38 @@ where
                 {
                     buffered_bytes = buffered_bytes.saturating_add(data.len());
                     chunks.push_back(data);
-                    if buffered_bytes >= MAX_UNDECLARED_TRAILER_SPOOL_BYTES {
-                        let fallback_header = live_handoff_header(&collected_trailers);
+                }
+
+                if buffered_bytes >= MAX_UNDECLARED_TRAILER_SPOOL_BYTES
+                    || polled_frames >= MAX_UNDECLARED_TRAILER_SPOOL_FRAMES
+                    || tokio::time::Instant::now() >= hard_cap
+                {
+                    if body.is_end_stream() {
+                        let header = collected_trailers
+                            .as_ref()
+                            .and_then(trailer_header_from_map);
                         return (
                             PrefixedSanitizedBody {
                                 chunks,
                                 buffered_len: buffered_bytes as u64,
                                 trailers: collected_trailers,
                                 pending_error: None,
-                                rest: Some(body),
+                                rest: None,
                             },
-                            fallback_header,
+                            header,
                         );
                     }
+                    let fallback_header = live_handoff_header(&collected_trailers);
+                    return (
+                        PrefixedSanitizedBody {
+                            chunks,
+                            buffered_len: buffered_bytes as u64,
+                            trailers: collected_trailers,
+                            pending_error: None,
+                            rest: Some(body),
+                        },
+                        fallback_header,
+                    );
                 }
             }
             Some(Err(err)) => {
