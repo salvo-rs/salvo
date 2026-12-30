@@ -84,6 +84,7 @@
 //! "#;
 //!```
 
+use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::pin::Pin;
@@ -690,21 +691,61 @@ fn heartbeat_timeout_error() -> Error {
     ))
 }
 
-enum BufferedInbound {
-    Empty,
-    Item(Result<Message, Error>),
-    Closed,
+#[inline]
+fn inbound_buffer_full_error() -> Error {
+    Error::other("websocket inbound buffer full")
 }
 
-impl BufferedInbound {
+/// Maximum number of unread inbound data/close messages buffered while `Sink`
+/// operations opportunistically drain the socket to process heartbeat frames.
+const MAX_BUFFERED_INBOUND_MESSAGES: usize = 1024;
+
+/// Maximum total payload bytes of unread inbound messages buffered during
+/// `Sink`-driven heartbeat polling (1 MiB).
+const MAX_BUFFERED_INBOUND_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of inbound frames drained per `Sink` poll call so a chatty
+/// peer cannot starve the async executor in a single poll turn.
+const SINK_INBOUND_POLL_BUDGET: usize = 64;
+
+#[derive(Default)]
+struct InboundQueue {
+    items: VecDeque<Result<Message, Error>>,
+    buffered_bytes: usize,
+    closed: bool,
+    overflowed: bool,
+}
+
+impl InboundQueue {
     #[inline]
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+    fn pop_front(&mut self) -> Option<Result<Message, Error>> {
+        let item = self.items.pop_front()?;
+        if let Ok(ref msg) = item {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(msg.as_bytes().len());
+        }
+        Some(item)
     }
 
     #[inline]
-    fn take(&mut self) -> Self {
-        std::mem::replace(self, Self::Empty)
+    fn try_push_message(&mut self, msg: Message) -> bool {
+        let msg_bytes = msg.as_bytes().len();
+        if self.items.len() >= MAX_BUFFERED_INBOUND_MESSAGES
+            || self.buffered_bytes.saturating_add(msg_bytes) > MAX_BUFFERED_INBOUND_BYTES
+        {
+            self.items.push_back(Err(inbound_buffer_full_error()));
+            self.closed = true;
+            self.overflowed = true;
+            return false;
+        }
+        self.buffered_bytes += msg_bytes;
+        self.items.push_back(Ok(msg));
+        true
+    }
+
+    #[inline]
+    fn push_error(&mut self, err: Error) {
+        self.items.push_back(Err(err));
+        self.closed = true;
     }
 }
 
@@ -716,7 +757,7 @@ impl BufferedInbound {
 pub struct WebSocket {
     inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     heartbeat: Option<HeartbeatState>,
-    buffered_inbound: BufferedInbound,
+    buffered_inbound: InboundQueue,
 }
 
 impl WebSocket {
@@ -743,7 +784,7 @@ impl WebSocket {
             .map(|inner| Self {
                 inner,
                 heartbeat,
-                buffered_inbound: BufferedInbound::Empty,
+                buffered_inbound: InboundQueue::default(),
             })
             .await
     }
@@ -768,34 +809,65 @@ impl WebSocket {
 
     /// Opportunistically polls the inbound half during `Sink` operations so
     /// incoming `Pong` frames reset heartbeat liveness even in send-only tasks,
-    /// while preserving any non-control data frame for a future `recv()`.
+    /// while preserving unread application data frames in a bounded FIFO queue
+    /// for subsequent `recv()` calls.
     fn poll_inbound_for_sink(&mut self, cx: &mut Context<'_>) {
-        if self.heartbeat.is_none() || !self.buffered_inbound.is_empty() {
+        if self
+            .heartbeat
+            .as_ref()
+            .is_none_or(|hb| hb.closed_after_timeout)
+            || self.buffered_inbound.closed
+        {
             return;
         }
-        loop {
+        for _ in 0..SINK_INBOUND_POLL_BUDGET {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(item))) => {
                     if let Some(hb) = &mut self.heartbeat {
                         hb.on_inbound_activity();
+                        if item.is_ping() || item.is_close() {
+                            // Ensure tungstenite's auto-queued Pong/Close reply is flushed even
+                            // while the application is paused between outbound sends.
+                            hb.need_flush = true;
+                        }
                     }
                     if item.is_pong() || item.is_ping() {
                         continue;
                     }
-                    self.buffered_inbound = BufferedInbound::Item(Ok(Message { inner: item }));
-                    break;
+                    let msg = Message { inner: item };
+                    if !self.buffered_inbound.try_push_message(msg) {
+                        tracing::debug!(
+                            "websocket inbound buffer limit exceeded during sink heartbeat polling; closing connection"
+                        );
+                        if let Some(hb) = &mut self.heartbeat {
+                            hb.pong_deadline = None;
+                            hb.pending_ping = false;
+                            hb.need_flush = false;
+                        }
+                        if Pin::new(&mut self.inner).poll_ready(cx).is_ready() {
+                            let _ = Pin::new(&mut self.inner).start_send(protocol::Message::Close(
+                                Some(CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: Utf8Bytes::from_static("inbound buffer full"),
+                                }),
+                            ));
+                        }
+                        let _ = Pin::new(&mut self.inner).poll_close(cx);
+                        return;
+                    }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    self.buffered_inbound = BufferedInbound::Item(Err(Error::other(e)));
-                    break;
+                    self.buffered_inbound.push_error(Error::other(e));
+                    return;
                 }
                 Poll::Ready(None) => {
-                    self.buffered_inbound = BufferedInbound::Closed;
-                    break;
+                    self.buffered_inbound.closed = true;
+                    return;
                 }
-                Poll::Pending => break,
+                Poll::Pending => return,
             }
         }
+        cx.waker().wake_by_ref();
     }
 
     /// Advances periodic `Ping` emission and `Pong` liveness deadline checks.
@@ -890,24 +962,26 @@ impl Stream for WebSocket {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
 
-        if this
-            .heartbeat
-            .as_ref()
-            .is_some_and(|hb| hb.closed_after_timeout)
-        {
-            return Poll::Ready(None);
+        if let Some(item) = this.buffered_inbound.pop_front() {
+            return Poll::Ready(Some(item));
         }
 
-        match this.buffered_inbound.take() {
-            BufferedInbound::Empty => {}
-            BufferedInbound::Item(item) => return Poll::Ready(Some(item)),
-            BufferedInbound::Closed => return Poll::Ready(None),
+        if this.buffered_inbound.closed
+            || this
+                .heartbeat
+                .as_ref()
+                .is_some_and(|hb| hb.closed_after_timeout)
+        {
+            return Poll::Ready(None);
         }
 
         match Pin::new(&mut this.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(item))) => {
                 if let Some(hb) = &mut this.heartbeat {
                     hb.on_inbound_activity();
+                    if item.is_ping() {
+                        hb.need_flush = true;
+                    }
                 }
                 Poll::Ready(Some(Ok(Message { inner: item })))
             }
@@ -936,6 +1010,9 @@ impl Sink<Message> for WebSocket {
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = &mut *self;
         this.poll_inbound_for_sink(cx);
+        if this.buffered_inbound.overflowed {
+            return Poll::Ready(Err(inbound_buffer_full_error()));
+        }
         if let Err(err) = this.drive_heartbeat(cx) {
             return Poll::Ready(Err(err));
         }
@@ -946,6 +1023,9 @@ impl Sink<Message> for WebSocket {
 
     #[inline]
     fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        if self.buffered_inbound.overflowed {
+            return Err(inbound_buffer_full_error());
+        }
         if self
             .heartbeat
             .as_ref()
@@ -962,6 +1042,9 @@ impl Sink<Message> for WebSocket {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
         let this = &mut *self;
         this.poll_inbound_for_sink(cx);
+        if this.buffered_inbound.overflowed {
+            return Poll::Ready(Err(inbound_buffer_full_error()));
+        }
         if let Err(err) = this.drive_heartbeat(cx) {
             return Poll::Ready(Err(err));
         }
@@ -1949,6 +2032,281 @@ mod tests {
         assert_eq!(kind, Some(io::ErrorKind::TimedOut));
 
         drop(raw);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_sink_only_keeps_responsive_peer_alive_after_buffering_inbound_data() {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_rx = std::sync::Mutex::new(Some(ready_rx));
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Vec<Message>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct SendThenRecvHandler {
+            ready_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            result_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl Handler for SendThenRecvHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let ready = self.ready_rx.lock().unwrap().take().unwrap();
+                let tx = self.result_tx.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(30))
+                    .pong_timeout(Duration::from_millis(70))
+                    .upgrade(req, res, move |mut ws| async move {
+                        ready.await.unwrap();
+
+                        // Pure send-only phase spanning ~280ms (4x pong_timeout) without calling
+                        // `ws.recv()` while 3 unread client data frames are already buffered.
+                        for i in 0..14 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            ws.send(Message::text(format!("tick-{i}")))
+                                .await
+                                .expect("responsive peer answering Pings must not time out");
+                        }
+
+                        // All 3 buffered application messages must still be delivered in FIFO
+                        // order when `recv()` is later called.
+                        let mut received = Vec::with_capacity(3);
+                        for _ in 0..3 {
+                            let msg = ws
+                                .recv()
+                                .await
+                                .expect("expected buffered message")
+                                .expect("expected Ok message");
+                            received.push(msg);
+                        }
+
+                        ws.send(Message::text("done")).await.unwrap();
+                        let _ = tx.send(received);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(SendThenRecvHandler {
+                    ready_rx,
+                    result_tx,
+                }))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        // Immediately send 3 unread application messages before the server starts its send-only
+        // loop.
+        client
+            .send(protocol::Message::text("hello"))
+            .await
+            .unwrap();
+        client
+            .send(protocol::Message::text("subscribe"))
+            .await
+            .unwrap();
+        client
+            .send(protocol::Message::binary(vec![1_u8, 2, 3]))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        ready_tx.send(()).unwrap();
+
+        let mut pings_answered = 0usize;
+        let mut ticks_seen = 0usize;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = client.next().await {
+                if frame.is_ping() {
+                    pings_answered += 1;
+                    // Flush tungstenite's auto-queued Pong response immediately.
+                    client.flush().await.unwrap();
+                } else if frame.is_text() {
+                    let text = frame.into_text().unwrap();
+                    if text.as_str() == "done" {
+                        break;
+                    }
+                    if text.as_str().starts_with("tick-") {
+                        ticks_seen += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("client should receive all ticks and 'done'");
+
+        assert_eq!(ticks_seen, 14);
+        assert!(
+            pings_answered >= 3,
+            "expected multiple heartbeat pings across 4x pong_timeout, got {pings_answered}"
+        );
+
+        let received = tokio::time::timeout(Duration::from_secs(2), result_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].as_str().unwrap(), "hello");
+        assert_eq!(received[1].as_str().unwrap(), "subscribe");
+        assert!(received[2].is_binary());
+        assert_eq!(received[2].as_bytes(), &[1, 2, 3]);
+
+        let _ = client.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_sink_only_enforces_inbound_buffer_bounds() {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_rx = std::sync::Mutex::new(Some(ready_rx));
+        let (result_tx, result_rx) =
+            tokio::sync::oneshot::channel::<(String, usize, String, bool)>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct OverflowHandler {
+            ready_rx: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            result_tx: std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<(String, usize, String, bool)>>,
+            >,
+        }
+
+        #[async_trait]
+        impl Handler for OverflowHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let ready = self.ready_rx.lock().unwrap().take().unwrap();
+                let tx = self.result_tx.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(50))
+                    .pong_timeout(Duration::from_millis(200))
+                    .upgrade(req, res, move |mut ws| async move {
+                        ready.await.unwrap();
+                        let mut send_err = String::new();
+                        for _ in 0..20 {
+                            match ws.send(Message::text("tick")).await {
+                                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+                                Err(err) => {
+                                    send_err = err.to_string();
+                                    break;
+                                }
+                            }
+                        }
+
+                        let first_len = ws.recv().await.unwrap().unwrap().as_bytes().len();
+                        let second_err = ws.recv().await.unwrap().unwrap_err().to_string();
+                        let ended = ws.recv().await.is_none();
+                        let _ = tx.send((send_err, first_len, second_err, ended));
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(OverflowHandler {
+                    ready_rx,
+                    result_tx,
+                }))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        // Two 600 KiB frames exceed MAX_BUFFERED_INBOUND_BYTES (1 MiB).
+        let payload = vec![0xAB_u8; 600 * 1024];
+        client
+            .send(protocol::Message::binary(payload.clone()))
+            .await
+            .unwrap();
+        client
+            .send(protocol::Message::binary(payload))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        ready_tx.send(()).unwrap();
+
+        let (send_err, first_len, second_err, ended) =
+            tokio::time::timeout(Duration::from_secs(3), result_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            send_err.contains("inbound buffer full"),
+            "unexpected send_err: {send_err}"
+        );
+        assert_eq!(first_len, 600 * 1024);
+        assert!(
+            second_err.contains("inbound buffer full"),
+            "unexpected second_err: {second_err}"
+        );
+        assert!(ended);
+
+        drop(client);
         server_task.abort();
     }
 }

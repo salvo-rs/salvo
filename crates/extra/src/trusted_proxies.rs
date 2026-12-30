@@ -20,6 +20,13 @@
 //!   `X-Forwarded-*` and does **not** strip client-supplied `Forwarded` headers, disable RFC 7239
 //!   parsing with `.use_forwarded(false)`. Conversely, if your proxy only sets `Forwarded` and does
 //!   not strip `X-Forwarded-*`, call `.use_x_forwarded(false)`.
+//! - **Explicit `X-Forwarded-Proto` provenance**: Because internal proxies and sidecars frequently
+//!   append to `X-Forwarded-For` while passing `X-Forwarded-Proto` through unchanged,
+//!   [`TrustedProxies`] defaults to [`XForwardedProtoPolicy::LastEntry`] (trusting only the
+//!   rightmost `X-Forwarded-Proto` value). Multi-hop `X-Forwarded-Proto` traversal requires
+//!   explicit opt-in via [`TrustedProxies::x_forwarded_proto_hops`],
+//!   [`TrustedProxies::align_x_forwarded_proto_with_for`], or
+//!   [`TrustedProxies::x_forwarded_proto_policy`].
 //!
 //! # Example
 //!
@@ -306,6 +313,45 @@ impl DepotTrustedProxyExt for Depot {
     }
 }
 
+/// Policy controlling how `X-Forwarded-Proto` entries are selected across multiple
+/// reverse-proxy hops.
+///
+/// Unlike RFC 7239 `Forwarded` (which binds `for=` and `proto=` parameters together on
+/// each proxy hop), `X-Forwarded-For` and `X-Forwarded-Proto` are independent headers.
+/// Internal proxies and sidecars commonly append to `X-Forwarded-For` while passing
+/// `X-Forwarded-Proto` through unchanged, so inferring `X-Forwarded-Proto` depth from
+/// `X-Forwarded-For` without an explicit alignment guarantee can select a
+/// client-prepended scheme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XForwardedProtoPolicy {
+    /// Trust only the rightmost `X-Forwarded-Proto` entry (default).
+    ///
+    /// Safe when an edge proxy sets or appends `X-Forwarded-Proto` and any inner
+    /// proxies/sidecars pass `X-Forwarded-Proto` through unchanged (or also set the
+    /// scheme they expect downstream to observe).
+    #[default]
+    LastEntry,
+    /// Explicitly select the `hops`-th entry from the right of `X-Forwarded-Proto`
+    /// (clamped by [`TrustedProxies::max_hops`]).
+    ///
+    /// `FixedHops(0)` disables `X-Forwarded-Proto` scheme extraction. If fewer than the
+    /// required number of `X-Forwarded-Proto` entries are present, no scheme is trusted
+    /// (`None`) rather than falling back to a potentially client-supplied leftmost entry.
+    FixedHops(usize),
+    /// Select the `X-Forwarded-Proto` entry aligned with the number of trusted
+    /// `X-Forwarded-For` hops traversed (`ip_hops.max(1)` from the right).
+    ///
+    /// If `X-Forwarded-Proto` contains fewer entries than the traversed `X-Forwarded-For`
+    /// hop count, no scheme is trusted (`None`).
+    ///
+    /// # Security
+    ///
+    /// Enable this **only** in topologies where every trusted proxy that appends to
+    /// `X-Forwarded-For` is guaranteed to also append to (or overwrite)
+    /// `X-Forwarded-Proto`.
+    AlignWithFor,
+}
+
 /// Middleware that resolves real client IP and scheme behind trusted reverse proxies.
 ///
 /// By default, no proxies are trusted. Add trusted proxy IPs or CIDR blocks using
@@ -317,6 +363,7 @@ pub struct TrustedProxies {
     max_hops: usize,
     use_forwarded: bool,
     use_x_forwarded: bool,
+    x_forwarded_proto_policy: XForwardedProtoPolicy,
     rewrite_remote_addr: bool,
     rewrite_scheme: bool,
 }
@@ -335,6 +382,7 @@ impl TrustedProxies {
     /// - `max_hops`: unlimited (`usize::MAX`) across trusted proxy hops
     /// - `use_forwarded`: `true` (RFC 7239 `Forwarded`)
     /// - `use_x_forwarded`: `true` (`X-Forwarded-For` / `X-Forwarded-Proto`)
+    /// - `x_forwarded_proto_policy`: [`XForwardedProtoPolicy::LastEntry`]
     /// - `rewrite_remote_addr`: `true`
     /// - `rewrite_scheme`: `true`
     #[inline]
@@ -345,6 +393,7 @@ impl TrustedProxies {
             max_hops: usize::MAX,
             use_forwarded: true,
             use_x_forwarded: true,
+            x_forwarded_proto_policy: XForwardedProtoPolicy::LastEntry,
             rewrite_remote_addr: true,
             rewrite_scheme: true,
         }
@@ -468,6 +517,53 @@ impl TrustedProxies {
         self
     }
 
+    /// Sets the [`XForwardedProtoPolicy`] controlling how `X-Forwarded-Proto` is selected
+    /// when multiple reverse-proxy hops are present.
+    ///
+    /// Defaults to [`XForwardedProtoPolicy::LastEntry`].
+    #[inline]
+    #[must_use]
+    pub fn x_forwarded_proto_policy(mut self, policy: XForwardedProtoPolicy) -> Self {
+        self.x_forwarded_proto_policy = policy;
+        self
+    }
+
+    /// Explicitly trusts `hops` rightmost `X-Forwarded-Proto` entries
+    /// ([`XForwardedProtoPolicy::FixedHops`]).
+    ///
+    /// Pass `1` for the default single-entry behavior, `0` to ignore `X-Forwarded-Proto`
+    /// completely, or `N > 1` when `N` trusted proxies in front of your service each
+    /// append to `X-Forwarded-Proto`. If a request arrives with fewer than `hops`
+    /// `X-Forwarded-Proto` entries, no scheme is trusted (`None`).
+    #[inline]
+    #[must_use]
+    pub fn x_forwarded_proto_hops(mut self, hops: usize) -> Self {
+        self.x_forwarded_proto_policy = XForwardedProtoPolicy::FixedHops(hops);
+        self
+    }
+
+    /// Aligns `X-Forwarded-Proto` selection with the number of trusted `X-Forwarded-For`
+    /// hops traversed ([`XForwardedProtoPolicy::AlignWithFor`]) when `align` is `true`,
+    /// or resets to [`XForwardedProtoPolicy::LastEntry`] when `align` is `false`.
+    ///
+    /// # Security
+    ///
+    /// Enable `align_x_forwarded_proto_with_for(true)` **only** when every trusted proxy
+    /// hop that appends to `X-Forwarded-For` is also configured to append to (or
+    /// overwrite) `X-Forwarded-Proto`. If an internal sidecar appends `X-Forwarded-For`
+    /// while passing `X-Forwarded-Proto` through unchanged, leave this disabled (`false`)
+    /// so client-prepended `X-Forwarded-Proto` entries cannot be selected.
+    #[inline]
+    #[must_use]
+    pub fn align_x_forwarded_proto_with_for(mut self, align: bool) -> Self {
+        self.x_forwarded_proto_policy = if align {
+            XForwardedProtoPolicy::AlignWithFor
+        } else {
+            XForwardedProtoPolicy::LastEntry
+        };
+        self
+    }
+
     /// Controls whether [`Request::remote_addr_mut`] is updated with the resolved client IP.
     ///
     /// When updated, any port explicitly included in the forwarding header is preserved;
@@ -553,10 +649,7 @@ impl TrustedProxies {
             }
 
             let elem_scheme = elem.proto.as_deref().and_then(parse_scheme);
-            if elem.proto.is_some() && elem_scheme.is_none() {
-                // Malformed/disallowed proto value on a hop: stop trusting this and earlier hops
-                // for scheme, and if no valid `for=` is present either, stop completely.
-            }
+            let has_disallowed_proto = elem.proto.is_some() && elem_scheme.is_none();
 
             match elem.for_node {
                 Some(ParsedNode::Ip(ip, port)) => {
@@ -564,6 +657,8 @@ impl TrustedProxies {
                     chosen_ip = Some((ip, port));
                     if let Some(scheme) = elem_scheme {
                         chosen_scheme = Some(scheme);
+                    } else if has_disallowed_proto {
+                        chosen_scheme = None;
                     }
                     if !self.is_trusted(ip) {
                         break;
@@ -577,6 +672,8 @@ impl TrustedProxies {
                     if let Some(scheme) = elem_scheme {
                         hops += 1;
                         chosen_scheme = Some(scheme);
+                    } else if has_disallowed_proto {
+                        chosen_scheme = None;
                     }
                     break;
                 }
@@ -589,6 +686,8 @@ impl TrustedProxies {
                     if let Some(scheme) = elem_scheme {
                         hops += 1;
                         chosen_scheme = Some(scheme);
+                    } else if has_disallowed_proto {
+                        chosen_scheme = None;
                     }
                     break;
                 }
@@ -668,15 +767,23 @@ impl TrustedProxies {
             }
         }
 
-        let chosen_scheme = if !proto_invalid && !proto_tokens.is_empty() {
-            // Select the proto entry corresponding to the outermost trusted hop we traversed
-            // (or the rightmost entry when only X-Forwarded-Proto was set without XFF),
-            // preventing client-prepended X-Forwarded-Proto headers from spoofing scheme.
-            let target_hops = ip_hops.max(1).min(self.max_hops);
-            let idx = proto_tokens.len().saturating_sub(target_hops);
-            parse_scheme(proto_tokens[idx])
+        let (chosen_scheme, proto_hops) = if !proto_invalid && !proto_tokens.is_empty() {
+            let required_hops = match self.x_forwarded_proto_policy {
+                XForwardedProtoPolicy::LastEntry => Some(1),
+                XForwardedProtoPolicy::FixedHops(0) => None,
+                XForwardedProtoPolicy::FixedHops(hops) => Some(hops.min(self.max_hops)),
+                XForwardedProtoPolicy::AlignWithFor => Some(ip_hops.max(1).min(self.max_hops)),
+            };
+
+            match required_hops {
+                Some(needed) if needed > 0 && proto_tokens.len() >= needed => {
+                    let idx = proto_tokens.len() - needed;
+                    (parse_scheme(proto_tokens[idx]), needed)
+                }
+                _ => (None, 0),
+            }
         } else {
-            None
+            (None, 0)
         };
 
         match (chosen_ip, chosen_scheme) {
@@ -690,7 +797,7 @@ impl TrustedProxies {
                 client_ip: peer_ip,
                 client_port: None,
                 scheme: Some(scheme),
-                hops: 1,
+                hops: proto_hops.max(1),
             }),
             (None, None) => None,
         }
@@ -1039,8 +1146,9 @@ mod tests {
         let middleware = TrustedProxies::new().trust_loopback().trust_private();
 
         // Client (203.0.113.50) sends spoofed `X-Forwarded-For: 1.1.1.1` and `X-Forwarded-Proto:
-        // https` to plain-HTTP edge ALB (10.0.1.2), which forwards to local sidecar
-        // (::ffff:127.0.0.1).
+        // https` to plain-HTTP edge ALB (10.0.1.2), which appends `, http` and forwards to a
+        // local sidecar (::ffff:127.0.0.1) that appends `10.0.1.2` to `X-Forwarded-For` while
+        // passing `X-Forwarded-Proto` through unchanged (`https, http`).
         let mut req = Request::new();
         *req.remote_addr_mut() = socket_v6("::ffff:127.0.0.1", 49000);
         req.headers_mut()
@@ -1048,9 +1156,7 @@ mod tests {
         req.headers_mut()
             .append(X_FORWARDED_FOR, "203.0.113.50, 10.0.1.2".parse().unwrap());
         req.headers_mut()
-            .append(X_FORWARDED_PROTO, "https".parse().unwrap());
-        req.headers_mut()
-            .append(X_FORWARDED_PROTO, "http, http".parse().unwrap());
+            .append(X_FORWARDED_PROTO, "https, http".parse().unwrap());
 
         let mut depot = Depot::new();
         middleware
@@ -1072,6 +1178,104 @@ mod tests {
             Some("203.0.113.50".parse().unwrap())
         );
         assert_eq!(req.remote_addr().port(), Some(0));
+        assert_eq!(req.scheme(), &Scheme::HTTP);
+    }
+
+    #[tokio::test]
+    async fn explicit_x_forwarded_proto_policies_handle_aligned_and_short_chains() {
+        // Topology where EVERY trusted hop appends X-Forwarded-Proto:
+        // Client (203.0.113.50) spoofs `XFP: http`, TLS edge proxy (10.0.1.2) terminates HTTPS
+        // and appends `https`, and local sidecar (127.0.0.1) forwards over plain HTTP and appends
+        // `http` -> `XFP: http, https, http`.
+        for middleware in [
+            TrustedProxies::new()
+                .trust_loopback()
+                .trust_private()
+                .x_forwarded_proto_hops(2),
+            TrustedProxies::new()
+                .trust_loopback()
+                .trust_private()
+                .align_x_forwarded_proto_with_for(true),
+            TrustedProxies::new()
+                .trust_loopback()
+                .trust_private()
+                .x_forwarded_proto_policy(XForwardedProtoPolicy::AlignWithFor),
+        ] {
+            let mut req = Request::new();
+            *req.remote_addr_mut() = socket_v4([127, 0, 0, 1], 49000);
+            req.headers_mut().insert(
+                X_FORWARDED_FOR,
+                "1.1.1.1, 203.0.113.50, 10.0.1.2".parse().unwrap(),
+            );
+            req.headers_mut()
+                .insert(X_FORWARDED_PROTO, "http, https, http".parse().unwrap());
+
+            let mut depot = Depot::new();
+            middleware
+                .handle(
+                    &mut req,
+                    &mut depot,
+                    &mut Response::new(),
+                    &mut FlowCtrl::default(),
+                )
+                .await;
+
+            let info = depot.trusted_client_info().unwrap();
+            assert_eq!(info.client_ip, "203.0.113.50".parse::<IpAddr>().unwrap());
+            assert_eq!(info.scheme, Some(Scheme::HTTPS));
+            assert_eq!(req.scheme(), &Scheme::HTTPS);
+
+            // If fewer X-Forwarded-Proto tokens arrive than required (e.g. an outer proxy omitted
+            // XFP while a client sent a single `https`), fail closed (`scheme: None`) rather than
+            // falling back to index 0.
+            let mut short_req = Request::new();
+            *short_req.remote_addr_mut() = socket_v4([127, 0, 0, 1], 49000);
+            short_req
+                .headers_mut()
+                .insert(X_FORWARDED_FOR, "203.0.113.50, 10.0.1.2".parse().unwrap());
+            short_req
+                .headers_mut()
+                .insert(X_FORWARDED_PROTO, "https".parse().unwrap());
+
+            let mut short_depot = Depot::new();
+            middleware
+                .handle(
+                    &mut short_req,
+                    &mut short_depot,
+                    &mut Response::new(),
+                    &mut FlowCtrl::default(),
+                )
+                .await;
+
+            let short_info = short_depot.trusted_client_info().unwrap();
+            assert_eq!(
+                short_info.client_ip,
+                "203.0.113.50".parse::<IpAddr>().unwrap()
+            );
+            assert_eq!(short_info.scheme, None);
+            assert_eq!(short_req.scheme(), &Scheme::HTTP);
+        }
+
+        // `x_forwarded_proto_hops(0)` disables X-Forwarded-Proto extraction completely.
+        let disabled_proto = TrustedProxies::new()
+            .trust_loopback()
+            .x_forwarded_proto_hops(0);
+        let mut req = Request::new();
+        *req.remote_addr_mut() = socket_v4([127, 0, 0, 1], 49000);
+        req.headers_mut()
+            .insert(X_FORWARDED_FOR, "203.0.113.50".parse().unwrap());
+        req.headers_mut()
+            .insert(X_FORWARDED_PROTO, "https".parse().unwrap());
+        let mut depot = Depot::new();
+        disabled_proto
+            .handle(
+                &mut req,
+                &mut depot,
+                &mut Response::new(),
+                &mut FlowCtrl::default(),
+            )
+            .await;
+        assert_eq!(depot.trusted_client_info().unwrap().scheme, None);
         assert_eq!(req.scheme(), &Scheme::HTTP);
     }
 
@@ -1162,6 +1366,31 @@ mod tests {
         assert_eq!(info2.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
         assert_eq!(req2.remote_addr().ip(), Some("127.0.0.1".parse().unwrap()));
         assert_eq!(req2.scheme(), &Scheme::HTTPS);
+
+        // Inner sidecar omitting `proto=` preserves the outer trusted edge proxy's `proto=http`
+        // while still ignoring attacker-prepended `for=1.1.1.1;proto=https`.
+        let middleware_priv = TrustedProxies::new().trust_loopback().trust_private();
+        let mut req3 = Request::new();
+        *req3.remote_addr_mut() = socket_v4([127, 0, 0, 1], 12345);
+        req3.headers_mut().insert(
+            FORWARDED,
+            "for=1.1.1.1;proto=https, for=203.0.113.50;proto=http, for=10.0.1.2"
+                .parse()
+                .unwrap(),
+        );
+        let mut depot3 = Depot::new();
+        middleware_priv
+            .handle(
+                &mut req3,
+                &mut depot3,
+                &mut Response::new(),
+                &mut FlowCtrl::default(),
+            )
+            .await;
+        let info3 = depot3.trusted_client_info().unwrap();
+        assert_eq!(info3.client_ip, "203.0.113.50".parse::<IpAddr>().unwrap());
+        assert_eq!(info3.scheme, Some(Scheme::HTTP));
+        assert_eq!(req3.scheme(), &Scheme::HTTP);
     }
 
     #[tokio::test]
@@ -1245,10 +1474,10 @@ mod tests {
         }
 
         let service = Service::new(Router::with_path("items").get(ok_handler))
-            .hoop(TrustedProxies::new().trust_loopback())
+            .hoop(TrustedProxies::new().trust_loopback().trust_private())
             .hoop(ForceHttps::new().canonical_host("example.com"));
 
-        // 1. Trusted proxy forwarding HTTPS -> no redirect, handler runs with real client IP.
+        // 1. Trusted proxy (and pass-through sidecar) forwarding HTTPS -> no redirect.
         let trusted_handler = service.hyper_handler(
             socket_v4([127, 0, 0, 1], 8080),
             socket_v4([127, 0, 0, 1], 43210),
@@ -1260,7 +1489,7 @@ mod tests {
         let req = salvo_core::hyper::Request::builder()
             .uri("/items")
             .header(HOST, "example.com")
-            .header(X_FORWARDED_FOR, "203.0.113.7")
+            .header(X_FORWARDED_FOR, "203.0.113.7, 10.0.1.2")
             .header(X_FORWARDED_PROTO, "https")
             .body(ReqBody::None)
             .unwrap();
@@ -1268,7 +1497,35 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key(LOCATION));
 
-        // 2. Untrusted direct peer spoofing X-Forwarded-Proto: https -> still redirected!
+        // 2. Multi-hop sidecar passes `X-Forwarded-Proto: https, http` unchanged while appending
+        //    `X-Forwarded-For: 203.0.113.50, 10.0.1.2` -> attacker-prepended `https` cannot bypass
+        //    `ForceHttps`!
+        let sidecar_handler = service.hyper_handler(
+            socket_v4([127, 0, 0, 1], 8080),
+            socket_v4([127, 0, 0, 1], 43211),
+            Scheme::HTTP,
+            None,
+            ConnCtrl::new(),
+            None,
+        );
+        let sidecar_spoofed_req = salvo_core::hyper::Request::builder()
+            .uri("/items")
+            .header(HOST, "example.com")
+            .header(X_FORWARDED_FOR, "203.0.113.50, 10.0.1.2")
+            .header(X_FORWARDED_PROTO, "https, http")
+            .body(ReqBody::None)
+            .unwrap();
+        let sidecar_spoofed_resp = sidecar_handler.call(sidecar_spoofed_req).await.unwrap();
+        assert_eq!(
+            sidecar_spoofed_resp.status(),
+            StatusCode::PERMANENT_REDIRECT
+        );
+        assert_eq!(
+            sidecar_spoofed_resp.headers()[LOCATION],
+            "https://example.com/items"
+        );
+
+        // 3. Untrusted direct peer spoofing X-Forwarded-Proto: https -> still redirected!
         let untrusted_handler = service.hyper_handler(
             socket_v4([0, 0, 0, 0], 8080),
             socket_v4([198, 51, 100, 77], 43210),
