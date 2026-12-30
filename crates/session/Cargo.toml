@@ -18,10 +18,13 @@ categories = { workspace = true }
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+encrypted-cookie = ["saysion/encrypted-cookie"]
+
 [dependencies]
 base64 = { workspace = true }
 hmac = { workspace = true }
-saysion = { workspace = true }
+saysion = { workspace = true, features = ["signed-cookie"] }
 sha2 = { workspace = true }
 cookie = { workspace = true, features = ["percent-encode", "signed"] }
 salvo_core = { workspace = true, features = ["cookie"] }

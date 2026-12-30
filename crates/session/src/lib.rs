@@ -77,11 +77,19 @@ use cookie::{Cookie, Key, KeyError, SameSite};
 use hmac::{Hmac, KeyInit, Mac};
 use salvo_core::http::SecureCookiePolicy;
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait};
-pub use saysion::{CookieStore, MemoryStore, Session, SessionConflict, SessionStore};
+#[cfg(feature = "encrypted-cookie")]
+#[cfg_attr(docsrs, doc(cfg(feature = "encrypted-cookie")))]
+pub use saysion::EncryptedCookieStore;
+pub use saysion::{
+    ClientSessionCodec, CookieStore, DynSessionStore, ExpiredSessionStore, MemoryStore,
+    PrincipalSessionStore, Result as SessionResult, Session, SessionConflict, SessionError,
+    SessionSnapshot, SessionStore, SignedCookieStore, StoreCapabilities,
+};
 use sha2::Sha256;
 
 const BASE64_DIGEST_LEN: usize = 44;
 const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
+const DEFAULT_COOKIE_NAME: &str = "salvo.session.id";
 const MAX_SIGNATURE_CHECKS: usize = 32;
 const MAX_STORE_LOADS: usize = 4;
 
@@ -202,6 +210,9 @@ pub enum StoreErrorPolicy {
     Ignore,
 }
 
+/// Type alias for [`HandlerBuilder`].
+pub type SessionHandlerBuilder<S> = HandlerBuilder<S>;
+
 /// `HandlerBuilder` is a builder for [`SessionHandler`].
 pub struct HandlerBuilder<S> {
     store: S,
@@ -215,6 +226,7 @@ pub struct HandlerBuilder<S> {
     secure_cookie_policy: SecureCookiePolicy,
     key: Option<Key>,
     fallback_keys: Vec<Key>,
+    cookie_context_binder: Option<fn(S, &str) -> S>,
 }
 impl<S> fmt::Debug for HandlerBuilder<S>
 where
@@ -280,21 +292,22 @@ where
             save_unchanged: true,
             store_error_policy: StoreErrorPolicy::default(),
             cookie_path: "/".into(),
-            cookie_name: "salvo.session.id".into(),
+            cookie_name: DEFAULT_COOKIE_NAME.into(),
             cookie_domain: None,
             same_site_policy: SameSite::Lax,
             secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
             session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
             key: Some(key),
             fallback_keys: vec![],
+            cookie_context_binder: None,
         })
     }
 
     /// Creates a `HandlerBuilder` without an outer middleware HMAC layer.
     ///
     /// Use this when `store` already authenticates (and optionally encrypts)
-    /// its own cookie payload — such as `saysion::SignedCookieStore` or
-    /// `saysion::EncryptedCookieStore` — or uses high-entropy server-side
+    /// its own cookie payload — such as [`SignedCookieStore`] or
+    /// `EncryptedCookieStore` — or uses high-entropy server-side
     /// session tokens, avoiding redundant double-HMAC signing and Base64
     /// size overhead.
     ///
@@ -311,13 +324,14 @@ where
             save_unchanged: true,
             store_error_policy: StoreErrorPolicy::default(),
             cookie_path: "/".into(),
-            cookie_name: "salvo.session.id".into(),
+            cookie_name: DEFAULT_COOKIE_NAME.into(),
             cookie_domain: None,
             same_site_policy: SameSite::Lax,
             secure_cookie_policy: SecureCookiePolicy::AutoFromScheme,
             session_ttl: Some(Duration::from_secs(24 * 60 * 60)),
             key: None,
             fallback_keys: vec![],
+            cookie_context_binder: None,
         }
     }
 
@@ -458,7 +472,12 @@ where
             secure_cookie_policy,
             key,
             fallback_keys,
+            cookie_context_binder,
         } = self;
+        let store = match cookie_context_binder {
+            Some(bind) => bind(store, &cookie_name),
+            None => store,
+        };
         let secure_cookie_policy =
             if cookie_name.starts_with("__Host-") || cookie_name.starts_with("__Secure-") {
                 SecureCookiePolicy::Always
@@ -491,6 +510,82 @@ where
             secure_cookie_policy,
             signing,
         })
+    }
+
+    /// Fallibly builds [`SessionHandler`].
+    ///
+    /// This is an alias for [`Self::build`].
+    #[inline]
+    pub fn try_build(self) -> Result<SessionHandler<S>, Error> {
+        self.build()
+    }
+}
+
+impl HandlerBuilder<SignedCookieStore> {
+    /// Creates a [`HandlerBuilder`] backed by a self-authenticated [`SignedCookieStore`]
+    /// without redundant outer middleware HMAC signing, binding the store's authentication
+    /// context to the configured HTTP cookie name (`"salvo.session.id"` by default, and
+    /// automatically updated if [`Self::cookie_name`] is called before [`Self::build`]).
+    ///
+    /// The `key` must contain at least 32 bytes of cryptographically random secret material.
+    #[inline]
+    pub fn signed_cookie(key: impl AsRef<[u8]>) -> SessionResult<Self> {
+        Self::signed_cookie_with_name(DEFAULT_COOKIE_NAME, key)
+    }
+
+    /// Creates a [`HandlerBuilder`] backed by a self-authenticated [`SignedCookieStore`]
+    /// with `cookie_name` set on both the HTTP cookie and [`SignedCookieStore::with_context`],
+    /// without redundant outer middleware HMAC signing.
+    ///
+    /// If [`Self::cookie_name`] is subsequently changed before [`Self::build`], the
+    /// [`SignedCookieStore`] domain-separation context is automatically updated to match.
+    ///
+    /// The `key` must contain at least 32 bytes of cryptographically random secret material.
+    #[inline]
+    pub fn signed_cookie_with_name(
+        cookie_name: impl Into<String>,
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<Self> {
+        let cookie_name = cookie_name.into();
+        let store = SignedCookieStore::new(key)?.with_context(&cookie_name);
+        let mut builder = Self::without_signing(store).cookie_name(cookie_name);
+        builder.cookie_context_binder = Some(|store, name| store.with_context(name));
+        Ok(builder)
+    }
+}
+
+#[cfg(feature = "encrypted-cookie")]
+#[cfg_attr(docsrs, doc(cfg(feature = "encrypted-cookie")))]
+impl HandlerBuilder<EncryptedCookieStore> {
+    /// Creates a [`HandlerBuilder`] backed by an AEAD-encrypted [`EncryptedCookieStore`]
+    /// without redundant outer middleware HMAC signing, binding the store's AEAD AAD
+    /// context to the configured HTTP cookie name (`"salvo.session.id"` by default, and
+    /// automatically updated if [`Self::cookie_name`] is called before [`Self::build`]).
+    ///
+    /// The `key` must contain at least 32 bytes of cryptographically random secret material.
+    #[inline]
+    pub fn encrypted_cookie(key: impl AsRef<[u8]>) -> SessionResult<Self> {
+        Self::encrypted_cookie_with_name(DEFAULT_COOKIE_NAME, key)
+    }
+
+    /// Creates a [`HandlerBuilder`] backed by an AEAD-encrypted [`EncryptedCookieStore`]
+    /// with `cookie_name` set on both the HTTP cookie and [`EncryptedCookieStore::with_context`],
+    /// without redundant outer middleware HMAC signing.
+    ///
+    /// If [`Self::cookie_name`] is subsequently changed before [`Self::build`], the
+    /// [`EncryptedCookieStore`] AEAD AAD context is automatically updated to match.
+    ///
+    /// The `key` must contain at least 32 bytes of cryptographically random secret material.
+    #[inline]
+    pub fn encrypted_cookie_with_name(
+        cookie_name: impl Into<String>,
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<Self> {
+        let cookie_name = cookie_name.into();
+        let store = EncryptedCookieStore::new(key)?.with_context(&cookie_name);
+        let mut builder = Self::without_signing(store).cookie_name(cookie_name);
+        builder.cookie_context_binder = Some(|store, name| store.with_context(name));
+        Ok(builder)
     }
 }
 
@@ -638,6 +733,13 @@ where
     #[must_use]
     pub fn builder(store: S, secret: &[u8]) -> HandlerBuilder<S> {
         HandlerBuilder::new(store, secret)
+    }
+
+    /// Fallibly creates a new [`HandlerBuilder`], returning [`KeyError`] when `secret` is
+    /// shorter than 64 bytes instead of panicking.
+    #[inline]
+    pub fn try_builder(store: S, secret: &[u8]) -> Result<HandlerBuilder<S>, KeyError> {
+        HandlerBuilder::try_new(store, secret)
     }
 
     /// Creates a `HandlerBuilder` without an outer middleware HMAC signature.
@@ -833,6 +935,60 @@ where
     }
 }
 
+impl SessionHandler<SignedCookieStore> {
+    /// Creates a [`HandlerBuilder`] backed by a context-bound [`SignedCookieStore`]
+    /// without redundant outer middleware HMAC signing.
+    ///
+    /// See [`HandlerBuilder::signed_cookie`] for details.
+    #[inline]
+    pub fn signed_cookie(
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<HandlerBuilder<SignedCookieStore>> {
+        HandlerBuilder::signed_cookie(key)
+    }
+
+    /// Creates a [`HandlerBuilder`] backed by a context-bound [`SignedCookieStore`]
+    /// with `cookie_name` configured on both the HTTP cookie and the store's domain-separation
+    /// context.
+    ///
+    /// See [`HandlerBuilder::signed_cookie_with_name`] for details.
+    #[inline]
+    pub fn signed_cookie_with_name(
+        cookie_name: impl Into<String>,
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<HandlerBuilder<SignedCookieStore>> {
+        HandlerBuilder::signed_cookie_with_name(cookie_name, key)
+    }
+}
+
+#[cfg(feature = "encrypted-cookie")]
+#[cfg_attr(docsrs, doc(cfg(feature = "encrypted-cookie")))]
+impl SessionHandler<EncryptedCookieStore> {
+    /// Creates a [`HandlerBuilder`] backed by a context-bound [`EncryptedCookieStore`]
+    /// without redundant outer middleware HMAC signing.
+    ///
+    /// See [`HandlerBuilder::encrypted_cookie`] for details.
+    #[inline]
+    pub fn encrypted_cookie(
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<HandlerBuilder<EncryptedCookieStore>> {
+        HandlerBuilder::encrypted_cookie(key)
+    }
+
+    /// Creates a [`HandlerBuilder`] backed by a context-bound [`EncryptedCookieStore`]
+    /// with `cookie_name` configured on both the HTTP cookie and the store's AEAD AAD
+    /// context.
+    ///
+    /// See [`HandlerBuilder::encrypted_cookie_with_name`] for details.
+    #[inline]
+    pub fn encrypted_cookie_with_name(
+        cookie_name: impl Into<String>,
+        key: impl AsRef<[u8]>,
+    ) -> SessionResult<HandlerBuilder<EncryptedCookieStore>> {
+        HandlerBuilder::encrypted_cookie_with_name(cookie_name, key)
+    }
+}
+
 fn decode_cookie_value(value: &str) -> Option<String> {
     if !value.contains('%') {
         return Some(value.to_owned());
@@ -860,12 +1016,18 @@ fn decode_cookie_value(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use salvo_core::http::Method;
     use salvo_core::http::header::*;
     use salvo_core::prelude::*;
     use salvo_core::test::{ResponseExt, TestClient};
 
-    use super::*;
+    use super::{
+        BASE64_DIGEST_LEN, Cookie, CookieStore, HandlerBuilder, Key, MemoryStore, SameSite,
+        SecureCookiePolicy, Session, SessionAction, SessionDepotExt, SessionHandler, SessionState,
+        SessionStore, StoreErrorPolicy,
+    };
 
     #[derive(Debug, Clone)]
     struct FailingStore {
