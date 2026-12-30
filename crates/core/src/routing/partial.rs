@@ -9,6 +9,8 @@ use http::Method;
 
 use super::compiled::service_chain;
 use super::filters::HostLookup;
+#[cfg(feature = "matched-path")]
+use super::filters::{PortFilter, SchemeFilter};
 use super::{CompiledRouter, HostFilter, MethodFilter, PathFilter, PathState, Router};
 use crate::{Handler, Request};
 
@@ -41,16 +43,22 @@ pub(crate) enum RoutingPlan {
 }
 
 impl RoutingPlan {
-    pub(crate) fn new(
-        router: &Router,
-        hoops: &[Arc<dyn Handler>],
-        default_ok: &Arc<dyn Handler>,
-    ) -> Self {
-        if let Some(full) = CompiledRouter::try_compile(router, hoops, Some(default_ok)) {
+    pub(crate) fn new(router: &Router, hoops: &[Arc<dyn Handler>]) -> Self {
+        if let Some(full) = CompiledRouter::try_compile(router, hoops) {
             return Self::Full(full);
         }
         let mut stats = Stats::default();
-        let root = Node::build(router, &mut hoops.to_vec(), default_ok, &mut stats);
+        #[cfg(feature = "matched-path")]
+        let mut matched_parts = Vec::new();
+        let root = Node::build(
+            router,
+            &mut hoops.to_vec(),
+            &mut stats,
+            #[cfg(feature = "matched-path")]
+            &mut matched_parts,
+            #[cfg(feature = "matched-path")]
+            true,
+        );
         stats
             .methods
             .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -79,6 +87,8 @@ struct Stats {
     paths: usize,
     hosts: usize,
     methods: Vec<Method>,
+    #[cfg(feature = "matched-path")]
+    needs_matched_parts: bool,
 }
 
 pub(crate) struct PartialRouter {
@@ -90,10 +100,18 @@ impl PartialRouter {
     pub(super) fn methods(&self) -> &[Method] {
         &self.stats.methods
     }
+
+    #[cfg(feature = "matched-path")]
+    #[inline]
+    pub(crate) fn needs_matched_parts(&self) -> bool {
+        self.stats.needs_matched_parts
+    }
 }
 
-pub(super) struct Node {
-    pub(super) chain: Option<Arc<[Arc<dyn Handler>]>>,
+pub(crate) struct Node {
+    pub(crate) chain: Option<Arc<[Arc<dyn Handler>]>>,
+    #[cfg(feature = "matched-path")]
+    pub(crate) matched_path: Option<Arc<str>>,
     pub(super) children: Vec<Self>,
     index: Option<Box<ChildIndex>>,
 }
@@ -102,27 +120,71 @@ impl Node {
     fn build(
         router: &Router,
         hoops: &mut Vec<Arc<dyn Handler>>,
-        default_ok: &Arc<dyn Handler>,
         stats: &mut Stats,
+        #[cfg(feature = "matched-path")] matched_parts: &mut Vec<String>,
+        #[cfg(feature = "matched-path")] mut static_matched_ok: bool,
     ) -> Self {
+        #[cfg(feature = "matched-path")]
+        let matched_base = matched_parts.len();
         for filter in &router.filters {
             filter.collect_methods(&mut stats.methods);
+            #[cfg(feature = "matched-path")]
+            if static_matched_ok {
+                let kind = filter.type_id();
+                if kind == TypeId::of::<PathFilter>() {
+                    let ok = filter
+                        .as_any()
+                        .and_then(|any| any.downcast_ref::<PathFilter>())
+                        .is_some_and(|pf| pf.append_static_matched_parts(matched_parts));
+                    if !ok {
+                        static_matched_ok = false;
+                        stats.needs_matched_parts = true;
+                    }
+                } else if kind != TypeId::of::<MethodFilter>()
+                    && kind != TypeId::of::<HostFilter>()
+                    && kind != TypeId::of::<PortFilter>()
+                    && kind != TypeId::of::<SchemeFilter>()
+                {
+                    static_matched_ok = false;
+                    stats.needs_matched_parts = true;
+                }
+            }
         }
         let base = hoops.len();
         hoops.extend_from_slice(&router.hoops);
         let chain = router.goal.as_ref().map(|goal| {
             stats.routes += 1;
-            service_chain(&[], hoops, Some(default_ok), goal)
+            service_chain(&[], hoops, goal)
         });
+        #[cfg(feature = "matched-path")]
+        let matched_path = if router.goal.is_some() && static_matched_ok {
+            Some(Arc::from(matched_parts.join("/")))
+        } else {
+            None
+        };
         let children = router
             .routers
             .iter()
-            .map(|child| Self::build(child, hoops, default_ok, stats))
+            .map(|child| {
+                Self::build(
+                    child,
+                    hoops,
+                    stats,
+                    #[cfg(feature = "matched-path")]
+                    matched_parts,
+                    #[cfg(feature = "matched-path")]
+                    static_matched_ok,
+                )
+            })
             .collect();
         hoops.truncate(base);
+        #[cfg(feature = "matched-path")]
+        matched_parts.truncate(matched_base);
         let index = ChildIndex::build(&router.routers, stats);
         Self {
             chain,
+            #[cfg(feature = "matched-path")]
+            matched_path,
             children,
             index,
         }

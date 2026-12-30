@@ -1,6 +1,6 @@
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use headers::{Allow, HeaderMapExt, HeaderValue};
@@ -21,7 +21,7 @@ use crate::routing::{
     CompiledServiceMatch, FlowCtrl, PartialRouter, PathParams, PathState, Router,
     RouterCompilation, RoutingPlan,
 };
-use crate::{ConnCtrl, Depot, async_trait};
+use crate::{ConnCtrl, Depot};
 
 /// Service http request.
 ///
@@ -214,8 +214,7 @@ impl Service {
     fn shared_state(&self) -> Arc<HyperHandlerState> {
         self.compiled_state
             .get_or_init(|| {
-                let compiled_router =
-                    RoutingPlan::new(&self.router, &self.hoops, &DEFAULT_STATUS_OK_HANDLER);
+                let compiled_router = RoutingPlan::new(&self.router, &self.hoops);
                 Arc::new(HyperHandlerState {
                     router: self.router.clone(),
                     compiled_router,
@@ -276,27 +275,6 @@ where
         Self::new(router)
     }
 }
-
-struct DefaultStatusOK;
-#[async_trait]
-impl Handler for DefaultStatusOK {
-    async fn handle(
-        &self,
-        req: &mut Request,
-        depot: &mut Depot,
-        res: &mut Response,
-        ctrl: &mut FlowCtrl,
-    ) {
-        ctrl.call_next(req, depot, res).await;
-        if res.status_code.is_none() {
-            res.status_code = Some(StatusCode::OK);
-        }
-    }
-}
-
-/// Cached DefaultStatusOK handler to avoid Arc allocation per request.
-static DEFAULT_STATUS_OK_HANDLER: LazyLock<Arc<dyn Handler>> =
-    LazyLock::new(|| Arc::new(DefaultStatusOK));
 
 #[doc(hidden)]
 pub(crate) struct HyperHandlerState {
@@ -406,26 +384,45 @@ impl HyperHandlerState {
     ) -> Result<(Option<Arc<[Arc<dyn Handler>]>>, PathParams), RouteMiss> {
         let mut path_state =
             PathState::for_service(path, self.reject_dot_segments).ok_or(RouteMiss::InvalidPath)?;
+        #[cfg(feature = "matched-path")]
+        {
+            path_state.record_matched_parts = plan.needs_matched_parts();
+        }
         let mut matched = self
             .router
             .detect_service(req, &mut path_state, plan, false)
             .await;
         if matched.is_none() && req.method() == Method::HEAD {
             path_state = PathState::from_borrowed_path(path);
+            #[cfg(feature = "matched-path")]
+            {
+                path_state.record_matched_parts = plan.needs_matched_parts();
+            }
             matched = self
                 .router
                 .detect_service(req, &mut path_state, plan, true)
                 .await;
         }
         #[cfg(feature = "matched-path")]
-        if matched.is_some() {
-            req.matched_path = if path_state.matched_parts.is_empty() {
+        if let Some(node) = matched {
+            req.matched_path = if let Some(matched_path) = &node.matched_path {
+                if matched_path.is_empty() {
+                    MatchedPath::Empty
+                } else {
+                    MatchedPath::Shared(matched_path.clone())
+                }
+            } else if path_state.matched_parts.is_empty() {
                 MatchedPath::Empty
             } else {
                 MatchedPath::Owned(path_state.matched_parts.join("/"))
             };
         }
-        Ok((matched, path_state.params))
+        let chain = matched.map(|node| {
+            node.chain
+                .clone()
+                .expect("each goal has a compiled handler chain")
+        });
+        Ok((chain, path_state.params))
     }
 }
 
@@ -615,8 +612,8 @@ impl HyperHandler {
                 && !res.headers().contains_key(http::header::CONTENT_LENGTH)
                 && !res.headers().contains_key(http::header::TRANSFER_ENCODING)
                 && matches!(
-                    res.body,
-                    crate::http::ResBody::Once(_) | crate::http::ResBody::Chunks(_)
+                    res.body.as_buffered(),
+                    Some(crate::http::BufferedBody::Once(_) | crate::http::BufferedBody::Chunks(_))
                 )
                 && let Some(length) = res.body.size()
             {
@@ -1706,6 +1703,70 @@ mod tests {
             .await;
 
         assert_eq!(res.status_code, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn default_status_ok_waits_for_spliced_hooped_goal_and_skips_short_circuit() {
+        #[handler]
+        async fn goal(res: &mut Response) {
+            res.render("ok");
+        }
+
+        #[handler]
+        async fn inner_around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            assert_eq!(res.status_code, None);
+            ctrl.call_next(req, depot, res).await;
+            assert_eq!(
+                res.status_code,
+                Some(StatusCode::OK),
+                "hoop attached directly to goal must also observe implicit 200 after inner goal runs"
+            );
+        }
+
+        #[handler]
+        async fn short_circuit(ctrl: &mut FlowCtrl) {
+            ctrl.skip_rest();
+        }
+
+        #[handler]
+        async fn outer_observer(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            ctrl.call_next(req, depot, res).await;
+            let seen = res
+                .status_code
+                .map(|s| s.as_u16().to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            res.headers_mut()
+                .insert("x-after-next", seen.parse().unwrap());
+        }
+
+        let service = Service::new(
+            Router::new()
+                .push(Router::with_path("spliced").get(goal.hoop(inner_around)))
+                .push(Router::with_path("skipped").hoop(short_circuit).get(goal)),
+        )
+        .hoop(outer_observer);
+
+        let spliced = TestClient::get("http://localhost/spliced")
+            .send(&service)
+            .await;
+        assert_eq!(spliced.status_code, Some(StatusCode::OK));
+        assert_eq!(spliced.headers()["x-after-next"], "200");
+
+        let skipped = TestClient::get("http://localhost/skipped")
+            .send(&service)
+            .await;
+        assert_eq!(skipped.headers()["x-after-next"], "none");
+        assert_eq!(skipped.status_code, Some(StatusCode::OK));
     }
 
     #[test]

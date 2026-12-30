@@ -121,3 +121,77 @@ async fn catcher_receives_field_path_in_status_error_detail_for_json_form_and_ex
         "expected extractible nested JSON field path in detail, got: {detail}"
     );
 }
+
+#[tokio::test]
+async fn single_key_try_param_query_form_and_header_report_field_and_index_paths() {
+    let mut req = TestClient::post("http://localhost/items?page=bad&ids=10&ids=oops")
+        .add_header("x-rate", "not_a_num", true)
+        .add_header("x-ids", "1, 2", true)
+        .add_header("x-ids", "3, bad", false)
+        .add_header("x-tags", "alpha, beta", true)
+        .raw_form("count=nan&scores=7&scores=invalid")
+        .build();
+    req.params_mut().insert("id", "bad_id".to_owned());
+    req.params_mut().insert("user.id", "bad_dotted".to_owned());
+
+    let err = req.try_param::<u32>("id").unwrap_err().to_string();
+    assert!(
+        err.contains("field `id`:"),
+        "unexpected try_param error: {err}"
+    );
+
+    let err = req.try_param::<u32>("user.id").unwrap_err().to_string();
+    assert!(
+        err.contains(r#"field `["user.id"]`:"#),
+        "unexpected quoted try_param error: {err}"
+    );
+
+    let err = req.try_query::<u32>("page").unwrap_err().to_string();
+    assert!(
+        err.contains("field `page`:"),
+        "unexpected try_query scalar error: {err}"
+    );
+
+    let err = req.try_query::<Vec<u32>>("ids").unwrap_err().to_string();
+    assert!(
+        err.contains("field `ids[1]`:"),
+        "unexpected try_query seq error: {err}"
+    );
+
+    let err = req.try_form::<u32>("count").await.unwrap_err().to_string();
+    assert!(
+        err.contains("field `count`:"),
+        "unexpected try_form scalar error: {err}"
+    );
+
+    let err = req
+        .try_form::<Vec<u32>>("scores")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("field `scores[1]`:"),
+        "unexpected try_form seq error: {err}"
+    );
+
+    let err = req.try_header::<u32>("x-rate").unwrap_err().to_string();
+    assert!(
+        err.contains("field `x-rate`:"),
+        "unexpected try_header scalar error: {err}"
+    );
+
+    let err = req
+        .try_header::<Vec<u32>>(String::from("x-ids"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("field `x-ids[3]`:"),
+        "unexpected try_header seq error: {err}"
+    );
+
+    assert_eq!(req.try_header::<Option<u32>>("x-missing").unwrap(), None);
+    assert_eq!(
+        req.try_header::<Vec<&str>>("x-tags").unwrap(),
+        vec!["alpha", "beta"]
+    );
+}

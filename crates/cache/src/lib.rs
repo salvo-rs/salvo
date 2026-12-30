@@ -113,7 +113,7 @@ use salvo_core::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, IF_MATCH, IF_MODIFIED_SINCE,
     IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, RANGE, SET_COOKIE, VARY,
 };
-use salvo_core::http::{HeaderMap, ResBody, StatusCode};
+use salvo_core::http::{BufferedBody, HeaderMap, ResBody, StatusCode};
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait, cfg_feature};
 use tokio::sync::Notify;
 
@@ -587,10 +587,10 @@ pub enum CachedBody {
 impl TryFrom<&ResBody> for CachedBody {
     type Error = Error;
     fn try_from(body: &ResBody) -> Result<Self, Self::Error> {
-        match body {
-            ResBody::None => Ok(Self::None),
-            ResBody::Once(bytes) => Ok(Self::Once(bytes.to_owned())),
-            ResBody::Chunks(chunks) => {
+        match body.as_buffered() {
+            Some(BufferedBody::None) => Ok(Self::None),
+            Some(BufferedBody::Once(bytes)) => Ok(Self::Once(bytes.to_owned())),
+            Some(BufferedBody::Chunks(chunks)) => {
                 if chunks.len() <= 1 {
                     return Ok(Self::Once(chunks.front().cloned().unwrap_or_default()));
                 }
@@ -611,7 +611,7 @@ impl TryFrom<&ResBody> for CachedBody {
                 }
                 Ok(Self::Once(Bytes::from(bytes)))
             }
-            _ => Err(Error::other("unsupported body type")),
+            None => Err(Error::other("unsupported body type")),
         }
     }
 }

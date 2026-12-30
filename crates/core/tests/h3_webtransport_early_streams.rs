@@ -286,3 +286,94 @@ async fn ordinary_h3_request_does_not_wait_for_peer_settings() {
 async fn late_peer_settings_enable_independent_h3_headers() {
     ordinary_request_with_delayed_settings(true).await;
 }
+
+#[tokio::test]
+async fn webtransport_waiting_headers_still_polls_control_stream_errors() {
+    #[handler]
+    async fn endpoint() -> &'static str {
+        "unreachable"
+    }
+
+    let server_config = RustlsConfig::new(
+        Keycert::new()
+            .cert(include_bytes!("../certs/cert.pem").as_slice())
+            .key(include_bytes!("../certs/key.pem").as_slice()),
+    )
+    .build_quinn_config()
+    .unwrap();
+    let endpoint_quic =
+        quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint_quic.local_addr().unwrap();
+    let server = Server::new(QuinnAcceptor::new(
+        endpoint_quic,
+        address,
+        CancellationToken::new(),
+    ));
+    let handle = server.handle();
+    let server_task = tokio::spawn(server.try_serve(Router::new().goal(endpoint)));
+
+    let result = timeout(DEADLINE, async {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(include_bytes!("../certs/chain.pem")) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let mut tls = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        )));
+        let connection = client
+            .connect(address, "testserver.com")
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Enable WebTransport in peer SETTINGS.
+        let mut settings = Vec::new();
+        for (id, value) in [(0x08, 1), (0x33, 1), (0x2b60_3742, 1), (0x2b60_3743, 1)] {
+            varint(id, &mut settings);
+            varint(value, &mut settings);
+        }
+        let mut control_wire = vec![0, 4];
+        varint(settings.len() as u64, &mut control_wire);
+        control_wire.extend_from_slice(&settings);
+        let mut control = connection.open_uni().await.unwrap();
+        control.write_all(&control_wire).await.unwrap();
+
+        // Read server SETTINGS so handshake and control exchange are active.
+        let mut server_control = connection.accept_uni().await.unwrap();
+        assert_eq!(read_varint(&mut server_control).await, 0);
+
+        // Open bidi stream 0 with incomplete HEADERS so `waiting_headers` is true under
+        // `enable_webtransport()`.
+        let (mut stalled_send, _stalled_recv) = connection.open_bi().await.unwrap();
+        stalled_send.write_all(&[1, 8]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Send a duplicate SETTINGS frame on the control stream (`H3_FRAME_UNEXPECTED`).
+        // Without `poll_control` in `enable_webtransport()`, the server would stall indefinitely.
+        control.write_all(&[4, 0]).await.unwrap();
+
+        connection.closed().await
+    })
+    .await;
+
+    handle.stop_forceful();
+    timeout(DEADLINE, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let close_reason =
+        result.expect("server stalled on control-stream error while waiting_headers");
+    assert!(
+        matches!(close_reason, quinn::ConnectionError::ApplicationClosed(_)),
+        "expected H3 protocol close, got {close_reason:?}"
+    );
+}

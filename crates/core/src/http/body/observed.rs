@@ -1,3 +1,4 @@
+use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -31,12 +32,23 @@ pub struct BodyObservation {
     pub outcome: BodyOutcome,
 }
 
-pub(super) struct ObservedBody {
-    inner: ResBody,
+#[doc(hidden)]
+pub struct ObservedBody {
+    pub(super) inner: ResBody,
     started: Instant,
     bytes: u64,
     observer: Option<Box<dyn FnOnce(BodyObservation) + Send + Sync>>,
-    ended: bool,
+    pub(super) ended: bool,
+}
+
+impl Debug for ObservedBody {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedBody")
+            .field("inner", &self.inner)
+            .field("bytes", &self.bytes)
+            .field("ended", &self.ended)
+            .finish()
+    }
 }
 
 impl ResBody {
@@ -76,7 +88,7 @@ impl ResBody {
             });
             return self;
         }
-        Self::Boxed(Box::pin(ObservedBody {
+        Self::Observed(Box::new(ObservedBody {
             inner: self,
             started: Instant::now(),
             bytes: 0,
@@ -256,5 +268,66 @@ mod tests {
         let (body, events) = attach(ResBody::Error(StatusError::bad_request()));
         assert!(body.is_error());
         assert_eq!(events.lock().unwrap()[0].outcome, BodyOutcome::Error);
+    }
+
+    #[tokio::test]
+    async fn nested_observed_bodies_expose_as_buffered_and_head_content_length() {
+        use crate::http::body::BufferedBody;
+        use crate::prelude::*;
+        use crate::test::TestClient;
+
+        let nested_once = ResBody::from("hello").observe(|_| {}).observe(|_| {});
+        assert_eq!(
+            nested_once.as_buffered(),
+            Some(BufferedBody::Once(&Bytes::from_static(b"hello")))
+        );
+
+        let expected_chunks = VecDeque::from([Bytes::from_static(b"a"), Bytes::from_static(b"bc")]);
+        let nested_chunks = ResBody::Chunks(expected_chunks.clone())
+            .observe(|_| {})
+            .observe(|_| {});
+        assert_eq!(
+            nested_chunks.as_buffered(),
+            Some(BufferedBody::Chunks(&expected_chunks))
+        );
+
+        let stream_observed =
+            ResBody::stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                Bytes::from_static(b"stream"),
+            )]))
+            .observe(|_| {});
+        assert_eq!(stream_observed.as_buffered(), None);
+
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let sink = outcomes.clone();
+
+        #[derive(Clone)]
+        struct ObservedGoal(Arc<Mutex<Vec<BodyOutcome>>>);
+
+        #[crate::async_trait]
+        impl Handler for ObservedGoal {
+            async fn handle(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let sink = self.0.clone();
+                res.body(
+                    ResBody::from("123456789")
+                        .observe(move |obs| sink.lock().unwrap().push(obs.outcome)),
+                );
+            }
+        }
+
+        let service = Service::new(Router::with_path("head-len").get(ObservedGoal(sink)));
+        let head_res = TestClient::head("http://localhost/head-len")
+            .send(&service)
+            .await;
+        assert_eq!(head_res.status_code, Some(StatusCode::OK));
+        assert_eq!(head_res.headers()["content-length"], "9");
+        assert!(head_res.body.is_none());
+        assert_eq!(*outcomes.lock().unwrap(), [BodyOutcome::Dropped]);
     }
 }

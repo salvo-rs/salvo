@@ -81,6 +81,7 @@ impl HandlerChain {
 pub struct FlowCtrl {
     catching: Option<bool>,
     baseline_status: Option<StatusCode>,
+    default_goal_status_ok: bool,
     is_ceased: bool,
     is_skipped: bool,
     delegated: bool,
@@ -114,6 +115,7 @@ impl FlowCtrl {
         Self {
             catching: None,
             baseline_status: None,
+            default_goal_status_ok: false,
             is_ceased: false,
             is_skipped: false,
             delegated: false,
@@ -130,6 +132,7 @@ impl FlowCtrl {
         Self {
             catching: None,
             baseline_status: None,
+            default_goal_status_ok: true,
             is_ceased: false,
             is_skipped: false,
             delegated: false,
@@ -147,6 +150,7 @@ impl FlowCtrl {
         Self {
             catching: Some(true),
             baseline_status: None,
+            default_goal_status_ok: false,
             is_ceased: false,
             is_skipped: false,
             delegated: false,
@@ -164,6 +168,7 @@ impl FlowCtrl {
         Self {
             catching: Some(true),
             baseline_status: None,
+            default_goal_status_ok: false,
             is_ceased: false,
             is_skipped: false,
             delegated: false,
@@ -185,6 +190,7 @@ impl FlowCtrl {
         Self {
             catching: Some(false),
             baseline_status: Some(baseline),
+            default_goal_status_ok: false,
             is_ceased: false,
             is_skipped: false,
             delegated: false,
@@ -315,10 +321,19 @@ impl FlowCtrl {
         }
         let mut ran = false;
         while self.cursor < self.handlers.len() {
+            let was_last_before_call = self.cursor + 1 == self.handlers.len();
             let handler = self.handlers.as_slice()[self.cursor].clone();
             self.cursor += 1;
             ran = true;
-            if self.call_handler(handler.as_ref(), req, depot, res).await {
+            let skipped = self.call_handler(handler.as_ref(), req, depot, res).await;
+            if was_last_before_call
+                && self.default_goal_status_ok
+                && self.cursor == self.handlers.len()
+                && res.status_code.is_none()
+            {
+                res.status_code = Some(StatusCode::OK);
+            }
+            if skipped {
                 break;
             }
         }

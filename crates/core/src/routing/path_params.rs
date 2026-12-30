@@ -207,7 +207,7 @@ impl PathParams {
     /// Insert new param.
     ///
     /// Overwriting an existing key keeps constant space: no rollback bookkeeping is
-    /// recorded here. Route matching uses [`insert_tracked`](Self::insert_tracked)
+    /// recorded here. Route matching uses `insert_tracked`
     /// internally instead, which logs overwrites so failed match attempts can be undone.
     pub fn insert(&mut self, name: &str, value: String) {
         self.insert_inner(name, value, false, None);

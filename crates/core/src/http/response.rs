@@ -799,6 +799,14 @@ impl Response {
                     "current body's kind is `ResBody::Boxed`, it is not allowed to write bytes",
                 ));
             }
+            ResBody::Observed(_) => {
+                tracing::error!(
+                    "current body's kind is `ResBody::Observed`, it is not allowed to write bytes"
+                );
+                return Err(Error::other(
+                    "current body's kind is `ResBody::Observed`, it is not allowed to write bytes",
+                ));
+            }
             ResBody::Stream(_) => {
                 tracing::error!(
                     "current body's kind is `ResBody::Stream`, it is not allowed to write bytes"

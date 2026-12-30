@@ -108,7 +108,7 @@ fn header_value<'de, T: Deserialize<'de>>(
     let text = std::iter::once(first)
         .chain(values)
         .filter_map(|value| value.to_str().ok());
-    Some(crate::serde::from_header_multi_val(text))
+    Some(crate::serde::from_header_multi_val_with_key(name, text))
 }
 
 impl<'ex, T> Extractible<'ex> for HeaderParam<T, true>

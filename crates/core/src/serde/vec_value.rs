@@ -6,6 +6,27 @@ use serde::forward_to_deserialize_any;
 
 use super::{CowValue, ValueEnumAccess};
 
+enum HeaderCommaSplit<B, O> {
+    Borrowed(B),
+    Owned(O),
+}
+
+impl<T, B, O> Iterator for HeaderCommaSplit<B, O>
+where
+    B: Iterator<Item = T>,
+    O: Iterator<Item = T>,
+{
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(iter) => iter.next(),
+            Self::Owned(iter) => iter.next(),
+        }
+    }
+}
+
 macro_rules! forward_vec_parsed_value {
     ($($ty:ident => $method:ident,)*) => {
         $(
@@ -181,14 +202,18 @@ where
             // Split only when serde requests a sequence. Scalar strings, custom
             // string deserializers and enums must retain commas in their values.
             let values = self.values.into_iter().flat_map(|value| match value.0 {
-                Cow::Borrowed(value) => value
-                    .split(',')
-                    .map(|item| CowValue(Cow::Borrowed(item.trim_matches([' ', '\t']))))
-                    .collect::<Vec<_>>(),
-                Cow::Owned(value) => value
-                    .split(',')
-                    .map(|item| CowValue(Cow::Owned(item.trim_matches([' ', '\t']).to_owned())))
-                    .collect::<Vec<_>>(),
+                Cow::Borrowed(value) => HeaderCommaSplit::Borrowed(
+                    value
+                        .split(',')
+                        .map(|item| CowValue(Cow::Borrowed(item.trim_matches([' ', '\t'])))),
+                ),
+                Cow::Owned(value) => HeaderCommaSplit::Owned(
+                    value
+                        .split(',')
+                        .map(|item| CowValue(Cow::Owned(item.trim_matches([' ', '\t']).to_owned())))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                ),
             });
             visitor.visit_seq(SeqDeserializer::new(values))
         } else {

@@ -11,8 +11,19 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use sync_wrapper::SyncWrapper;
 
 use crate::error::BoxedError;
-use crate::http::body::{BodyReceiver, BodySender, BytesFrame};
+use crate::http::body::{BodyReceiver, BodySender, BytesFrame, ObservedBody};
 use crate::prelude::StatusError;
+
+/// Borrowed view of an in-memory [`ResBody`], returned by [`ResBody::as_buffered`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferedBody<'a> {
+    /// An empty body (`ResBody::None`).
+    None,
+    /// A single contiguous byte buffer (`ResBody::Once`).
+    Once(&'a Bytes),
+    /// A queue of byte buffers (`ResBody::Chunks`).
+    Chunks(&'a VecDeque<Bytes>),
+}
 
 /// The body of an outgoing HTTP response.
 ///
@@ -40,6 +51,9 @@ pub enum ResBody {
     Channel(BodyReceiver),
     /// An error deferred to the service's catcher instead of sent as body data.
     Error(StatusError),
+    /// A body wrapped by [`ResBody::observe`].
+    #[doc(hidden)]
+    Observed(Box<ObservedBody>),
 }
 impl ResBody {
     /// Returns true if the body is not set.
@@ -117,18 +131,59 @@ impl ResBody {
         (tx, rx)
     }
 
+    /// Inspects the underlying buffered bytes without consuming the body,
+    /// peeling any [`ResBody::observe`] wrappers.
+    ///
+    /// Returns `None` for streaming, channel, Hyper, custom boxed, and deferred error bodies.
+    #[inline]
+    #[must_use]
+    pub fn as_buffered(&self) -> Option<BufferedBody<'_>> {
+        let mut current = self;
+        loop {
+            match current {
+                Self::None => return Some(BufferedBody::None),
+                Self::Once(bytes) => return Some(BufferedBody::Once(bytes)),
+                Self::Chunks(chunks) => return Some(BufferedBody::Chunks(chunks)),
+                Self::Observed(observed) => {
+                    if observed.ended {
+                        return Some(BufferedBody::None);
+                    }
+                    current = &observed.inner;
+                }
+                Self::Hyper(_)
+                | Self::Boxed(_)
+                | Self::Stream(_)
+                | Self::Channel(_)
+                | Self::Error(_) => return None,
+            }
+        }
+    }
+
     /// Returns the exact body size when it is known without consuming the body.
     ///
-    /// Boxed bodies retain exact size hints, including observed buffered bodies.
+    /// Boxed and observed bodies retain exact size hints, including observed buffered bodies.
     /// Streams, channels, Hyper bodies and deferred errors return `None`.
     #[inline]
     pub fn size(&self) -> Option<u64> {
-        match self {
-            Self::None => Some(0),
-            Self::Once(bytes) => Some(bytes.len() as u64),
-            Self::Chunks(chunks) => Some(chunks.iter().map(|bytes| bytes.len() as u64).sum()),
-            Self::Boxed(body) => body.size_hint().exact(),
-            Self::Hyper(_) | Self::Stream(_) | Self::Channel { .. } | Self::Error(_) => None,
+        let mut current = self;
+        loop {
+            match current {
+                Self::None => return Some(0),
+                Self::Once(bytes) => return Some(bytes.len() as u64),
+                Self::Chunks(chunks) => {
+                    return Some(chunks.iter().map(|bytes| bytes.len() as u64).sum());
+                }
+                Self::Boxed(body) => return body.size_hint().exact(),
+                Self::Observed(observed) => {
+                    if observed.ended {
+                        return Some(0);
+                    }
+                    current = &observed.inner;
+                }
+                Self::Hyper(_) | Self::Stream(_) | Self::Channel { .. } | Self::Error(_) => {
+                    return None;
+                }
+            }
         }
     }
 
@@ -173,6 +228,12 @@ impl Body for ResBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
+            Self::Observed(body) => match Body::poll_frame(Pin::new(body.as_mut()), cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(IoError::other(e)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
             Self::Stream(stream) => stream
                 .get_mut()
                 .as_mut()
@@ -202,6 +263,7 @@ impl Body for ResBody {
             Self::Chunks(chunks) => chunks.is_empty(),
             Self::Hyper(body) => body.is_end_stream(),
             Self::Boxed(body) => body.is_end_stream(),
+            Self::Observed(body) => body.is_end_stream(),
             Self::Stream(_) | Self::Channel(_) => false,
         }
     }
@@ -216,6 +278,7 @@ impl Body for ResBody {
             }
             Self::Hyper(recv) => recv.size_hint(),
             Self::Boxed(recv) => recv.size_hint(),
+            Self::Observed(recv) => recv.size_hint(),
             Self::Stream(_) | Self::Channel { .. } => SizeHint::default(),
         }
     }
@@ -292,6 +355,7 @@ impl Debug for ResBody {
             Self::Chunks(value) => f.debug_tuple("ResBody::Chunks").field(value).finish(),
             Self::Hyper(value) => f.debug_tuple("ResBody::Hyper").field(value).finish(),
             Self::Boxed(_) => write!(f, "ResBody::Boxed(_)"),
+            Self::Observed(value) => f.debug_tuple("ResBody::Observed").field(value).finish(),
             Self::Stream(_) => write!(f, "ResBody::Stream(_)"),
             Self::Channel { .. } => write!(f, "ResBody::Channel{{..}}"),
             Self::Error(value) => f.debug_tuple("ResBody::Error").field(value).finish(),

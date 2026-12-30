@@ -126,7 +126,7 @@ impl SchemeFilter {
 
 impl SchemeFilter {
     #[inline]
-    fn matches_request(&self, req: &Request) -> bool {
+    pub(crate) fn matches_request(&self, req: &Request) -> bool {
         if req.has_explicit_scheme() {
             req.scheme() == &self.scheme
         } else {
@@ -140,6 +140,11 @@ impl SchemeFilter {
 
 #[async_trait]
 impl Filter for SchemeFilter {
+    #[inline]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     #[inline]
     fn can_filter_for_method_sync(&self) -> bool {
         true
@@ -396,7 +401,7 @@ impl PortFilter {
 
 impl PortFilter {
     #[inline]
-    fn matches_request(&self, req: &Request) -> bool {
+    pub(crate) fn matches_request(&self, req: &Request) -> bool {
         match request_authority(req) {
             RequestAuthority::Borrowed(authority) => authority
                 .port_u16()
@@ -415,6 +420,11 @@ impl PortFilter {
 
 #[async_trait]
 impl Filter for PortFilter {
+    #[inline]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     #[inline]
     fn can_filter_for_method_sync(&self) -> bool {
         true

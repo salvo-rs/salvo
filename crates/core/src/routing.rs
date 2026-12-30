@@ -443,7 +443,11 @@ pub mod filters;
 pub use filters::*;
 mod compiled;
 mod partial;
-pub(crate) use compiled::{CompiledRouter, CompiledSegment, CompiledServiceMatch, WildcardMode};
+pub(crate) use compiled::{
+    CompiledChars, CompiledRouter, CompiledSegment, CompiledServiceMatch, WildcardMode,
+};
+#[cfg(feature = "routing-regex")]
+pub(crate) use compiled::{CompiledComb, CompiledRegex};
 pub use partial::RouterCompilation;
 pub(crate) use partial::{PartialRouter, RoutingPlan};
 mod router;

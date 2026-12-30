@@ -11,7 +11,9 @@ use serde::de::{
 };
 
 mod path_tracker;
-pub(crate) use path_tracker::{deserialize_with_path, from_json_slice_with_path};
+pub(crate) use path_tracker::{
+    deserialize_with_path, deserialize_with_root_key, from_json_slice_with_path,
+};
 mod request;
 pub use request::from_request;
 mod cow_value;
@@ -53,6 +55,7 @@ where
     deserialize_with_path(MapDeserializer::new(iter))
 }
 
+#[allow(dead_code)]
 pub(crate) fn from_str_multi_val<'de, I, T, C>(input: I) -> Result<T, ValError>
 where
     I: IntoIterator<Item = C> + 'de,
@@ -60,7 +63,17 @@ where
     C: Into<Cow<'de, str>> + std::cmp::Eq + 'de,
 {
     let iter = input.into_iter().map(|v| CowValue(v.into()));
-    T::deserialize(VecValue::new(iter))
+    deserialize_with_path(VecValue::new(iter))
+}
+
+pub(crate) fn from_str_multi_val_with_key<'de, I, T, C>(key: &str, input: I) -> Result<T, ValError>
+where
+    I: IntoIterator<Item = C> + 'de,
+    T: Deserialize<'de>,
+    C: Into<Cow<'de, str>> + std::cmp::Eq + 'de,
+{
+    let iter = input.into_iter().map(|v| CowValue(v.into()));
+    deserialize_with_root_key(key, VecValue::new(iter))
 }
 
 pub(crate) fn from_header_multi_val<'de, I, T, C>(input: I) -> Result<T, ValError>
@@ -70,7 +83,20 @@ where
     C: Into<Cow<'de, str>>,
 {
     let iter = input.into_iter().map(|value| CowValue(value.into()));
-    T::deserialize(VecValue::header(iter))
+    deserialize_with_path(VecValue::header(iter))
+}
+
+pub(crate) fn from_header_multi_val_with_key<'de, I, T, C>(
+    key: &str,
+    input: I,
+) -> Result<T, ValError>
+where
+    I: IntoIterator<Item = C> + 'de,
+    T: Deserialize<'de>,
+    C: Into<Cow<'de, str>>,
+{
+    let iter = input.into_iter().map(|value| CowValue(value.into()));
+    deserialize_with_root_key(key, VecValue::header(iter))
 }
 
 #[inline]
@@ -79,7 +105,16 @@ where
     I: Into<Cow<'de, str>>,
     T: Deserialize<'de>,
 {
-    T::deserialize(CowValue(input.into()))
+    deserialize_with_path(CowValue(input.into()))
+}
+
+#[inline]
+pub(crate) fn from_str_val_with_key<'de, I, T>(key: &str, input: I) -> Result<T, ValError>
+where
+    I: Into<Cow<'de, str>>,
+    T: Deserialize<'de>,
+{
+    deserialize_with_root_key(key, CowValue(input.into()))
 }
 
 struct ValueEnumAccess<'de>(Cow<'de, str>);

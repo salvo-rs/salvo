@@ -324,3 +324,105 @@ async fn handler_abort_releases_other_h3_requests() {
 async fn peer_disconnect_during_graceful_stop_releases_h3_requests() {
     requests_are_released(Stop::DisconnectDuringShutdown).await;
 }
+
+fn encode_varint(value: u64, out: &mut Vec<u8>) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16_384 {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    }
+}
+
+fn encode_qpack_literal(name: &str, value: &str, out: &mut Vec<u8>) {
+    if name.len() < 7 {
+        out.push(0x20 | name.len() as u8);
+    } else {
+        out.push(0x27);
+        out.push((name.len() - 7) as u8);
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(value.len() as u8);
+    out.extend_from_slice(value.as_bytes());
+}
+
+#[tokio::test]
+async fn graceful_stop_drains_accepted_stream_still_resolving_headers_and_closes_connection() {
+    #[handler]
+    async fn hello() -> &'static str {
+        "resolved-after-goaway"
+    }
+
+    let (endpoint, client) = endpoints(None);
+    let address = endpoint.local_addr().unwrap();
+    let server = Server::new(QuinnAcceptor::new(
+        endpoint,
+        address,
+        CancellationToken::new(),
+    ));
+    let handle = server.handle();
+    let server_task = tokio::spawn(server.try_serve(Router::new().get(hello)));
+
+    timeout(DEADLINE, async {
+        let connection = client
+            .connect(address, "testserver.com")
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Send minimal client control stream with empty SETTINGS so non-WT mode is active.
+        let mut control = connection.open_uni().await.unwrap();
+        control.write_all(&[0, 4, 0]).await.unwrap();
+
+        let mut block = vec![0, 0];
+        for (name, value) in [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "testserver.com"),
+            (":path", "/"),
+        ] {
+            encode_qpack_literal(name, value, &mut block);
+        }
+        let mut headers = vec![1];
+        encode_varint(block.len() as u64, &mut headers);
+        headers.extend_from_slice(&block);
+
+        // Open request stream 0 and write partial HEADERS so the server accepts it into
+        // `resolving`.
+        let (mut send, mut receive) = connection.open_bi().await.unwrap();
+        send.write_all(&headers[..headers.len() - 1]).await.unwrap();
+
+        // Wait until the server sends its control stream (connection loop active), then trigger
+        // graceful stop.
+        let _server_control = connection.accept_uni().await.unwrap();
+        tokio::task::yield_now().await;
+        handle.stop_graceful(None);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Complete HEADERS after GOAWAY; `resolving` must still be driven to completion!
+        send.write_all(&headers[headers.len() - 1..]).await.unwrap();
+        send.finish().unwrap();
+
+        let raw_response = receive.read_to_end(4096).await.unwrap();
+        assert!(
+            raw_response.ends_with(b"resolved-after-goaway"),
+            "expected full response body from drained resolving stream, got {raw_response:?}"
+        );
+
+        // Once resolving and requests drain, graceful shutdown must close the QUIC connection.
+        let close_reason = connection.closed().await;
+        assert!(
+            matches!(close_reason, quinn::ConnectionError::ApplicationClosed(_)),
+            "expected graceful application close, got {close_reason:?}"
+        );
+    })
+    .await
+    .expect("graceful drain of resolving stream timed out");
+
+    timeout(DEADLINE, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

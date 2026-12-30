@@ -38,3 +38,124 @@ fn many_small_chunks_are_stored_once_without_changing_the_payload() {
     };
     assert_eq!(cached, "abcd");
 }
+
+#[test]
+fn observed_buffered_bodies_remain_cacheable() {
+    let observed_once = ResBody::from("cached-once").observe(|_| {}).observe(|_| {});
+    assert_eq!(
+        CachedBody::try_from(&observed_once).unwrap(),
+        CachedBody::Once(Bytes::from_static(b"cached-once"))
+    );
+
+    let observed_chunks = ResBody::Chunks(VecDeque::from([
+        Bytes::from_static(b"part1-"),
+        Bytes::from_static(b"part2"),
+    ]))
+    .observe(|_| {});
+    assert_eq!(
+        CachedBody::try_from(&observed_chunks).unwrap(),
+        CachedBody::Once(Bytes::from_static(b"part1-part2"))
+    );
+}
+
+#[tokio::test]
+async fn cache_populates_from_observed_body_without_stealing_or_leaking_body_permits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use salvo_cache::{Cache, MokaStore, RequestIssuer};
+    use salvo_core::prelude::*;
+    use salvo_core::test::{ResponseExt, TestClient};
+    use tokio::sync::Semaphore;
+
+    struct BodyPermitLimiter(Arc<Semaphore>);
+
+    #[async_trait]
+    impl Handler for BodyPermitLimiter {
+        async fn handle(
+            &self,
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            match self.0.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    ctrl.call_next(req, depot, res).await;
+                    let body = res.take_body();
+                    res.body(body.observe(move |_| drop(permit)));
+                }
+                Err(_) => {
+                    res.render(StatusError::too_many_requests());
+                }
+            }
+        }
+    }
+
+    struct Origin(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Handler for Origin {
+        async fn handle(
+            &self,
+            req: &mut Request,
+            _depot: &mut Depot,
+            res: &mut Response,
+            _ctrl: &mut FlowCtrl,
+        ) {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            res.render(format!("{}:{n}", req.uri().path()));
+        }
+    }
+
+    let semaphore = Arc::new(Semaphore::new(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = Cache::new(
+        MokaStore::builder()
+            .time_to_live(Duration::from_secs(60))
+            .build(),
+        RequestIssuer::default(),
+    );
+    let service = Service::new(
+        Router::new()
+            .hoop(cache)
+            .hoop(BodyPermitLimiter(semaphore.clone()))
+            .push(Router::with_path("{slug}").get(Origin(calls.clone()))),
+    );
+
+    // 1. Leader miss acquires the single body permit; before consuming `leader`'s body,
+    // the permit is still held on `leader.body` while the entry is already cached!
+    let mut leader = TestClient::get("http://localhost/hot").send(&service).await;
+    assert_eq!(leader.status_code, Some(StatusCode::OK));
+    assert_eq!(semaphore.available_permits(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent hit on `/hot` returns the cached response immediately without acquiring
+    // or leaking permits, even while `leader` is still holding the sole permit!
+    let mut hit = TestClient::get("http://localhost/hot").send(&service).await;
+    assert_eq!(hit.status_code, Some(StatusCode::OK));
+    assert_eq!(hit.take_string().await.unwrap(), "/hot:1");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(semaphore.available_permits(), 0);
+
+    // 3. Meanwhile an uncached miss `/cold` sees 0 permits (429 Too Many Requests).
+    let cold_blocked = TestClient::get("http://localhost/cold")
+        .send(&service)
+        .await;
+    assert_eq!(
+        cold_blocked.status_code,
+        Some(StatusCode::TOO_MANY_REQUESTS)
+    );
+
+    // 4. Consuming `leader` finishes its `ObservedBody` and releases the permit cleanly.
+    assert_eq!(leader.take_string().await.unwrap(), "/hot:1");
+    assert_eq!(semaphore.available_permits(), 1);
+
+    let mut cold_ok = TestClient::get("http://localhost/cold")
+        .send(&service)
+        .await;
+    assert_eq!(cold_ok.status_code, Some(StatusCode::OK));
+    assert_eq!(cold_ok.take_string().await.unwrap(), "/cold:2");
+    assert_eq!(semaphore.available_permits(), 1);
+}

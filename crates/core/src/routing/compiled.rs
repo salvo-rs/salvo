@@ -1,11 +1,14 @@
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
 use http::Method;
+#[cfg(feature = "routing-regex")]
+use regex::Regex;
 use smallvec::SmallVec;
 
-use super::filters::{HostFilter, HostLookup, MethodFilter, PathFilter};
+use super::filters::{HostFilter, HostLookup, MethodFilter, PathFilter, PortFilter, SchemeFilter};
 use super::{FilterInfo, PathState, Router};
 use crate::{Handler, Request};
 
@@ -19,21 +22,173 @@ pub(crate) enum WildcardMode {
     AtMostOne,
 }
 
+#[derive(Clone)]
+pub(crate) struct CompiledChars {
+    pub(crate) name: Box<str>,
+    pub(crate) checker: Arc<dyn Fn(char) -> bool + Send + Sync + 'static>,
+    pub(crate) min_width: usize,
+    pub(crate) max_width: Option<usize>,
+}
+
+impl CompiledChars {
+    #[inline]
+    fn matches_segment(&self, seg: &str) -> bool {
+        let mut count = 0usize;
+        for ch in seg.chars() {
+            if !(self.checker)(ch) {
+                return false;
+            }
+            count += 1;
+            if self.max_width.is_some_and(|max| count > max) {
+                return false;
+            }
+        }
+        count >= self.min_width
+    }
+}
+
+impl Debug for CompiledChars {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledChars")
+            .field("name", &self.name)
+            .field("min_width", &self.min_width)
+            .field("max_width", &self.max_width)
+            .finish()
+    }
+}
+
+impl PartialEq for CompiledChars {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && Arc::ptr_eq(&self.checker, &other.checker)
+            && self.min_width == other.min_width
+            && self.max_width == other.max_width
+    }
+}
+
+impl Eq for CompiledChars {}
+
+#[cfg(feature = "routing-regex")]
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledRegex {
+    pub(crate) name: Box<str>,
+    pub(crate) regex: Regex,
+    pub(crate) builder_id: u64,
+}
+
+#[cfg(feature = "routing-regex")]
+impl CompiledRegex {
+    #[inline]
+    fn matches_segment(&self, seg: &str) -> bool {
+        self.regex
+            .find(seg)
+            .is_some_and(|m| m.start() == 0 && m.end() == seg.len())
+    }
+}
+
+#[cfg(feature = "routing-regex")]
+impl PartialEq for CompiledRegex {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.builder_id == other.builder_id
+            && self.regex.as_str() == other.regex.as_str()
+    }
+}
+
+#[cfg(feature = "routing-regex")]
+impl Eq for CompiledRegex {}
+
+#[cfg(feature = "routing-regex")]
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledComb {
+    pub(crate) names: Arc<[Box<str>]>,
+    pub(crate) regex: Regex,
+    pub(crate) regex_builder_ids: Arc<[u64]>,
+    #[cfg(feature = "matched-path")]
+    pub(crate) template: Box<str>,
+}
+
+#[cfg(feature = "routing-regex")]
+impl CompiledComb {
+    #[inline]
+    fn matches_segment(&self, seg: &str) -> bool {
+        self.regex
+            .find(seg)
+            .is_some_and(|m| m.start() == 0 && m.end() == seg.len())
+    }
+}
+
+#[cfg(feature = "routing-regex")]
+impl PartialEq for CompiledComb {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names
+            && self.regex_builder_ids == other.regex_builder_ids
+            && self.regex.as_str() == other.regex.as_str()
+    }
+}
+
+#[cfg(feature = "routing-regex")]
+impl Eq for CompiledComb {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CompiledSegment {
     Literal(Box<str>),
     Param(Box<str>),
-    CatchAll { name: Box<str>, mode: WildcardMode },
+    Chars(CompiledChars),
+    #[cfg(feature = "routing-regex")]
+    Regex(CompiledRegex),
+    #[cfg(feature = "routing-regex")]
+    Comb(CompiledComb),
+    CatchAll {
+        name: Box<str>,
+        mode: WildcardMode,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ParamEdge {
+    Any(Box<str>),
+    Chars(CompiledChars),
+    #[cfg(feature = "routing-regex")]
+    Regex(CompiledRegex),
+    #[cfg(feature = "routing-regex")]
+    Comb(CompiledComb),
+}
+
+#[derive(Clone, Copy)]
+enum ParamCapture<'a> {
+    WholeSegment {
+        name: &'a str,
+        depth: usize,
+    },
+    #[cfg(feature = "routing-regex")]
+    Comb {
+        comb: &'a CompiledComb,
+        depth: usize,
+    },
 }
 
 #[derive(Clone)]
 pub(crate) struct CompiledLeaf {
     pub(crate) order: usize,
     pub(crate) method: Option<Method>,
-    /// Pre-flattened `[service_hoops..., route_hoops..., default_status_ok, goal]` for `Service`.
+    pub(crate) schemes: Box<[SchemeFilter]>,
+    pub(crate) ports: Box<[PortFilter]>,
+    /// Pre-flattened `[service_hoops..., route_hoops..., goal]` for `Service`.
     pub(crate) service_chain: Arc<[Arc<dyn Handler>]>,
     #[cfg(feature = "matched-path")]
     pub(crate) matched_path: Arc<str>,
+}
+
+impl CompiledLeaf {
+    #[inline]
+    fn matches_transport(&self, req: &Request) -> bool {
+        self.schemes.iter().all(|f| f.matches_request(req))
+            && self.ports.iter().all(|f| f.matches_request(req))
+    }
 }
 
 #[derive(Clone)]
@@ -48,7 +203,7 @@ struct CatchAllBranch {
 struct TrieNode {
     min_order: usize,
     literals: HashMap<Box<str>, Self>,
-    params: Vec<(Box<str>, Self)>,
+    params: Vec<(ParamEdge, Self)>,
     catch_all_branches: Vec<CatchAllBranch>,
     leaves: Vec<CompiledLeaf>,
 }
@@ -99,13 +254,13 @@ enum CaptureKind<'a> {
 #[derive(Clone)]
 struct WinningMatch<'a> {
     leaf: &'a CompiledLeaf,
-    params: SmallVec<(&'a str, usize), 8>,
+    params: SmallVec<ParamCapture<'a>, 8>,
     capture: CaptureKind<'a>,
 }
 
 enum NextStep<'a> {
     Literal(&'a TrieNode),
-    Param(&'a str, &'a TrieNode),
+    Param(ParamCapture<'a>, &'a TrieNode),
     CatchAll(&'a CatchAllBranch),
 }
 
@@ -122,13 +277,11 @@ impl<'a> NextStep<'a> {
 pub(super) fn service_chain(
     service_hoops: &[Arc<dyn Handler>],
     hoops: &[Arc<dyn Handler>],
-    default_ok: Option<&Arc<dyn Handler>>,
     goal: &Arc<dyn Handler>,
 ) -> Arc<[Arc<dyn Handler>]> {
     service_hoops
         .iter()
         .chain(hoops)
-        .chain(default_ok)
         .chain([goal])
         .cloned()
         .collect()
@@ -139,11 +292,7 @@ impl CompiledRouter {
         self.hosts.len()
     }
 
-    pub(crate) fn try_compile(
-        router: &Router,
-        service_hoops: &[Arc<dyn Handler>],
-        default_ok: Option<&Arc<dyn Handler>>,
-    ) -> Option<Self> {
+    pub(crate) fn try_compile(router: &Router, service_hoops: &[Arc<dyn Handler>]) -> Option<Self> {
         let mut compiled = Self {
             root: TrieNode::new(),
             hosts: HashMap::new(),
@@ -152,6 +301,8 @@ impl CompiledRouter {
         };
         let mut next_order = 0usize;
         let mut segments = Vec::new();
+        let mut schemes = Vec::new();
+        let mut ports = Vec::new();
         let mut hoops = Vec::new();
         Self::compile_node(
             router,
@@ -160,9 +311,10 @@ impl CompiledRouter {
             &mut next_order,
             None,
             &mut segments,
+            &mut schemes,
+            &mut ports,
             &mut hoops,
             service_hoops,
-            default_ok,
         )?;
         compiled.routes = next_order;
         Some(compiled)
@@ -176,11 +328,14 @@ impl CompiledRouter {
         next_order: &mut usize,
         inherited_method: Option<Method>,
         segments: &mut Vec<CompiledSegment>,
+        schemes: &mut Vec<SchemeFilter>,
+        ports: &mut Vec<PortFilter>,
         hoops: &mut Vec<Arc<dyn Handler>>,
         service_hoops: &[Arc<dyn Handler>],
-        default_ok: Option<&Arc<dyn Handler>>,
     ) -> Option<()> {
         let seg_checkpoint = segments.len();
+        let scheme_checkpoint = schemes.len();
+        let port_checkpoint = ports.len();
         let hoop_checkpoint = hoops.len();
         let mut current_method = inherited_method;
         let mut unreachable_method = false;
@@ -205,6 +360,10 @@ impl CompiledRouter {
                     return None;
                 }
                 host = Some(filter.as_any()?.downcast_ref::<HostFilter>()?);
+            } else if kind == TypeId::of::<SchemeFilter>() {
+                schemes.push(filter.as_any()?.downcast_ref::<SchemeFilter>()?.clone());
+            } else if kind == TypeId::of::<PortFilter>() {
+                ports.push(filter.as_any()?.downcast_ref::<PortFilter>()?.clone());
             } else if kind == TypeId::of::<PathFilter>() {
                 let path_filter = filter.as_any()?.downcast_ref::<PathFilter>()?;
                 let parsed = path_filter.compilable_segments()?;
@@ -224,6 +383,8 @@ impl CompiledRouter {
 
         if unreachable_method {
             segments.truncate(seg_checkpoint);
+            schemes.truncate(scheme_checkpoint);
+            ports.truncate(port_checkpoint);
             return Some(());
         }
 
@@ -237,9 +398,10 @@ impl CompiledRouter {
                 next_order,
                 current_method.clone(),
                 segments,
+                schemes,
+                ports,
                 hoops,
                 service_hoops,
-                default_ok,
             )?;
         }
 
@@ -264,15 +426,32 @@ impl CompiledRouter {
                             template.push_str(name);
                             template.push('}');
                         }
+                        CompiledSegment::Chars(chars) => {
+                            template.push('{');
+                            template.push_str(&chars.name);
+                            template.push('}');
+                        }
+                        #[cfg(feature = "routing-regex")]
+                        CompiledSegment::Regex(re) => {
+                            template.push('{');
+                            template.push_str(&re.name);
+                            template.push('}');
+                        }
+                        #[cfg(feature = "routing-regex")]
+                        CompiledSegment::Comb(comb) => {
+                            template.push_str(&comb.template);
+                        }
                     }
                 }
                 Arc::from(template)
             };
 
-            let service_chain = service_chain(service_hoops, hoops, default_ok, goal);
+            let service_chain = service_chain(service_hoops, hoops, goal);
             let leaf = CompiledLeaf {
                 order,
                 method: current_method,
+                schemes: schemes.as_slice().into(),
+                ports: ports.as_slice().into(),
                 service_chain,
                 #[cfg(feature = "matched-path")]
                 matched_path,
@@ -296,8 +475,26 @@ impl CompiledRouter {
         }
 
         hoops.truncate(hoop_checkpoint);
+        ports.truncate(port_checkpoint);
+        schemes.truncate(scheme_checkpoint);
         segments.truncate(seg_checkpoint);
         Some(())
+    }
+
+    fn insert_param_edge(node: &mut TrieNode, edge: ParamEdge, order: usize) -> &mut TrieNode {
+        let pos = node
+            .params
+            .iter()
+            .position(|(existing, _)| existing == &edge);
+        let child_idx = if let Some(i) = pos {
+            i
+        } else {
+            node.params.push((edge, TrieNode::new()));
+            node.params.len() - 1
+        };
+        let child = &mut node.params[child_idx].1;
+        child.record_order(order);
+        child
     }
 
     fn insert_leaf(root: &mut TrieNode, segments: &[CompiledSegment], leaf: CompiledLeaf) {
@@ -315,15 +512,18 @@ impl CompiledRouter {
                     node.record_order(order);
                 }
                 CompiledSegment::Param(name) => {
-                    let pos = node.params.iter().position(|(n, _)| n == name);
-                    let child_idx = if let Some(i) = pos {
-                        i
-                    } else {
-                        node.params.push((name.clone(), TrieNode::new()));
-                        node.params.len() - 1
-                    };
-                    node = &mut node.params[child_idx].1;
-                    node.record_order(order);
+                    node = Self::insert_param_edge(node, ParamEdge::Any(name.clone()), order);
+                }
+                CompiledSegment::Chars(chars) => {
+                    node = Self::insert_param_edge(node, ParamEdge::Chars(chars.clone()), order);
+                }
+                #[cfg(feature = "routing-regex")]
+                CompiledSegment::Regex(re) => {
+                    node = Self::insert_param_edge(node, ParamEdge::Regex(re.clone()), order);
+                }
+                #[cfg(feature = "routing-regex")]
+                CompiledSegment::Comb(comb) => {
+                    node = Self::insert_param_edge(node, ParamEdge::Comb(comb.clone()), order);
                 }
                 CompiledSegment::CatchAll { name, mode } => {
                     debug_assert_eq!(idx + 1, segments.len());
@@ -358,7 +558,7 @@ impl CompiledRouter {
         req: &Request,
         path_state: &mut PathState<'_>,
     ) -> CompiledServiceMatch<'a> {
-        let mut param_stack: SmallVec<(&'a str, usize), 8> = SmallVec::new();
+        let mut param_stack: SmallVec<ParamCapture<'a>, 8> = SmallVec::new();
         let mut best_exact: Option<WinningMatch<'a>> = None;
         let mut best_head: Option<WinningMatch<'a>> = None;
         let mut allowed: SmallVec<Method, 8> = SmallVec::new();
@@ -378,7 +578,7 @@ impl CompiledRouter {
             self.search_node(
                 root,
                 0,
-                req.method(),
+                req,
                 path_state,
                 &mut param_stack,
                 &mut best_exact,
@@ -406,9 +606,26 @@ impl CompiledRouter {
     }
 
     fn commit_winner(winner: &WinningMatch<'_>, path_state: &mut PathState<'_>) {
-        for &(name, seg_idx) in &winner.params {
-            if let Some(seg) = path_state.segment_at(seg_idx) {
-                path_state.params.insert_tracked(name, seg.to_owned());
+        for &capture in &winner.params {
+            match capture {
+                ParamCapture::WholeSegment { name, depth } => {
+                    if let Some(seg) = path_state.segment_at(depth) {
+                        path_state.params.insert_tracked(name, seg.to_owned());
+                    }
+                }
+                #[cfg(feature = "routing-regex")]
+                ParamCapture::Comb { comb, depth } => {
+                    let (seg, params) = path_state.segment_and_params(depth);
+                    if let Some(seg) = seg
+                        && let Some(caps) = comb.regex.captures(seg)
+                    {
+                        for name in comb.names.iter() {
+                            if let Some(val) = caps.name(name) {
+                                params.insert_tracked(name, val.as_str().to_owned());
+                            }
+                        }
+                    }
+                }
             }
         }
         match winner.capture {
@@ -429,9 +646,9 @@ impl CompiledRouter {
         &'a self,
         node: &'a TrieNode,
         depth: usize,
-        method: &Method,
+        req: &Request,
         path_state: &mut PathState<'_>,
-        param_stack: &mut SmallVec<(&'a str, usize), 8>,
+        param_stack: &mut SmallVec<ParamCapture<'a>, 8>,
         best_exact: &mut Option<WinningMatch<'a>>,
         best_head: &mut Option<WinningMatch<'a>>,
         allowed: &mut SmallVec<Method, 8>,
@@ -447,7 +664,7 @@ impl CompiledRouter {
             path_state.once_ended = true;
             Self::inspect_leaves(
                 &node.leaves,
-                method,
+                req,
                 param_stack,
                 CaptureKind::None,
                 best_exact,
@@ -457,14 +674,61 @@ impl CompiledRouter {
         }
 
         let mut steps: SmallVec<NextStep<'a>, 4> = SmallVec::new();
-        if depth < parts_len {
-            if let Some(seg) = path_state.segment_at(depth)
-                && let Some(lit_child) = node.literals.get(seg)
-            {
+        if depth < parts_len
+            && let Some(seg) = path_state.segment_at(depth)
+        {
+            if let Some(lit_child) = node.literals.get(seg) {
                 steps.push(NextStep::Literal(lit_child));
             }
-            for (param_name, param_child) in &node.params {
-                steps.push(NextStep::Param(param_name.as_ref(), param_child));
+            for (param_edge, param_child) in &node.params {
+                if let Some(best) = best_exact
+                    && param_child.min_order >= best.leaf.order
+                {
+                    continue;
+                }
+                match param_edge {
+                    ParamEdge::Any(name) => {
+                        steps.push(NextStep::Param(
+                            ParamCapture::WholeSegment {
+                                name: name.as_ref(),
+                                depth,
+                            },
+                            param_child,
+                        ));
+                    }
+                    ParamEdge::Chars(chars) => {
+                        if chars.matches_segment(seg) {
+                            steps.push(NextStep::Param(
+                                ParamCapture::WholeSegment {
+                                    name: chars.name.as_ref(),
+                                    depth,
+                                },
+                                param_child,
+                            ));
+                        }
+                    }
+                    #[cfg(feature = "routing-regex")]
+                    ParamEdge::Regex(re) => {
+                        if re.matches_segment(seg) {
+                            steps.push(NextStep::Param(
+                                ParamCapture::WholeSegment {
+                                    name: re.name.as_ref(),
+                                    depth,
+                                },
+                                param_child,
+                            ));
+                        }
+                    }
+                    #[cfg(feature = "routing-regex")]
+                    ParamEdge::Comb(comb) => {
+                        if comb.matches_segment(seg) {
+                            steps.push(NextStep::Param(
+                                ParamCapture::Comb { comb, depth },
+                                param_child,
+                            ));
+                        }
+                    }
+                }
             }
         }
         for branch in &node.catch_all_branches {
@@ -494,7 +758,7 @@ impl CompiledRouter {
                     self.search_node(
                         child,
                         depth + 1,
-                        method,
+                        req,
                         path_state,
                         param_stack,
                         best_exact,
@@ -502,12 +766,12 @@ impl CompiledRouter {
                         allowed,
                     );
                 }
-                NextStep::Param(name, child) => {
-                    param_stack.push((name, depth));
+                NextStep::Param(capture, child) => {
+                    param_stack.push(capture);
                     self.search_node(
                         child,
                         depth + 1,
-                        method,
+                        req,
                         path_state,
                         param_stack,
                         best_exact,
@@ -520,7 +784,7 @@ impl CompiledRouter {
                     path_state.once_ended = true;
                     Self::inspect_leaves(
                         &branch.leaves,
-                        method,
+                        req,
                         param_stack,
                         CaptureKind::Tail {
                             depth,
@@ -538,14 +802,18 @@ impl CompiledRouter {
     #[allow(clippy::too_many_arguments)]
     fn inspect_leaves<'a>(
         leaves: &'a [CompiledLeaf],
-        method: &Method,
-        param_stack: &SmallVec<(&'a str, usize), 8>,
+        req: &Request,
+        param_stack: &SmallVec<ParamCapture<'a>, 8>,
         capture: CaptureKind<'a>,
         best_exact: &mut Option<WinningMatch<'a>>,
         best_head: &mut Option<WinningMatch<'a>>,
         allowed: &mut SmallVec<Method, 8>,
     ) {
+        let method = req.method();
         for leaf in leaves {
+            if !leaf.matches_transport(req) {
+                continue;
+            }
             let exact_hit = match &leaf.method {
                 None => true,
                 Some(leaf_method) => leaf_method == method,
@@ -819,7 +1087,7 @@ mod tests {
         for idx in 0..1_024 {
             router = router.push(Router::with_path(format!("items/route-{idx}")).get(echo_label));
         }
-        assert!(CompiledRouter::try_compile(&router, &[], None).is_some());
+        assert!(CompiledRouter::try_compile(&router, &[]).is_some());
 
         let service = Service::new(router);
         let mut res = TestClient::get("http://127.0.0.1:5800/items/route-1023")
@@ -894,7 +1162,7 @@ mod tests {
                     .post(optional_one),
             )
             .push(Router::with_path("archive/{**rest}").get(any_tail));
-        assert!(CompiledRouter::try_compile(&router, &[], None).is_some());
+        assert!(CompiledRouter::try_compile(&router, &[]).is_some());
         let service = Service::new(router);
 
         // `{*+path}` rejects empty tail (404) and captures multi-segment tail.
@@ -993,7 +1261,7 @@ mod tests {
                     .hoop(header_only)
                     .get(goal),
             );
-        assert!(CompiledRouter::try_compile(&router, &[], None).is_some());
+        assert!(CompiledRouter::try_compile(&router, &[]).is_some());
         let service = Service::new(router);
 
         let early_response = TestClient::get("http://localhost/early")
@@ -1049,7 +1317,7 @@ mod tests {
         let fallback_router = Router::with_path("filtered")
             .filter_fn(|req, _| req.headers().contains_key("x-allow"))
             .get(goal);
-        assert!(CompiledRouter::try_compile(&fallback_router, &[], None).is_none());
+        assert!(CompiledRouter::try_compile(&fallback_router, &[]).is_none());
         let fallback_service = Service::new(fallback_router);
         let denied = TestClient::get("http://127.0.0.1:5800/filtered")
             .send(&fallback_service)
@@ -1060,5 +1328,341 @@ mod tests {
             .send(&fallback_service)
             .await;
         assert_eq!(allowed.status_code, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn compiled_router_supports_chars_scheme_and_port_filters_with_full_plan() {
+        use http::uri::Scheme;
+
+        #[handler]
+        async fn inspect_route(req: &mut Request) -> String {
+            #[cfg(feature = "matched-path")]
+            let matched = req.matched_path().to_owned();
+            #[cfg(not(feature = "matched-path"))]
+            let matched = String::new();
+            let id = req.param::<String>("id").unwrap_or_default();
+            format!("{matched}:{id}")
+        }
+
+        let router = Router::new()
+            .push(Router::with_path("nums/{id:num}").get(inspect_route))
+            .push(Router::with_path("pins/{id:num[4]}").post(inspect_route))
+            .push(Router::with_path("hex/{id:hex(2..=4)}").get(inspect_route))
+            .push(
+                Router::with_path("secure/{id:num}")
+                    .scheme(Scheme::HTTPS)
+                    .port(8443)
+                    .get(inspect_route),
+            )
+            .push(
+                Router::with_filter(SchemeFilter::new(Scheme::HTTPS).fallback(true))
+                    .filter(PortFilter::new(9443).fallback(true))
+                    .path("fallback-transport/{id:num}")
+                    .put(inspect_route),
+            );
+
+        let service = Service::new(router);
+        assert_eq!(
+            service.router_compilation(),
+            RouterCompilation::Full {
+                routes: 5,
+                hosts: 0
+            }
+        );
+
+        let mut ok_num = TestClient::get("http://localhost/nums/98765")
+            .send(&service)
+            .await;
+        assert_eq!(ok_num.status_code, Some(StatusCode::OK));
+        let ok_num_body = ok_num.take_string().await.unwrap();
+        #[cfg(feature = "matched-path")]
+        assert_eq!(ok_num_body, "nums/{id}:98765");
+        #[cfg(not(feature = "matched-path"))]
+        assert_eq!(ok_num_body, ":98765");
+
+        // Full-segment enforcement on CharsWisp (`123abc` and wrong widths must 404).
+        for miss in [
+            "http://localhost/nums/123abc",
+            "http://localhost/hex/g1",
+            "http://localhost/hex/a",
+            "http://localhost/hex/abcde",
+        ] {
+            assert_eq!(
+                TestClient::get(miss).send(&service).await.status_code,
+                Some(StatusCode::NOT_FOUND),
+                "{miss}"
+            );
+        }
+        assert_eq!(
+            TestClient::post("http://localhost/pins/12345")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/pins/1234")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+
+        // Scheme + Port filters gate exact hits, HEAD -> GET fallback, and 405 Allow.
+        assert_eq!(
+            TestClient::get("http://localhost:8443/secure/7")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            TestClient::get("https://localhost:9999/secure/7")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            TestClient::delete("http://localhost:8443/secure/7")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        let allowed_secure = TestClient::delete("https://localhost:8443/secure/7")
+            .send(&service)
+            .await;
+        assert_eq!(
+            allowed_secure.status_code,
+            Some(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(allowed_secure.headers()["allow"], "GET, HEAD");
+        assert_eq!(
+            TestClient::head("https://localhost:8443/secure/7")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+
+        // Origin-form request without scheme/port exercises `fallback(true)`.
+        let mut fallback_req = Request::new();
+        *fallback_req.method_mut() = Method::PUT;
+        *fallback_req.uri_mut() = "/fallback-transport/42".parse().unwrap();
+        let mut fallback_res = service.handle(fallback_req).await;
+        assert_eq!(fallback_res.status_code, Some(StatusCode::OK));
+        let fallback_body = fallback_res.take_string().await.unwrap();
+        #[cfg(feature = "matched-path")]
+        assert_eq!(fallback_body, "fallback-transport/{id}:42");
+        #[cfg(not(feature = "matched-path"))]
+        assert_eq!(fallback_body, ":42");
+    }
+
+    #[cfg(feature = "routing-regex")]
+    #[tokio::test]
+    async fn compiled_router_supports_regex_comb_edge_merging_and_backtracking() {
+        use regex::RegexBuilder;
+
+        use crate::routing::filters::{RegexWispBuilder, WispRegistry};
+
+        #[handler]
+        async fn dump(req: &mut Request) -> String {
+            #[cfg(feature = "matched-path")]
+            let matched = req.matched_path().to_owned();
+            #[cfg(not(feature = "matched-path"))]
+            let matched = String::new();
+            let mut pairs: Vec<String> = req
+                .params()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            pairs.sort();
+            format!("{matched}|{}", pairs.join(","))
+        }
+
+        let mut registry = WispRegistry::default();
+        // Unanchored custom regex must still enforce full-segment matching.
+        registry.register(
+            "unanchored_alpha",
+            RegexWispBuilder::new(regex::Regex::new("[a-z]+").unwrap()),
+        );
+        // Same `.as_str()` ("token") with different RegexBuilder flags must not falsely merge!
+        registry.register(
+            "ci_tok",
+            RegexWispBuilder::new(
+                RegexBuilder::new("token")
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap(),
+            ),
+        );
+        registry.register(
+            "cs_tok",
+            RegexWispBuilder::new(
+                RegexBuilder::new("token")
+                    .case_insensitive(false)
+                    .build()
+                    .unwrap(),
+            ),
+        );
+
+        let router = Router::new()
+            // Identical `{id:num}` edges merge while distinct sibling constraints backtrack by
+            // order.
+            .push(Router::with_path("items/{id:num}/profile").get(dump))
+            .push(Router::with_path(r"items/{slug|[a-z]+}/bio").get(dump))
+            .push(Router::with_path("items/{id:num}/settings").post(dump))
+            .push(Router::with_path("items/file-{id}.txt").get(dump))
+            .push(Router::with_path(r"pairs/{left|[a-z]+}-{right|\d+}").get(dump))
+            .push(
+                Router::with_filter(registry.parse("alpha/{word:unanchored_alpha}").unwrap())
+                    .get(dump),
+            )
+            .push(Router::with_filter(registry.parse("flags/{t:cs_tok}/cs").unwrap()).get(dump))
+            .push(Router::with_filter(registry.parse("flags/{t:ci_tok}/ci").unwrap()).get(dump));
+
+        let service = Service::new(router);
+        assert_eq!(
+            service.router_compilation(),
+            RouterCompilation::Full {
+                routes: 8,
+                hosts: 0
+            }
+        );
+
+        let mut num_profile = TestClient::get("http://localhost/items/42/profile")
+            .send(&service)
+            .await;
+        assert_eq!(num_profile.status_code, Some(StatusCode::OK));
+        #[cfg(feature = "matched-path")]
+        assert_eq!(
+            num_profile.take_string().await.unwrap(),
+            "items/{id}/profile|id=42"
+        );
+
+        let num_settings_405 = TestClient::get("http://localhost/items/42/settings")
+            .send(&service)
+            .await;
+        assert_eq!(
+            num_settings_405.status_code,
+            Some(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(num_settings_405.headers()["allow"], "POST");
+
+        let mut comb_file = TestClient::get("http://localhost/items/file-abc.txt")
+            .send(&service)
+            .await;
+        assert_eq!(comb_file.status_code, Some(StatusCode::OK));
+        #[cfg(feature = "matched-path")]
+        assert_eq!(
+            comb_file.take_string().await.unwrap(),
+            "items/file-{id}.txt|id=abc"
+        );
+
+        let mut comb_pair = TestClient::get("http://localhost/pairs/hello-99")
+            .send(&service)
+            .await;
+        assert_eq!(comb_pair.status_code, Some(StatusCode::OK));
+        #[cfg(feature = "matched-path")]
+        assert_eq!(
+            comb_pair.take_string().await.unwrap(),
+            "pairs/{left}-{right}|left=hello,right=99"
+        );
+
+        // Unanchored `[a-z]+` matches whole `"hello"` but rejects `"123hello"` and `"hello123"`.
+        assert_eq!(
+            TestClient::get("http://localhost/alpha/hello")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+        for partial_seg in [
+            "http://localhost/alpha/123hello",
+            "http://localhost/alpha/hello123",
+        ] {
+            assert_eq!(
+                TestClient::get(partial_seg)
+                    .send(&service)
+                    .await
+                    .status_code,
+                Some(StatusCode::NOT_FOUND),
+                "{partial_seg}"
+            );
+        }
+
+        // Case-sensitive `cs_tok` rejects `"TOKEN"`, while case-insensitive `ci_tok` accepts it.
+        assert_eq!(
+            TestClient::get("http://localhost/flags/TOKEN/cs")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            TestClient::get("http://localhost/flags/TOKEN/ci")
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+    }
+
+    #[cfg(feature = "matched-path")]
+    #[tokio::test]
+    async fn partial_router_precomputes_shared_matched_path_for_static_filter_chains() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::http::request::MatchedPath;
+        use crate::routing::filters::{CharsWispBuilder, WispRegistry};
+
+        #[handler]
+        async fn verify_shared(req: &mut Request) -> String {
+            assert!(
+                matches!(req.matched_path, MatchedPath::Shared(_)),
+                "expected precomputed MatchedPath::Shared, got non-shared for {}",
+                req.matched_path()
+            );
+            req.matched_path().to_owned()
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let counter = probe_calls.clone();
+        let mut registry = WispRegistry::default();
+        registry.register(
+            "custom_digits",
+            CharsWispBuilder::new(move |ch| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                ch.is_ascii_digit()
+            }),
+        );
+
+        let router = Router::new()
+            .push(
+                Router::with_filter(crate::routing::filters::get())
+                    .filter(registry.parse("custom/{id:custom_digits}").unwrap())
+                    .goal(verify_shared),
+            )
+            .push(Router::with_path("plain/{slug}").post(verify_shared));
+        let service = Service::new(router);
+        assert!(matches!(
+            service.router_compilation(),
+            RouterCompilation::Partial { routes: 2, .. }
+        ));
+
+        let mut res = TestClient::get("http://localhost/custom/123")
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.take_string().await.unwrap(), "custom/{id}");
+
+        // 405 probe on `/custom/123` must NOT replay custom `!method_probe_safe` CharsWisp!
+        probe_calls.store(0, Ordering::Relaxed);
+        let miss = TestClient::delete("http://localhost/custom/123")
+            .send(&service)
+            .await;
+        assert_eq!(miss.status_code, Some(StatusCode::NOT_FOUND));
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 0);
     }
 }
