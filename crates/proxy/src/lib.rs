@@ -47,18 +47,23 @@
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
+use std::pin::Pin;
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::upgrade::OnUpgrade;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use salvo_core::http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue,
-    SET_COOKIE, UPGRADE, VARY,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName,
+    HeaderValue, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, VARY,
 };
 use salvo_core::http::uri::Uri;
-use salvo_core::http::{Method, ReqBody, ResBody, StatusCode};
+use salvo_core::http::{Method, ReqBody, ResBody, StatusCode, Version};
 use salvo_core::routing::normalize_url_path;
 use salvo_core::{
     BoxedError, Depot, Error, FlowCtrl, Handler, Request, Response, async_trait, cfg_feature,
@@ -88,6 +93,14 @@ type HyperResponse = hyper::Response<ResBody>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrustedUnixSocketPath(pub(crate) Result<Option<String>, String>);
+
+/// Marker extension inserted by HTTP/1.x clients that wrap `hyper::body::Incoming`
+/// in [`ResBody::Boxed`] (such as `ReqwestClient` and pooled `UnixSockClient`) when
+/// the upstream HTTP/1.x response has a known fixed byte length and therefore
+/// cannot emit chunked trailer frames.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedLengthHttp1Response;
 
 pub(crate) fn extract_trusted_unix_socket_path(
     upstream_base: &str,
@@ -843,6 +856,8 @@ where
     pub path_parameters_allowed: bool,
     /// Flag to drop the inbound `Authorization` header before forwarding.
     pub strip_authorization_header_enabled: bool,
+    /// Flag to forward sanitized HTTP trailers (`TE: trailers`, `Trailer`, and trailer frames).
+    pub forward_trailers_enabled: bool,
     url_path_prefix: Option<String>,
     response_timeout: Option<std::time::Duration>,
 }
@@ -868,6 +883,7 @@ where
                 "strip_authorization_header_enabled",
                 &self.strip_authorization_header_enabled,
             )
+            .field("forward_trailers_enabled", &self.forward_trailers_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -896,6 +912,7 @@ where
             strict_path_normalization_enabled: true,
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
+            forward_trailers_enabled: false,
             url_path_prefix: None,
             response_timeout: None,
         }
@@ -916,6 +933,7 @@ where
             strict_path_normalization_enabled: true,
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
+            forward_trailers_enabled: false,
             url_path_prefix: None,
             response_timeout: None,
         }
@@ -1062,13 +1080,29 @@ where
         self
     }
 
+    /// Enable or disable sanitized HTTP trailer forwarding (`TE: trailers`, `Trailer` headers,
+    /// and body trailer frames).
+    ///
+    /// Disabled by default (`false`), in which case `TE` and `Trailer` headers and any inbound
+    /// or upstream body trailer frames are stripped. When enabled (`true`), `TE: trailers` is
+    /// preserved on requests, `Trailer` header declarations are filtered, and trailer frames on
+    /// streaming request and response bodies are sanitized per RFC 9110 §6.5.1 so hop-by-hop,
+    /// framing, routing, authentication, content-coding, conditional, and proxy-forwarding
+    /// fields cannot be smuggled in trailers.
+    #[inline]
+    #[must_use]
+    pub fn forward_trailers(mut self, enable: bool) -> Self {
+        self.forward_trailers_enabled = enable;
+        self
+    }
+
     #[cfg(test)]
     async fn build_proxied_request(
         &self,
         req: &mut Request,
         depot: &Depot,
     ) -> Result<HyperRequest, Error> {
-        self.build_proxied_request_with_upstream(req, depot)
+        self.build_proxied_request_with_upstream(req, depot, None)
             .await
             .map(|(_, request)| request)
     }
@@ -1077,6 +1111,7 @@ where
         &self,
         req: &mut Request,
         depot: &Depot,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(String, HyperRequest), Error> {
         let elected_upstream = self
             .upstreams
@@ -1184,12 +1219,40 @@ where
             }
             request_builder = request_builder.header(key, value);
         }
+        let raw_body = req.take_body_for_forwarding()?;
+        let is_hyper_req_body = matches!(raw_body, ReqBody::Hyper { .. });
+        // In HTTP/1.x (RFC 9112 §6.2 / §7.1.2), a fixed-length body (as opposed to
+        // chunked transfer-coding, whose `Incoming::size_hint().exact()` is `None`)
+        // cannot carry trailers. Preserving its exact `SizeHint` avoids stripping
+        // `Content-Length` on HTTP/1.1 `GET` requests with bodies.
+        let is_fixed_http1_hyper_req = req.version() <= Version::HTTP_11
+            && is_hyper_req_body
+            && Body::size_hint(&raw_body).exact().is_some();
+        let body_can_carry_trailers = !matches!(raw_body, ReqBody::None | ReqBody::Once(_))
+            && !raw_body.is_end_stream()
+            && !is_fixed_http1_hyper_req;
+        let mut declared_request_trailer = None;
+        let mut forward_te_trailers = false;
+        if self.forward_trailers_enabled {
+            if has_te_trailers(req.headers()) {
+                request_builder = request_builder.header(TE, HeaderValue::from_static("trailers"));
+                forward_te_trailers = true;
+            }
+            if body_can_carry_trailers {
+                declared_request_trailer =
+                    sanitize_trailer_header_value(req.headers(), &connection_headers);
+            }
+        }
         if let Some(upgrade_type) = upgrade_type {
             if let Some(conn_ctrl) = req.conn_ctrl() {
                 request_builder = request_builder.extension(conn_ctrl.clone());
             }
-            request_builder =
-                request_builder.header(CONNECTION, HeaderValue::from_static("upgrade"));
+            let conn_val = if forward_te_trailers {
+                HeaderValue::from_static("upgrade, TE")
+            } else {
+                HeaderValue::from_static("upgrade")
+            };
+            request_builder = request_builder.header(CONNECTION, conn_val);
             match HeaderValue::from_str(&upgrade_type) {
                 Ok(upgrade_type) => {
                     request_builder = request_builder.header(UPGRADE, upgrade_type);
@@ -1198,6 +1261,11 @@ where
                     tracing::error!(error = ?e, "invalid upgrade header value");
                 }
             }
+        } else if forward_te_trailers {
+            // RFC 9112 §7.4 requires HTTP/1.1 senders of `TE` to also send `"TE"`
+            // within `Connection`. HTTP/2+ clients strip `Connection` while keeping
+            // `TE: trailers` (RFC 9113 §8.2.2) before transmitting on an h2/h3 hop.
+            request_builder = request_builder.header(CONNECTION, HeaderValue::from_static("TE"));
         }
         if let Some(host_value) = (self.host_header_getter)(&forward_url, req, depot) {
             match HeaderValue::from_str(&host_value) {
@@ -1226,10 +1294,44 @@ where
             }
         }
 
-        let body = req.take_body_for_forwarding()?;
+        let mut body = wrap_req_body_for_trailers(
+            raw_body,
+            self.forward_trailers_enabled && body_can_carry_trailers,
+            connection_headers,
+        );
+        let mut has_forwarded_trailer_header = false;
+        let should_spool_req_trailers = self.forward_trailers_enabled
+            && body_can_carry_trailers
+            && !is_event_stream(req.headers())
+            && (req.version() >= Version::HTTP_2 || !req.headers().contains_key(TRAILER));
+        if should_spool_req_trailers {
+            let (spooled, discovered) =
+                spool_sanitized_body(body, is_grpc_content_type(req.headers()), deadline).await;
+            if spooled.is_end_stream() {
+                body = ReqBody::None;
+            } else {
+                if let Some(merged_trailer) =
+                    merge_trailer_headers(declared_request_trailer, discovered)
+                {
+                    request_builder = request_builder.header(TRAILER, merged_trailer);
+                    has_forwarded_trailer_header = true;
+                }
+                body = ReqBody::Boxed {
+                    inner: Box::pin(spooled),
+                    fuse_config: None,
+                };
+            }
+        } else if let Some(sanitized_trailer) = declared_request_trailer {
+            request_builder = request_builder.header(TRAILER, sanitized_trailer);
+            has_forwarded_trailer_header = true;
+        }
         // Middleware may have consumed or replaced the body. Never reuse the
         // inbound length; let the client frame streams with an unknown length.
-        if let Some(length) = hyper::body::Body::size_hint(&body).exact() {
+        // HTTP/1.1 trailers require chunked transfer-coding rather than a fixed
+        // `Content-Length`, so skip synthesizing `Content-Length` when forwarding
+        // a `Trailer` declaration header.
+        let mut sent_content_length = false;
+        if !has_forwarded_trailer_header && let Some(length) = Body::size_hint(&body).exact() {
             let method = req.method();
             let anticipates_body = !matches!(
                 *method,
@@ -1249,7 +1351,20 @@ where
             };
             if should_send_content_length {
                 request_builder = request_builder.header(CONTENT_LENGTH, length);
+                sent_content_length = true;
             }
+        }
+        if !sent_content_length
+            && !body.is_end_stream()
+            && (has_forwarded_trailer_header || Body::size_hint(&body).exact().is_none())
+            && matches!(*req.method(), Method::GET | Method::HEAD)
+        {
+            // Hyper's HTTP/1.1 client encodes `GET`/`HEAD` requests with unknown
+            // body length as `Encoder::length(0)` (silently dropping the body and
+            // any trailers) unless `Transfer-Encoding: chunked` is explicitly set.
+            // HTTP/2+ clients strip `Transfer-Encoding` before sending on h2/h3.
+            request_builder =
+                request_builder.header(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         }
         let request = request_builder.body(body).map_err(Error::other)?;
         Ok((elected_upstream, request))
@@ -1270,7 +1385,13 @@ where
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        match self.build_proxied_request_with_upstream(req, depot).await {
+        let deadline = self
+            .response_timeout
+            .map(|timeout| tokio::time::Instant::now() + timeout);
+        match self
+            .build_proxied_request_with_upstream(req, depot, deadline)
+            .await
+        {
             Ok((elected_upstream, proxied_request)) => {
                 if proxied_request.headers().contains_key(UPGRADE)
                     && req.extensions().get::<OnUpgrade>().is_none()
@@ -1281,8 +1402,8 @@ where
                 let execute = self
                     .client
                     .execute(proxied_request, req.extensions_mut().remove());
-                let result = if let Some(timeout) = self.response_timeout {
-                    let Ok(result) = tokio::time::timeout(timeout, execute).await else {
+                let result = if let Some(deadline) = deadline {
+                    let Ok(result) = tokio::time::timeout_at(deadline, execute).await else {
                         self.upstreams.report_result(&elected_upstream, false);
                         res.status_code(StatusCode::GATEWAY_TIMEOUT);
                         return;
@@ -1296,9 +1417,9 @@ where
                         let (
                             salvo_core::http::response::Parts {
                                 status,
-                                // version,
+                                version,
                                 headers,
-                                // extensions,
+                                extensions,
                                 ..
                             },
                             body,
@@ -1311,8 +1432,61 @@ where
                         );
                         self.upstreams.report_result(&elected_upstream, healthy);
                         res.status_code(status);
-                        append_end_to_end_headers(res.headers_mut(), &headers, status);
-                        res.body(body);
+                        let is_hyper_res_body = matches!(body, ResBody::Hyper(_));
+                        let is_fixed_http1_hyper_res = (version <= Version::HTTP_11
+                            && is_hyper_res_body
+                            && Body::size_hint(&body).exact().is_some())
+                            || extensions.get::<FixedLengthHttp1Response>().is_some();
+                        let body_can_carry_trailers =
+                            res_body_can_carry_trailers(&body) && !is_fixed_http1_hyper_res;
+                        let connection_headers = append_end_to_end_headers_with_trailers(
+                            res.headers_mut(),
+                            &headers,
+                            status,
+                            self.forward_trailers_enabled,
+                            body_can_carry_trailers,
+                        );
+                        let mut wrapped_body = wrap_res_body_for_trailers(
+                            body,
+                            self.forward_trailers_enabled && body_can_carry_trailers,
+                            connection_headers,
+                        );
+                        let can_emit_response_trailers = self.forward_trailers_enabled
+                            && body_can_carry_trailers
+                            && !status.is_informational()
+                            && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+                        // Hyper's HTTP/1.1 encoder only serializes chunked trailer fields whose
+                        // names are declared in the response `Trailer` header before headers are
+                        // flushed. When downgrading an HTTP/2+ upstream (which may omit `Trailer`
+                        // or declare only a subset of trailing fields) or any streaming response
+                        // without `Trailer` to an HTTP/1.1 downstream, perform time- and
+                        // byte-bounded coalescing to discover trailer field names while still
+                        // releasing long-lived or interactive streams on sustained stall.
+                        if can_emit_response_trailers
+                            && req.version() == Version::HTTP_11
+                            && !is_event_stream(&headers)
+                            && (version >= Version::HTTP_2 || !headers.contains_key(TRAILER))
+                        {
+                            let (spooled, discovered) = spool_sanitized_body(
+                                wrapped_body,
+                                is_grpc_content_type(&headers),
+                                deadline,
+                            )
+                            .await;
+                            if spooled.is_end_stream() {
+                                res.headers_mut().remove(TRAILER);
+                                wrapped_body = ResBody::None;
+                            } else {
+                                if let Some(merged_trailer) = merge_trailer_headers(
+                                    res.headers().get(TRAILER).cloned(),
+                                    discovered,
+                                ) {
+                                    res.headers_mut().insert(TRAILER, merged_trailer);
+                                }
+                                wrapped_body = ResBody::Boxed(Box::pin(spooled));
+                            }
+                        }
+                        res.body(wrapped_body);
                     }
                     Err(e) => {
                         self.upstreams.report_result(&elected_upstream, false);
@@ -1402,7 +1576,750 @@ fn is_hop_by_hop_header(name: &HeaderName, connection_headers: &[HeaderName]) ->
         || connection_headers.iter().any(|header| header == name)
 }
 
+/// Returns `true` if `name` is prohibited from appearing in HTTP trailers per RFC 9110 §6.5.1
+/// or could spoof proxy/client-IP metadata when smuggled in a trailer section.
+pub(crate) fn is_forbidden_trailer_field(
+    name: &HeaderName,
+    connection_headers: &[HeaderName],
+) -> bool {
+    if is_hop_by_hop_header(name, connection_headers) {
+        return true;
+    }
+    let lower = name.as_str();
+    if lower.starts_with("x-forwarded-") {
+        return true;
+    }
+    matches!(
+        lower,
+        "host"
+            | "content-length"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "www-authenticate"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "expect"
+            | "max-forwards"
+            | "range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+            | "forwarded"
+            | "x-real-ip"
+    )
+}
+
+fn has_te_trailers(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(TE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| {
+            token
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case("trailers")
+        })
+}
+
+fn sanitize_trailer_header_value(
+    headers: &HeaderMap,
+    connection_headers: &[HeaderName],
+) -> Option<HeaderValue> {
+    let mut allowed: Vec<HeaderName> = Vec::new();
+    for value in headers.get_all(TRAILER) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) else {
+                continue;
+            };
+            if is_forbidden_trailer_field(&name, connection_headers) {
+                continue;
+            }
+            if !allowed.contains(&name) {
+                allowed.push(name);
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return None;
+    }
+    let joined = allowed
+        .iter()
+        .map(HeaderName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    HeaderValue::from_str(&joined).ok()
+}
+
+fn sanitize_trailer_map(trailers: &mut HeaderMap, outer_connection_headers: &[HeaderName]) {
+    let local_connection_headers = connection_header_names(trailers);
+    let forbidden: Vec<HeaderName> = trailers
+        .keys()
+        .filter(|name| {
+            is_forbidden_trailer_field(name, outer_connection_headers)
+                || local_connection_headers
+                    .iter()
+                    .any(|header| header == *name)
+        })
+        .cloned()
+        .collect();
+    for name in forbidden {
+        let _ = trailers.remove(&name);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrailerMode {
+    Strip,
+    Sanitize,
+}
+
+struct SanitizeTrailersBody<B> {
+    inner: B,
+    mode: TrailerMode,
+    connection_headers: Vec<HeaderName>,
+}
+
+impl<B> SanitizeTrailersBody<B> {
+    #[inline]
+    fn new(inner: B, mode: TrailerMode, connection_headers: Vec<HeaderName>) -> Self {
+        Self {
+            inner,
+            mode,
+            connection_headers,
+        }
+    }
+}
+
+impl<B> Body for SanitizeTrailersBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxedError>,
+{
+    type Data = Bytes;
+    type Error = BoxedError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        loop {
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
+                Poll::Ready(Some(Ok(frame))) => {
+                    if !frame.is_trailers() {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    match this.mode {
+                        TrailerMode::Strip => {}
+                        TrailerMode::Sanitize => {
+                            let Ok(mut trailers) = frame.into_trailers() else {
+                                continue;
+                            };
+                            sanitize_trailer_map(&mut trailers, &this.connection_headers);
+                            if !trailers.is_empty() {
+                                return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        let hint = self.inner.size_hint();
+        if self.mode == TrailerMode::Sanitize && !self.inner.is_end_stream() {
+            // HTTP/1.1 trailers require chunked transfer-coding rather than a fixed
+            // `Content-Length`. Hyper infers fixed-length HTTP/1.1 framing whenever
+            // `body.size_hint().exact()` returns `Some(len)`, which silently drops
+            // any trailing `Frame::trailers`. Preserve the lower bound while leaving
+            // the upper bound open whenever trailer forwarding is active.
+            let mut unsized_upper = SizeHint::new();
+            unsized_upper.set_lower(hint.lower());
+            unsized_upper
+        } else {
+            hint
+        }
+    }
+}
+
+fn wrap_req_body_for_trailers(
+    body: ReqBody,
+    forward_trailers_enabled: bool,
+    connection_headers: Vec<HeaderName>,
+) -> ReqBody {
+    let mode = if forward_trailers_enabled {
+        TrailerMode::Sanitize
+    } else {
+        TrailerMode::Strip
+    };
+    match body {
+        ReqBody::None | ReqBody::Once(_) => body,
+        ReqBody::Hyper { inner, fuse_config } => {
+            if inner.is_end_stream() {
+                ReqBody::Hyper { inner, fuse_config }
+            } else {
+                ReqBody::Boxed {
+                    inner: Box::pin(SanitizeTrailersBody::new(inner, mode, connection_headers)),
+                    fuse_config,
+                }
+            }
+        }
+        ReqBody::Boxed { inner, fuse_config } => {
+            if inner.is_end_stream() {
+                ReqBody::Boxed { inner, fuse_config }
+            } else {
+                ReqBody::Boxed {
+                    inner: Box::pin(SanitizeTrailersBody::new(inner, mode, connection_headers)),
+                    fuse_config,
+                }
+            }
+        }
+        other => {
+            if other.is_end_stream() {
+                other
+            } else {
+                ReqBody::Boxed {
+                    inner: Box::pin(SanitizeTrailersBody::new(other, mode, connection_headers)),
+                    fuse_config: None,
+                }
+            }
+        }
+    }
+}
+
+fn wrap_res_body_for_trailers(
+    body: ResBody,
+    forward_trailers_enabled: bool,
+    connection_headers: Vec<HeaderName>,
+) -> ResBody {
+    let mode = if forward_trailers_enabled {
+        TrailerMode::Sanitize
+    } else {
+        TrailerMode::Strip
+    };
+    match body {
+        ResBody::None | ResBody::Once(_) | ResBody::Chunks(_) | ResBody::Error(_) => body,
+        ResBody::Hyper(inner) => {
+            if inner.is_end_stream() {
+                ResBody::Hyper(inner)
+            } else {
+                ResBody::Boxed(Box::pin(SanitizeTrailersBody::new(
+                    inner,
+                    mode,
+                    connection_headers,
+                )))
+            }
+        }
+        ResBody::Boxed(inner) => {
+            if inner.is_end_stream() {
+                ResBody::Boxed(inner)
+            } else {
+                ResBody::Boxed(Box::pin(SanitizeTrailersBody::new(
+                    inner,
+                    mode,
+                    connection_headers,
+                )))
+            }
+        }
+        other => {
+            if other.is_end_stream() {
+                other
+            } else {
+                ResBody::Boxed(Box::pin(SanitizeTrailersBody::new(
+                    other,
+                    mode,
+                    connection_headers,
+                )))
+            }
+        }
+    }
+}
+
+/// Maximum payload bytes spooled in memory to discover undeclared HTTP/2+ trailer
+/// field names when downgrading to an HTTP/1.1 hop (matches gRPC's 4 MiB default
+/// max message size). Larger streams switch seamlessly to live chunked forwarding.
+const MAX_UNDECLARED_TRAILER_SPOOL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum per-frame idle wait before undeclared-trailer discovery stops buffering
+/// and releases buffered headers/chunks for live interactive streaming. Must exceed
+/// Linux TCP delayed-ACK (`TCP_DELACK_MIN` = 40 ms, up to 200 ms under load) when
+/// Nagle holds trailing `DATA`/`HEADERS` frames behind an unacknowledged preface.
+const IDLE_TRAILER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum total wall-clock wait spent in undeclared-trailer discovery so trickle
+/// streams cannot delay header/data forwarding indefinitely even if chunks arrive
+/// faster than [`IDLE_TRAILER_DISCOVERY_TIMEOUT`].
+const MAX_TRAILER_DISCOVERY_WAIT: Duration = Duration::from_millis(600);
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|mime| {
+            let trimmed = mime.trim();
+            trimmed
+                .get(..16)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/grpc"))
+                && matches!(trimmed.as_bytes().get(16), None | Some(b'+'))
+        })
+}
+
+fn trailer_header_from_map(trailers: &HeaderMap) -> Option<HeaderValue> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in trailers.keys() {
+        let s = name.as_str();
+        if !names.contains(&s) {
+            names.push(s);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&names.join(", ")).ok()
+}
+
+fn merge_trailer_headers(
+    declared: Option<HeaderValue>,
+    discovered: Option<HeaderValue>,
+) -> Option<HeaderValue> {
+    match (declared, discovered) {
+        (None, None) => None,
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (Some(dec), Some(disc)) => {
+            let mut names: Vec<String> = Vec::new();
+            for hv in [&dec, &disc] {
+                if let Ok(raw) = hv.to_str() {
+                    for token in raw.split(',') {
+                        let trimmed = token.trim_matches([' ', '\t']);
+                        if !trimmed.is_empty()
+                            && !names
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                        {
+                            names.push(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            if names.is_empty() {
+                None
+            } else {
+                HeaderValue::from_str(&names.join(", ")).ok()
+            }
+        }
+    }
+}
+
+struct PrefixedSanitizedBody<B> {
+    chunks: std::collections::VecDeque<Bytes>,
+    buffered_len: u64,
+    trailers: Option<HeaderMap>,
+    pending_error: Option<BoxedError>,
+    rest: Option<B>,
+}
+
+impl<B> Body for PrefixedSanitizedBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxedError>,
+{
+    type Data = Bytes;
+    type Error = BoxedError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        if let Some(chunk) = this.chunks.pop_front() {
+            this.buffered_len = this.buffered_len.saturating_sub(chunk.len() as u64);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if let Some(rest) = &mut this.rest {
+            match Pin::new(rest).poll_frame(cx) {
+                Poll::Ready(None) => {
+                    this.rest = None;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.rest = None;
+                    this.trailers = None;
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+                Poll::Ready(Some(Ok(frame))) => return Poll::Ready(Some(Ok(frame))),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if let Some(trailers) = this.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+        }
+        if let Some(err) = this.pending_error.take() {
+            return Poll::Ready(Some(Err(err)));
+        }
+        Poll::Ready(None)
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+            && self.trailers.is_none()
+            && self.pending_error.is_none()
+            && self.rest.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        if self.rest.is_none() && self.trailers.is_none() && self.pending_error.is_none() {
+            return SizeHint::with_exact(self.buffered_len);
+        }
+        let mut hint = SizeHint::new();
+        let rest_lower = self.rest.as_ref().map_or(0, |b| b.size_hint().lower());
+        hint.set_lower(self.buffered_len.saturating_add(rest_lower));
+        hint
+    }
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+#[inline]
+pub(crate) fn has_http1_only_framing(headers: &HeaderMap) -> bool {
+    headers.contains_key(CONNECTION) || headers.contains_key(TRANSFER_ENCODING)
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+pub(crate) fn strip_http1_framing_for_h2(headers: &mut HeaderMap) {
+    // RFC 9113 §8.2.2 forbids `Connection` and `Transfer-Encoding` in HTTP/2 while
+    // permitting `te: trailers`. Note that Hyper's h2 client removes every header
+    // listed in `Connection` if `Connection` is left intact, which would strip
+    // `TE: trailers` unless `Connection` is removed here first.
+    let conn_tokens = connection_header_names(headers);
+    let _ = headers.remove(CONNECTION);
+    for name in conn_tokens {
+        if name != TE {
+            let _ = headers.remove(&name);
+        }
+    }
+    let _ = headers.remove(TRANSFER_ENCODING);
+    if headers.contains_key(TE) {
+        if has_te_trailers(headers) {
+            headers.insert(TE, HeaderValue::from_static("trailers"));
+        } else {
+            let _ = headers.remove(TE);
+        }
+    }
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+pub(crate) struct ProbeBody {
+    body: Arc<Mutex<Option<ReqBody>>>,
+    dispatched: Arc<AtomicBool>,
+    end_stream: bool,
+    hint: SizeHint,
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+impl Body for ProbeBody {
+    type Data = Bytes;
+    type Error = BoxedError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.dispatched.store(true, Ordering::Release);
+        let mut guard = self
+            .body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+            None => Poll::Ready(None),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        // Pure metadata query: middleware layers such as `tower_http::follow_redirect`
+        // inside `reqwest::Client` inspect `is_end_stream` before dialing a socket, so
+        // only `poll_frame` marks the payload as dispatched.
+        self.body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(self.end_stream, Body::is_end_stream)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(self.hint, Body::size_hint)
+    }
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+pub(crate) struct ProbeBodySlot {
+    body: Arc<Mutex<Option<ReqBody>>>,
+    dispatched: Arc<AtomicBool>,
+    end_stream: bool,
+    hint: SizeHint,
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+impl ProbeBodySlot {
+    pub(crate) fn new(body: ReqBody) -> Self {
+        let end_stream = Body::is_end_stream(&body);
+        let hint = Body::size_hint(&body);
+        Self {
+            body: Arc::new(Mutex::new(Some(body))),
+            dispatched: Arc::new(AtomicBool::new(false)),
+            end_stream,
+            hint,
+        }
+    }
+
+    #[cfg(feature = "hyper-client")]
+    pub(crate) fn make_probe_req_body(&self) -> ReqBody {
+        ReqBody::Boxed {
+            inner: Box::pin(ProbeBody {
+                body: Arc::clone(&self.body),
+                dispatched: Arc::clone(&self.dispatched),
+                end_stream: self.end_stream,
+                hint: self.hint,
+            }),
+            fuse_config: None,
+        }
+    }
+
+    #[cfg(feature = "reqwest-client")]
+    pub(crate) fn make_probe_reqwest_body(&self) -> reqwest::Body {
+        reqwest::Body::wrap(ProbeBody {
+            body: Arc::clone(&self.body),
+            dispatched: Arc::clone(&self.dispatched),
+            end_stream: self.end_stream,
+            hint: self.hint,
+        })
+    }
+
+    pub(crate) fn take_untouched(self) -> Option<ReqBody> {
+        if self.dispatched.load(Ordering::Acquire) {
+            return None;
+        }
+        self.body
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+#[cfg(any(feature = "hyper-client", feature = "reqwest-client"))]
+pub(crate) fn is_hyper_unsupported_version_error(err: &(dyn StdError + 'static)) -> bool {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(cause) = current {
+        #[cfg(feature = "hyper-client")]
+        if let Some(hyper_err) = cause.downcast_ref::<hyper_util::client::legacy::Error>() {
+            return !hyper_err.is_connect()
+                && hyper_err.source().is_none()
+                && hyper_err
+                    .connect_info()
+                    .is_some_and(|info| !info.is_negotiated_h2())
+                && format!("{hyper_err:?}")
+                    == "hyper_util::client::legacy::Error(UserUnsupportedVersion)";
+        }
+        #[cfg(not(feature = "hyper-client"))]
+        if cause.downcast_ref::<reqwest::Error>().is_none()
+            && cause.source().is_none()
+            && format!("{cause:?}") == "hyper_util::client::legacy::Error(UserUnsupportedVersion)"
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+async fn poll_frame_with_deadline<B>(
+    body: &mut B,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Result<Frame<Bytes>, B::Error>>, ()>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+    std::future::poll_fn(|cx| {
+        // Always poll `body` first with the real task waker so ready frames are
+        // drained immediately without overwriting inner waker slots with a no-op
+        // waker, even when `deadline` has already elapsed.
+        if let Poll::Ready(frame) = Pin::new(&mut *body).poll_frame(cx) {
+            return Poll::Ready(Ok(frame));
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn spool_sanitized_body<B>(
+    mut body: B,
+    fallback_grpc_trailers_on_live_handoff: bool,
+    outer_deadline: Option<tokio::time::Instant>,
+) -> (PrefixedSanitizedBody<B>, Option<HeaderValue>)
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxedError>,
+{
+    let mut chunks = std::collections::VecDeque::new();
+    let mut buffered_bytes: usize = 0;
+    let mut collected_trailers: Option<HeaderMap> = None;
+    let discovery_cap = tokio::time::Instant::now() + MAX_TRAILER_DISCOVERY_WAIT;
+    let hard_cap = outer_deadline.map_or(discovery_cap, |d| d.min(discovery_cap));
+
+    let live_handoff_header = |collected: &Option<HeaderMap>| {
+        if let Some(map) = collected {
+            trailer_header_from_map(map)
+        } else if fallback_grpc_trailers_on_live_handoff {
+            Some(HeaderValue::from_static(
+                "grpc-status, grpc-message, grpc-status-details-bin",
+            ))
+        } else {
+            None
+        }
+    };
+
+    loop {
+        let wait_until = hard_cap.min(tokio::time::Instant::now() + IDLE_TRAILER_DISCOVERY_TIMEOUT);
+        let Ok(next_frame) = poll_frame_with_deadline(&mut body, wait_until).await else {
+            // Stream stalled past the idle/total discovery budget (e.g. interactive
+            // bidirectional stream or long-lived feed): release headers and any
+            // buffered prefix immediately so live forwarding makes progress.
+            let fallback_header = live_handoff_header(&collected_trailers);
+            return (
+                PrefixedSanitizedBody {
+                    chunks,
+                    buffered_len: buffered_bytes as u64,
+                    trailers: collected_trailers,
+                    pending_error: None,
+                    rest: Some(body),
+                },
+                fallback_header,
+            );
+        };
+
+        match next_frame {
+            Some(Ok(frame)) => {
+                if frame.is_trailers() {
+                    if let Ok(map) = frame.into_trailers()
+                        && !map.is_empty()
+                    {
+                        match &mut collected_trailers {
+                            Some(existing) => existing.extend(map),
+                            None => collected_trailers = Some(map),
+                        }
+                    }
+                } else if let Ok(data) = frame.into_data()
+                    && !data.is_empty()
+                {
+                    buffered_bytes = buffered_bytes.saturating_add(data.len());
+                    chunks.push_back(data);
+                    if buffered_bytes >= MAX_UNDECLARED_TRAILER_SPOOL_BYTES {
+                        let fallback_header = live_handoff_header(&collected_trailers);
+                        return (
+                            PrefixedSanitizedBody {
+                                chunks,
+                                buffered_len: buffered_bytes as u64,
+                                trailers: collected_trailers,
+                                pending_error: None,
+                                rest: Some(body),
+                            },
+                            fallback_header,
+                        );
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                return (
+                    PrefixedSanitizedBody {
+                        chunks,
+                        buffered_len: buffered_bytes as u64,
+                        trailers: None,
+                        pending_error: Some(err.into()),
+                        rest: None,
+                    },
+                    None,
+                );
+            }
+            None => {
+                let header = collected_trailers
+                    .as_ref()
+                    .and_then(trailer_header_from_map);
+                return (
+                    PrefixedSanitizedBody {
+                        chunks,
+                        buffered_len: buffered_bytes as u64,
+                        trailers: collected_trailers,
+                        pending_error: None,
+                        rest: None,
+                    },
+                    header,
+                );
+            }
+        }
+    }
+}
+
+#[inline]
+fn res_body_can_carry_trailers(body: &ResBody) -> bool {
+    !matches!(
+        body,
+        ResBody::None | ResBody::Once(_) | ResBody::Chunks(_) | ResBody::Error(_)
+    ) && !body.is_end_stream()
+}
+
+#[cfg(test)]
 fn append_end_to_end_headers(destination: &mut HeaderMap, source: &HeaderMap, status: StatusCode) {
+    let _ = append_end_to_end_headers_with_trailers(destination, source, status, false, false);
+}
+
+fn append_end_to_end_headers_with_trailers(
+    destination: &mut HeaderMap,
+    source: &HeaderMap,
+    status: StatusCode,
+    forward_trailers_enabled: bool,
+    body_can_carry_trailers: bool,
+) -> Vec<HeaderName> {
     // The upstream body replaces any prepared body. Its representation metadata
     // is authoritative, even when an old field is absent from the new response.
     for name in [
@@ -1420,6 +2337,7 @@ fn append_end_to_end_headers(destination: &mut HeaderMap, source: &HeaderMap, st
         "etag",
         "last-modified",
         "accept-ranges",
+        "trailer",
     ] {
         destination.remove(name);
     }
@@ -1443,6 +2361,22 @@ fn append_end_to_end_headers(destination: &mut HeaderMap, source: &HeaderMap, st
             destination.append(name, value.to_owned());
         }
     }
+    if forward_trailers_enabled
+        && body_can_carry_trailers
+        && !status.is_informational()
+        && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        // An HTTP/2 upstream (or custom client) can legitimately send `Content-Length`
+        // alongside trailing HEADERS without declaring a `Trailer` header. Leaving an
+        // explicit `Content-Length` on a potentially trailer-bearing streaming response
+        // forces fixed-length HTTP/1.1 framing downstream and drops trailer frames even
+        // when `SanitizeTrailersBody::size_hint` clears its exact upper bound.
+        destination.remove(CONTENT_LENGTH);
+        if let Some(sanitized_trailer) = sanitize_trailer_header_value(source, &connection_headers)
+        {
+            destination.insert(TRAILER, sanitized_trailer);
+        }
+    }
     if let Some(upgrade_type) = upgrade_type {
         destination.insert(CONNECTION, HeaderValue::from_static("upgrade"));
         match HeaderValue::from_str(&upgrade_type) {
@@ -1454,6 +2388,7 @@ fn append_end_to_end_headers(destination: &mut HeaderMap, source: &HeaderMap, st
             }
         }
     }
+    connection_headers
 }
 
 #[inline]

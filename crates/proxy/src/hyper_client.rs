@@ -1,18 +1,239 @@
+use std::any::Any;
+use std::error::Error as StdError;
+use std::fmt::{self, Debug, Formatter};
+use std::future::Future;
 use std::io;
-use std::sync::{Arc, LazyLock};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
 
+use hyper::Uri;
+use hyper::body::Incoming;
+use hyper::rt::{Read, Write};
 use hyper::upgrade::OnUpgrade;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Builder as HyperUtilBuilder;
 use hyper_util::client::legacy::Client as HyperUtilClient;
-use hyper_util::client::legacy::connect::{Connect, HttpConnector};
+use hyper_util::client::legacy::connect::{Connect, Connection, HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use rustls::crypto::CryptoProvider;
 use salvo_core::Error;
-use salvo_core::http::{ReqBody, ResBody, StatusCode};
+use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
 use tokio::io::copy_bidirectional;
 
 use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
+
+#[derive(Debug)]
+struct ProtocolSwitchedToH2;
+
+impl fmt::Display for ProtocolSwitchedToH2 {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("upstream switched from HTTP/1.1 to HTTP/2 during fallback dial")
+    }
+}
+
+impl StdError for ProtocolSwitchedToH2 {}
+
+struct H1FallbackTicket {
+    stashed_io: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl H1FallbackTicket {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stashed_io: Mutex::new(None),
+        })
+    }
+
+    fn has_stashed(&self) -> bool {
+        self.stashed_io
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
+tokio::task_local! {
+    static H1_FALLBACK_TICKET: Arc<H1FallbackTicket>;
+    static TAKE_STASHED_H2_TICKET: Arc<H1FallbackTicket>;
+}
+
+#[derive(Clone, Debug)]
+struct PreconnectedConnector<C> {
+    inner: C,
+}
+
+impl<C> PreconnectedConnector<C> {
+    #[inline]
+    const fn new(inner: C) -> Self {
+        Self { inner }
+    }
+}
+
+impl<C> tower::Service<Uri> for PreconnectedConnector<C>
+where
+    C: tower::Service<Uri> + Clone + Send + 'static,
+    C::Response: Read + Write + Connection + Unpin + Send + 'static,
+    C::Error: Into<Box<dyn StdError + Send + Sync>>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn StdError + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        if let Ok(Some(io)) = TAKE_STASHED_H2_TICKET.try_with(|ticket| {
+            let mut guard = ticket
+                .stashed_io
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .take()
+                .and_then(|any| match any.downcast::<C::Response>() {
+                    Ok(io) => Some(*io),
+                    Err(other) => {
+                        *guard = Some(other);
+                        None
+                    }
+                })
+        }) {
+            return Box::pin(std::future::ready(Ok(io)));
+        }
+
+        let expect_h1_ticket = H1_FALLBACK_TICKET.try_with(Arc::clone).ok();
+        let mut svc = self.inner.clone();
+        Box::pin(async move {
+            std::future::poll_fn(|cx| svc.poll_ready(cx))
+                .await
+                .map_err(Into::into)?;
+            let io = svc.call(dst).await.map_err(Into::into)?;
+            if let Some(ticket) = expect_h1_ticket
+                && io.connected().is_negotiated_h2()
+            {
+                let mut guard = ticket
+                    .stashed_io
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none() {
+                    *guard = Some(Box::new(io));
+                    return Err(Box::new(ProtocolSwitchedToH2) as Box<dyn StdError + Send + Sync>);
+                }
+            }
+            Ok(io)
+        })
+    }
+}
+
+trait ManagedHyperTransport: Debug + Send + Sync + 'static {
+    fn send_ordinary<'a>(
+        &'a self,
+        req: HyperRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<hyper::Response<Incoming>, Error>> + Send + 'a>>;
+}
+
+struct ManagedHyperClient<C> {
+    inner: HyperUtilClient<PreconnectedConnector<C>, ReqBody>,
+    cleartext_is_http1: bool,
+}
+
+impl<C> Debug for ManagedHyperClient<C> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedHyperClient")
+            .field("cleartext_is_http1", &self.cleartext_is_http1)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C> ManagedHyperTransport for ManagedHyperClient<C>
+where
+    C: tower::Service<Uri> + Clone + Send + Sync + 'static,
+    C::Response: Read + Write + Connection + Unpin + Send + 'static,
+    C::Error: Into<Box<dyn StdError + Send + Sync>>,
+    C::Future: Send + 'static,
+{
+    fn send_ordinary<'a>(
+        &'a self,
+        mut proxied_request: HyperRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<hyper::Response<Incoming>, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let is_known_http1 = self.cleartext_is_http1
+                && proxied_request
+                    .uri()
+                    .scheme_str()
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"));
+
+            if proxied_request.version() >= Version::HTTP_2 {
+                crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
+                return self
+                    .inner
+                    .request(proxied_request)
+                    .await
+                    .map_err(Error::other);
+            }
+            if is_known_http1 || !crate::has_http1_only_framing(proxied_request.headers()) {
+                return self
+                    .inner
+                    .request(proxied_request)
+                    .await
+                    .map_err(Error::other);
+            }
+
+            let (mut parts, orig_body) = proxied_request.into_parts();
+            let fallback_parts = parts.clone();
+
+            crate::strip_http1_framing_for_h2(&mut parts.headers);
+            parts.version = Version::HTTP_2;
+            let slot = crate::ProbeBodySlot::new(orig_body);
+            let probe_req = HyperRequest::from_parts(parts, slot.make_probe_req_body());
+
+            match self.inner.request(probe_req).await {
+                Ok(res) => Ok(res),
+                Err(err) if crate::is_hyper_unsupported_version_error(&err) => {
+                    let Some(restored_body) = slot.take_untouched() else {
+                        return Err(Error::other(err));
+                    };
+                    // Attempt HTTP/1.1 fallback. If the probed HTTP/1.1 socket remained in the
+                    // idle pool, `hyper-util` reuses it without invoking the connector. If idle
+                    // pooling was disabled (`pool_max_idle_per_host(0)`) or the socket closed and
+                    // a fresh dial unexpectedly negotiates HTTP/2, `PreconnectedConnector` stashes
+                    // that exact dialed HTTP/2 stream into `ticket` before `hyper` touches the
+                    // body so we can strip HTTP/1.1 connection framing and send over that exact
+                    // stream without a third dial.
+                    let ticket = H1FallbackTicket::new();
+                    let h1_slot = crate::ProbeBodySlot::new(restored_body);
+                    let h1_req =
+                        HyperRequest::from_parts(fallback_parts.clone(), h1_slot.make_probe_req_body());
+                    match H1_FALLBACK_TICKET
+                        .scope(Arc::clone(&ticket), self.inner.request(h1_req))
+                        .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(h1_err) if ticket.has_stashed() => {
+                            let Some(h2_body) = h1_slot.take_untouched() else {
+                                return Err(Error::other(h1_err));
+                            };
+                            let mut h2_parts = fallback_parts;
+                            crate::strip_http1_framing_for_h2(&mut h2_parts.headers);
+                            h2_parts.version = Version::HTTP_2;
+                            let h2_req = HyperRequest::from_parts(h2_parts, h2_body);
+                            TAKE_STASHED_H2_TICKET
+                                .scope(ticket, self.inner.request(h2_req))
+                                .await
+                                .map_err(Error::other)
+                        }
+                        Err(h1_err) => Err(Error::other(h1_err)),
+                    }
+                }
+                Err(err) => Err(Error::other(err)),
+            }
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 enum UpgradeClient<C> {
@@ -30,17 +251,24 @@ impl<C> UpgradeClient<C> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum HyperBackend<C> {
+    Managed(Arc<dyn ManagedHyperTransport>),
+    External(Arc<HyperUtilClient<C, ReqBody>>),
+}
+
 /// A [`Client`] implementation based on [`hyper_util::client::legacy::Client`].
 ///
 /// This client provides proxy capabilities using the Hyper HTTP client library.
 /// It's lightweight and tightly integrated with the Tokio runtime.
 ///
-/// With only `hyper-client` enabled, use [`Self::new`] with a custom connector.
+/// With only `hyper-client` enabled, use [`Self::from_connector`],
+/// [`Self::from_connector_with_builder`], or [`Self::new`] with a custom connector.
 /// The default HTTPS connector requires `ring`, `aws-lc-rs`, or a process-level
 /// rustls crypto provider installed by the application.
 #[derive(Clone, Debug)]
 pub struct HyperClient<C> {
-    inner: HyperUtilClient<C, ReqBody>,
+    backend: HyperBackend<C>,
     // Keep Upgrade requests out of the pool that can negotiate HTTP/2.
     upgrades: Option<UpgradeClient<C>>,
 }
@@ -90,9 +318,9 @@ fn build_default_https_connector_with<T>(
     }
 }
 
-fn try_default_client(
+fn try_default_https_connector(
     http1_only: bool,
-) -> Result<HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody>, Error> {
+) -> Result<HttpsConnector<HttpConnector>, Error> {
     let builder = build_default_https_connector_with(
         || {
             Ok(HttpsConnectorBuilder::new()
@@ -107,17 +335,27 @@ fn try_default_client(
         },
     )
     .map_err(Error::Io)?;
-    let https = if http1_only {
+    Ok(if http1_only {
         builder.enable_http1().build()
     } else {
         builder.enable_all_versions().build()
-    };
-    Ok(HyperUtilClient::builder(TokioExecutor::new()).build(https))
+    })
 }
 
-fn default_client(http1_only: bool) -> HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody> {
-    try_default_client(http1_only)
-        .expect("failed to build the default https connector for proxy hyper client")
+fn try_default_managed_transport() -> Result<Arc<dyn ManagedHyperTransport>, Error> {
+    let https = try_default_https_connector(false)?;
+    let connector = PreconnectedConnector::new(https);
+    let inner = HyperUtilClient::builder(TokioExecutor::new()).build(connector);
+    Ok(Arc::new(ManagedHyperClient {
+        inner,
+        cleartext_is_http1: true,
+    }))
+}
+
+fn try_default_upgrade_client() -> Result<HyperUtilClient<HttpsConnector<HttpConnector>, ReqBody>, Error>
+{
+    let https = try_default_https_connector(true)?;
+    Ok(HyperUtilClient::builder(TokioExecutor::new()).build(https))
 }
 
 impl HyperClient<HttpsConnector<HttpConnector>> {
@@ -125,8 +363,8 @@ impl HyperClient<HttpsConnector<HttpConnector>> {
     /// when TLS root certificates or a `rustls` [`CryptoProvider`] cannot be initialized.
     pub fn try_default() -> Result<Self, Error> {
         Ok(Self {
-            inner: try_default_client(false)?,
-            upgrades: Some(UpgradeClient::Eager(Arc::new(try_default_client(true)?))),
+            backend: HyperBackend::Managed(try_default_managed_transport()?),
+            upgrades: Some(UpgradeClient::Eager(Arc::new(try_default_upgrade_client()?))),
         })
     }
 }
@@ -134,9 +372,13 @@ impl HyperClient<HttpsConnector<HttpConnector>> {
 impl Default for HyperClient<HttpsConnector<HttpConnector>> {
     fn default() -> Self {
         Self {
-            inner: default_client(false),
+            backend: HyperBackend::Managed(
+                try_default_managed_transport()
+                    .expect("failed to build the default https connector for proxy hyper client"),
+            ),
             upgrades: Some(UpgradeClient::Lazy(Arc::new(LazyLock::new(|| {
-                default_client(true)
+                try_default_upgrade_client()
+                    .expect("failed to build the default https connector for proxy hyper client")
             })))),
         }
     }
@@ -165,13 +407,52 @@ where
 }
 
 impl<C> HyperClient<C> {
-    /// Use a custom client for all requests. Its connector must support HTTP/1.1
-    /// without negotiating HTTP/2 when proxying Upgrade requests, or attach a
+    /// Use a pre-built [`HyperUtilClient`] for all requests. Its connector must support
+    /// HTTP/1.1 without negotiating HTTP/2 when proxying Upgrade requests, or attach a
     /// dedicated HTTP/1.1 upgrade client via [`Self::with_upgrade_client`].
+    ///
+    /// When forwarding HTTP/1.1-specific trailer framing (`TE: trailers` or chunked `GET`
+    /// trailers) over custom connectors that disable idle pooling (`pool_max_idle_per_host(0)`)
+    /// while switching ALPN protocols across consecutive dials, prefer [`Self::from_connector`]
+    /// or [`Self::from_connector_with_builder`] so framing binds directly to the dialed socket.
     #[must_use]
     pub fn new(inner: HyperUtilClient<C, ReqBody>) -> Self {
         Self {
-            inner,
+            backend: HyperBackend::External(Arc::new(inner)),
+            upgrades: None,
+        }
+    }
+
+    /// Construct a [`HyperClient`] directly from a connector, binding HTTP/1.1 vs HTTP/2
+    /// framing headers atomically to each dialed transport even when connection pooling is
+    /// disabled or upstreams switch ALPN protocols across reconnects.
+    #[must_use]
+    pub fn from_connector(connector: C) -> Self
+    where
+        C: tower::Service<Uri> + Clone + Send + Sync + 'static,
+        C::Response: Read + Write + Connection + Unpin + Send + 'static,
+        C::Error: Into<Box<dyn StdError + Send + Sync>>,
+        C::Future: Send + 'static,
+    {
+        Self::from_connector_with_builder(connector, &HyperUtilClient::builder(TokioExecutor::new()))
+    }
+
+    /// Construct a [`HyperClient`] from a connector and a custom [`HyperUtilBuilder`],
+    /// binding HTTP/1.1 vs HTTP/2 framing headers atomically to each dialed transport.
+    #[must_use]
+    pub fn from_connector_with_builder(connector: C, builder: &HyperUtilBuilder) -> Self
+    where
+        C: tower::Service<Uri> + Clone + Send + Sync + 'static,
+        C::Response: Read + Write + Connection + Unpin + Send + 'static,
+        C::Error: Into<Box<dyn StdError + Send + Sync>>,
+        C::Future: Send + 'static,
+    {
+        let inner = builder.build(PreconnectedConnector::new(connector));
+        Self {
+            backend: HyperBackend::Managed(Arc::new(ManagedHyperClient {
+                inner,
+                cleartext_is_http1: false,
+            })),
             upgrades: None,
         }
     }
@@ -193,7 +474,7 @@ where
 
     async fn execute(
         &self,
-        proxied_request: HyperRequest,
+        mut proxied_request: HyperRequest,
         request_upgraded: Option<OnUpgrade>,
     ) -> Result<HyperResponse, Self::Error> {
         if let Some(response) = crate::reject_connection_bound_auth(proxied_request.headers()) {
@@ -205,14 +486,60 @@ where
             .get::<salvo_core::conn::ConnCtrl>()
             .cloned();
 
-        let client = match (&self.upgrades, &request_upgrade_type) {
-            (Some(client), Some(_)) => client.get(),
-            _ => &self.inner,
+        let mut response = if request_upgrade_type.is_some() {
+            match (&self.upgrades, &self.backend) {
+                (Some(client), _) => client
+                    .get()
+                    .request(proxied_request)
+                    .await
+                    .map_err(Error::other)?,
+                (None, HyperBackend::External(inner)) => inner
+                    .request(proxied_request)
+                    .await
+                    .map_err(Error::other)?,
+                (None, HyperBackend::Managed(managed)) => {
+                    managed.send_ordinary(proxied_request).await?
+                }
+            }
+        } else {
+            match &self.backend {
+                HyperBackend::Managed(managed) => managed.send_ordinary(proxied_request).await?,
+                HyperBackend::External(inner) => {
+                    if proxied_request.version() >= Version::HTTP_2 {
+                        crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
+                        inner
+                            .request(proxied_request)
+                            .await
+                            .map_err(Error::other)?
+                    } else if !crate::has_http1_only_framing(proxied_request.headers()) {
+                        inner
+                            .request(proxied_request)
+                            .await
+                            .map_err(Error::other)?
+                    } else {
+                        let (mut parts, orig_body) = proxied_request.into_parts();
+                        let fallback_parts = parts.clone();
+
+                        crate::strip_http1_framing_for_h2(&mut parts.headers);
+                        parts.version = Version::HTTP_2;
+                        let slot = crate::ProbeBodySlot::new(orig_body);
+                        let probe_req = HyperRequest::from_parts(parts, slot.make_probe_req_body());
+
+                        match inner.request(probe_req).await {
+                            Ok(res) => res,
+                            Err(err) if crate::is_hyper_unsupported_version_error(&err) => {
+                                let Some(restored_body) = slot.take_untouched() else {
+                                    return Err(Error::other(err));
+                                };
+                                let h1_req = HyperRequest::from_parts(fallback_parts, restored_body);
+                                inner.request(h1_req).await.map_err(Error::other)?
+                            }
+                            Err(err) => return Err(Error::other(err)),
+                        }
+                    }
+                }
+            }
         };
-        let mut response = client
-            .request(proxied_request)
-            .await
-            .map_err(Error::other)?;
 
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let response_upgrade_type = crate::get_upgrade_type(response.headers());

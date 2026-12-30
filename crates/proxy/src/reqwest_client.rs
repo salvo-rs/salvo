@@ -1,14 +1,67 @@
-use std::sync::{Arc, LazyLock};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
-use futures_util::TryStreamExt;
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::upgrade::OnUpgrade;
 use reqwest::Client as InnerClient;
 use salvo_core::Error;
-use salvo_core::http::{ResBody, StatusCode};
+use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
 use tokio::io::copy_bidirectional;
 
 use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
+
+/// Adapter making a `Send` + `!Sync` [`Body`] `Sync` via an uncontended [`Mutex`],
+/// preserving both data and trailer frames as well as `size_hint` / `is_end_stream`
+/// across [`reqwest::Body::wrap`] and [`ResBody::Boxed`].
+struct SyncHttpBody<B>(Mutex<B>);
+
+impl<B> SyncHttpBody<B> {
+    #[inline]
+    fn new(inner: B) -> Self {
+        Self(Mutex::new(inner))
+    }
+}
+
+impl<B> Body for SyncHttpBody<B>
+where
+    B: Body<Data = Bytes> + Send + Unpin,
+    B::Error: Into<BoxedError>,
+{
+    type Data = Bytes;
+    type Error = BoxedError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let mut guard = self
+            .get_mut()
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Pin::new(&mut *guard)
+            .poll_frame(cx)
+            .map_err(Into::into)
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .size_hint()
+    }
+}
 
 /// A [`Client`] implementation based on [`reqwest::Client`].
 ///
@@ -19,6 +72,7 @@ use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, Upstreams};
 pub struct ReqwestClient {
     inner: InnerClient,
     upgrades: Option<Arc<LazyLock<InnerClient>>>,
+    cleartext_is_http1: bool,
 }
 
 impl<U> Proxy<U, ReqwestClient>
@@ -76,6 +130,7 @@ impl Default for ReqwestClient {
         Self {
             inner: default_client(false),
             upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
+            cleartext_is_http1: true,
         }
     }
 }
@@ -90,6 +145,7 @@ impl ReqwestClient {
         Self {
             inner,
             upgrades: None,
+            cleartext_is_http1: false,
         }
     }
 }
@@ -99,7 +155,7 @@ impl Client for ReqwestClient {
 
     async fn execute(
         &self,
-        proxied_request: HyperRequest,
+        mut proxied_request: HyperRequest,
         request_upgraded: Option<OnUpgrade>,
     ) -> Result<HyperResponse, Self::Error> {
         if let Some(response) = crate::reject_connection_bound_auth(proxied_request.headers()) {
@@ -111,23 +167,76 @@ impl Client for ReqwestClient {
             .get::<salvo_core::conn::ConnCtrl>()
             .cloned();
 
-        let proxied_request = proxied_request.map(|body| {
-            // Forward only data frames; drop non-data frames (e.g. trailers, which
-            // reqwest cannot send anyway) instead of turning them into empty bytes,
-            // and propagate stream errors so a failed/aborted upstream body surfaces
-            // as an error rather than being silently truncated into a "successful" body.
-            reqwest::Body::wrap_stream(
-                body.try_filter_map(|frame| std::future::ready(Ok(frame.into_data().ok()))),
-            )
-        });
-        let client = match (&self.upgrades, &request_upgrade_type) {
-            (Some(client), Some(_)) => LazyLock::force(client),
-            _ => &self.inner,
+        let map_to_reqwest = |req: HyperRequest| -> Result<reqwest::Request, Error> {
+            req.map(|body| match body {
+                ReqBody::None => reqwest::Body::default(),
+                ReqBody::Once(bytes) => reqwest::Body::from(bytes),
+                // `Proxy` already wraps streaming request bodies in `SanitizeTrailersBody`,
+                // which strips trailer frames by default and sanitizes them when
+                // `Proxy::forward_trailers(true)` is enabled. `reqwest::Body::wrap`
+                // preserves both data and trailer frames as well as `Body::size_hint`.
+                other => reqwest::Body::wrap(SyncHttpBody::new(other)),
+            })
+            .try_into()
+            .map_err(Error::other)
         };
-        let mut response = client
-            .execute(proxied_request.try_into().map_err(Error::other)?)
-            .await
-            .map_err(Error::other)?;
+
+        let is_known_http1 = self.cleartext_is_http1
+            && proxied_request
+                .uri()
+                .scheme_str()
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"));
+
+        let mut response = if request_upgrade_type.is_some() {
+            let client = match &self.upgrades {
+                Some(client) => LazyLock::force(client),
+                None => &self.inner,
+            };
+            client
+                .execute(map_to_reqwest(proxied_request)?)
+                .await
+                .map_err(Error::other)?
+        } else if proxied_request.version() >= Version::HTTP_2 {
+            crate::strip_http1_framing_for_h2(proxied_request.headers_mut());
+            self.inner
+                .execute(map_to_reqwest(proxied_request)?)
+                .await
+                .map_err(Error::other)?
+        } else if is_known_http1 || !crate::has_http1_only_framing(proxied_request.headers()) {
+            self.inner
+                .execute(map_to_reqwest(proxied_request)?)
+                .await
+                .map_err(Error::other)?
+        } else {
+            // Check the live connection's negotiated protocol dynamically without
+            // relying on a cached per-origin protocol that could become stale across
+            // reconnects, rolling upgrades, or load-balanced backends.
+            let (mut parts, orig_body) = proxied_request.into_parts();
+            let fallback_parts = parts.clone();
+
+            crate::strip_http1_framing_for_h2(&mut parts.headers);
+            parts.version = Version::HTTP_2;
+            let slot = crate::ProbeBodySlot::new(orig_body);
+            let probe_req: reqwest::Request =
+                hyper::Request::from_parts(parts, slot.make_probe_reqwest_body())
+                    .try_into()
+                    .map_err(Error::other)?;
+
+            match self.inner.execute(probe_req).await {
+                Ok(res) => res,
+                Err(err) if crate::is_hyper_unsupported_version_error(&err) => {
+                    let Some(restored_body) = slot.take_untouched() else {
+                        return Err(Error::other(err));
+                    };
+                    let h1_req = HyperRequest::from_parts(fallback_parts, restored_body);
+                    self.inner
+                        .execute(map_to_reqwest(h1_req)?)
+                        .await
+                        .map_err(Error::other)?
+                }
+                Err(err) => return Err(Error::other(err)),
+            }
+        };
 
         let status = response.status();
         let version = response.version();
@@ -174,9 +283,21 @@ impl Client for ReqwestClient {
             }
             hyper_response.body(ResBody::None).map_err(Error::other)?
         } else {
-            hyper_response
-                .body(ResBody::stream(response.bytes_stream()))
-                .map_err(Error::other)?
+            let response_body = reqwest::Body::from(response);
+            let is_fixed_http1 =
+                version <= Version::HTTP_11 && Body::size_hint(&response_body).exact().is_some();
+            let res_body = if Body::is_end_stream(&response_body) {
+                ResBody::None
+            } else {
+                ResBody::Boxed(Box::pin(SyncHttpBody::new(response_body)))
+            };
+            let mut built = hyper_response.body(res_body).map_err(Error::other)?;
+            if is_fixed_http1 {
+                built
+                    .extensions_mut()
+                    .insert(crate::FixedLengthHttp1Response);
+            }
+            built
         };
         *hyper_response.headers_mut() = res_headers;
         Ok(hyper_response)

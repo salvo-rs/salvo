@@ -337,7 +337,7 @@ impl Body for PooledResponseBody {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(frame))) => {
-                if self.inner.is_end_stream() {
+                if frame.is_trailers() || self.inner.is_end_stream() {
                     self.return_to_pool();
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -482,10 +482,15 @@ where
     }
 
     if allow_pool && is_response_poolable(&response) && !sender.is_closed() {
-        let (res_parts, incoming) = response.into_parts();
+        let (mut res_parts, incoming) = response.into_parts();
         if incoming.is_end_stream() {
             pool.checkin(pool_key, sender);
             return Ok(HyperResponse::from_parts(res_parts, ResBody::from(incoming)));
+        }
+        if res_parts.version <= Version::HTTP_11 && Body::size_hint(&incoming).exact().is_some() {
+            res_parts
+                .extensions
+                .insert(crate::FixedLengthHttp1Response);
         }
         let wrapped = PooledResponseBody::new(incoming, Arc::clone(pool), pool_key, sender);
         return Ok(HyperResponse::from_parts(
@@ -1338,5 +1343,106 @@ mod tests {
         assert_eq!(srv_accepted.load(Ordering::SeqCst), 1);
         other_task.abort();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pool_returns_keep_alive_connection_after_chunked_response_with_trailers() {
+        for forward_trailers in [false, true] {
+            let connects = Arc::new(AtomicUsize::new(0));
+            let connects_clone = Arc::clone(&connects);
+
+            let connector = move |_path: PathBuf| {
+                let count = connects_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let (client_io, server_io) = duplex(16 * 1024);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |_req: hyper::Request<Incoming>| async move {
+                            let (mut tx, body) = ResBody::channel();
+                            tokio::spawn(async move {
+                                tx.send_data(Bytes::from(format!("chunk-conn-{count}")))
+                                    .await
+                                    .unwrap();
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("x-checksum", "ok".parse().unwrap());
+                                trailers.insert("set-cookie", "evil=1".parse().unwrap());
+                                tx.send_trailers(trailers).await.unwrap();
+                            });
+                            Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .header("trailer", "x-checksum, set-cookie")
+                                    .body(body)
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(server_io), svc)
+                            .await;
+                    });
+                    Ok::<DuplexStream, Error>(client_io)
+                }
+            };
+
+            let pool = Arc::new(UnixConnPool::new(4, Duration::from_secs(30)));
+            let socket_path = PathBuf::from("/var/run/trailer-pool.sock");
+            let pool_key = normalize_socket_key(&socket_path);
+
+            for expected_body in ["chunk-conn-1", "chunk-conn-1"] {
+                let req = hyper::Request::builder()
+                    .method(Method::GET)
+                    .uri("http://unix/")
+                    .header("te", "trailers")
+                    .body(ReqBody::None)
+                    .unwrap();
+                let res = execute_pooled_with(
+                    &pool,
+                    req,
+                    None,
+                    socket_path.clone(),
+                    "/stream".to_owned(),
+                    &connector,
+                )
+                .await
+                .unwrap();
+
+                let mut body = crate::wrap_res_body_for_trailers(
+                    res.into_body(),
+                    forward_trailers,
+                    Vec::new(),
+                );
+                let mut data = Vec::new();
+                let mut saw_trailers = None;
+                while let Some(frame) =
+                    std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                {
+                    let frame = frame.unwrap();
+                    if frame.is_trailers() {
+                        saw_trailers = frame.into_trailers().ok();
+                        // Mimic hyper's HTTP/1.1 dispatcher dropping the body immediately
+                        // after receiving the final trailer frame without polling for `None`.
+                        break;
+                    }
+                    if let Ok(chunk) = frame.into_data() {
+                        data.extend_from_slice(&chunk);
+                    }
+                }
+                drop(body);
+
+                assert_eq!(std::str::from_utf8(&data).unwrap(), expected_body);
+                if forward_trailers {
+                    let trailers = saw_trailers.expect("expected sanitized trailers");
+                    assert_eq!(trailers.get("x-checksum").unwrap(), "ok");
+                    assert!(!trailers.contains_key("set-cookie"));
+                } else {
+                    assert!(saw_trailers.is_none(), "trailers must be stripped");
+                }
+                assert_eq!(
+                    pool.idle_count(&pool_key),
+                    1,
+                    "connection must return to idle pool (forward_trailers={forward_trailers})"
+                );
+            }
+            assert_eq!(connects.load(Ordering::SeqCst), 1);
+        }
     }
 }
