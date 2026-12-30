@@ -20,6 +20,11 @@ pub use builder::Builder;
 mod listener;
 pub use listener::{QuinnAcceptor, QuinnListener};
 
+#[inline]
+pub(crate) fn h3_code_to_varint(code: salvo_http3::error::Code) -> quinn::VarInt {
+    quinn::VarInt::from_u64(code.value()).unwrap_or_default()
+}
+
 /// HTTP/3 connection.
 ///
 /// Its QUIC handshake may still be in progress; [`Builder::serve_connection`] waits for it.

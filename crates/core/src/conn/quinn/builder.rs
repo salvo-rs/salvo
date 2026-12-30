@@ -6,6 +6,7 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::poll_fn;
@@ -39,10 +40,18 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum HandshakeTimeoutOverride {
+    #[default]
+    InheritFuse,
+    Explicit(Option<Duration>),
+}
+
 /// Builder used to serve HTTP/3 connections.
 pub struct Builder {
     inner: salvo_http3::server::Builder,
     pub(crate) auto_alt_svc_header: bool,
+    web_transport_handshake_timeout: HandshakeTimeoutOverride,
 }
 
 impl Debug for Builder {
@@ -83,6 +92,7 @@ impl Builder {
         Self {
             inner: builder,
             auto_alt_svc_header: true,
+            web_transport_handshake_timeout: HandshakeTimeoutOverride::InheritFuse,
         }
     }
 }
@@ -105,6 +115,33 @@ impl Builder {
         self
     }
 
+    /// Configure the maximum time a WebTransport `CONNECT` handler will wait for the peer's
+    /// HTTP/3 `SETTINGS` frame while establishing a session.
+    ///
+    /// Pass `None` to disable this deadline. When left unset on [`Builder`], connections inherit
+    /// [`FuseConfig::web_transport_handshake_timeout`](crate::fuse::FuseConfig::web_transport_handshake_timeout)
+    /// (10 seconds by default, or `None` when fuse protection is disabled). Setting a value here
+    /// overrides the connection's [`FuseConfig`](crate::fuse::FuseConfig).
+    pub fn web_transport_handshake_timeout(
+        &mut self,
+        timeout: impl Into<Option<Duration>>,
+    ) -> &mut Self {
+        self.web_transport_handshake_timeout = HandshakeTimeoutOverride::Explicit(timeout.into());
+        self
+    }
+
+    fn effective_web_transport_handshake_timeout(
+        &self,
+        fuse_config: Option<crate::fuse::FuseConfig>,
+    ) -> Option<Duration> {
+        match self.web_transport_handshake_timeout {
+            HandshakeTimeoutOverride::Explicit(timeout) => timeout,
+            HandshakeTimeoutOverride::InheritFuse => {
+                fuse_config.and_then(|config| config.web_transport_handshake_timeout)
+            }
+        }
+    }
+
     /// Serve an HTTP/3 connection.
     pub async fn serve_connection(
         &self,
@@ -112,6 +149,8 @@ impl Builder {
         hyper_handler: crate::service::HyperHandler,
         graceful_stop_token: Option<CancellationToken>,
     ) -> IoResult<()> {
+        let web_transport_handshake_timeout =
+            self.effective_web_transport_handshake_timeout(hyper_handler.fuse_config);
         let conn_ctrl = hyper_handler.conn_ctrl.clone();
         let crate::conn::quinn::QuinnConnection {
             inner,
@@ -307,7 +346,12 @@ impl Builder {
                             // The session owns the HTTP/3 connection until its handler
                             // returns. Signal it without dropping its in-flight work.
                             let session = process_web_transport(
-                                conn, request, stream, hyper_handler, raw_conn.clone(),
+                                conn,
+                                request,
+                                stream,
+                                hyper_handler,
+                                raw_conn.clone(),
+                                web_transport_handshake_timeout,
                             );
                             tokio::pin!(session);
                             let processed = loop {
@@ -376,12 +420,42 @@ impl Builder {
     }
 }
 
+struct RawConnGuard {
+    raw_conn: Option<crate::proto::quinn::Connection>,
+}
+
+impl RawConnGuard {
+    fn new(raw_conn: crate::proto::quinn::Connection) -> Self {
+        Self {
+            raw_conn: Some(raw_conn),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.raw_conn = None;
+    }
+}
+
+impl Drop for RawConnGuard {
+    fn drop(&mut self) {
+        if let Some(raw_conn) = self.raw_conn.take()
+            && raw_conn.close_reason().is_none()
+        {
+            raw_conn.close(
+                super::h3_code_to_varint(Code::H3_REQUEST_CANCELLED),
+                b"WebTransport session cancelled",
+            );
+        }
+    }
+}
+
 async fn process_web_transport(
     conn: salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>,
     request: hyper::Request<()>,
     mut stream: RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
     hyper_handler: crate::service::HyperHandler,
     raw_conn: crate::proto::quinn::Connection,
+    handshake_timeout: Option<Duration>,
 ) -> IoResult<Option<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>> {
     if !valid_webtransport_target(request.uri()) {
         let code = salvo_http3::error::Code::H3_MESSAGE_ERROR;
@@ -397,10 +471,18 @@ async fn process_web_transport(
         .insert(Arc::new(PendingWebTransport {
             conn: Mutex::new(conn),
             stream,
+            raw_conn: raw_conn.clone(),
+            handshake_timeout,
         }));
-    request.extensions_mut().insert(raw_conn);
+    request.extensions_mut().insert(raw_conn.clone());
 
-    let mut response = hyper::service::Service::call(&hyper_handler, request)
+    let response_fut = hyper::service::Service::call(&hyper_handler, request);
+    tokio::pin!(response_fut);
+    // Declare `close_guard` *after* `response_fut` so if this future is dropped mid-request
+    // (e.g. forceful server stop), `close_guard` drops before `h3::server::Connection::drop`.
+    let mut close_guard = RawConnGuard::new(raw_conn);
+
+    let mut response = response_fut
         .await
         .map_err(|e| IoError::other(format!("failed to call hyper service : {e}")))?;
 
@@ -415,15 +497,21 @@ async fn process_web_transport(
         let conn = server_conn
             .into_inner()
             .map_err(|e| IoError::other(format!("failed to get conn : {e}")))?;
+        close_guard.disarm();
         return Ok(Some(conn));
     }
 
-    let Some(PendingWebTransport { conn, mut stream }) =
-        take_unique_arc_extension::<PendingWebTransport>(
-            response.extensions_mut(),
-            "WebTransport upgrade",
-        )?
+    let Some(PendingWebTransport {
+        conn, mut stream, ..
+    }) = take_unique_arc_extension::<PendingWebTransport>(
+        response.extensions_mut(),
+        "WebTransport upgrade",
+    )?
     else {
+        // `PendingWebTransport` was consumed by `Request::web_transport_mut()`, so `conn`
+        // was moved into `WebTransportSession::accept` and dropped without producing an
+        // established session. `close_guard` closes `raw_conn` unless a more specific
+        // close code (such as `H3_SETTINGS_ERROR` on handshake timeout) was already sent.
         return Ok(None);
     };
     let conn = conn
@@ -440,6 +528,7 @@ async fn process_web_transport(
         }
     }
 
+    close_guard.disarm();
     Ok(Some(conn))
 }
 
@@ -982,5 +1071,38 @@ mod tests {
             .expect_err("shared Arc should not be silently discarded");
 
         assert_eq!(error.to_string(), "test value is still shared");
+    }
+
+    #[test]
+    fn web_transport_handshake_timeout_inherits_fuse_unless_explicitly_overridden() {
+        use crate::fuse::FuseConfig;
+
+        let builder = Builder::new();
+        assert_eq!(
+            builder.effective_web_transport_handshake_timeout(Some(FuseConfig::default())),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            builder.effective_web_transport_handshake_timeout(Some(FuseConfig::disabled())),
+            None
+        );
+        assert_eq!(builder.effective_web_transport_handshake_timeout(None), None);
+
+        let mut custom = Builder::new();
+        custom.web_transport_handshake_timeout(Duration::from_millis(200));
+        assert_eq!(
+            custom.effective_web_transport_handshake_timeout(Some(FuseConfig::default())),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(
+            custom.effective_web_transport_handshake_timeout(None),
+            Some(Duration::from_millis(200))
+        );
+
+        custom.web_transport_handshake_timeout(None);
+        assert_eq!(
+            custom.effective_web_transport_handshake_timeout(Some(FuseConfig::default())),
+            None
+        );
     }
 }

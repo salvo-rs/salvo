@@ -42,6 +42,42 @@ pub(crate) struct PendingWebTransport {
         std::sync::Mutex<salvo_http3::server::Connection<salvo_http3::quinn::Connection, Bytes>>,
     pub(crate) stream:
         salvo_http3::server::RequestStream<salvo_http3::quinn::BidiStream<Bytes>, Bytes>,
+    pub(crate) raw_conn: crate::proto::quinn::Connection,
+    pub(crate) handshake_timeout: Option<std::time::Duration>,
+}
+
+#[cfg(feature = "quinn")]
+struct AcceptCancelGuard {
+    raw_conn: Option<crate::proto::quinn::Connection>,
+}
+
+#[cfg(feature = "quinn")]
+impl AcceptCancelGuard {
+    fn new(raw_conn: crate::proto::quinn::Connection) -> Self {
+        Self {
+            raw_conn: Some(raw_conn),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.raw_conn = None;
+    }
+}
+
+#[cfg(feature = "quinn")]
+impl Drop for AcceptCancelGuard {
+    fn drop(&mut self) {
+        if let Some(raw_conn) = self.raw_conn.take()
+            && raw_conn.close_reason().is_none()
+        {
+            raw_conn.close(
+                crate::conn::quinn::h3_code_to_varint(
+                    salvo_http3::error::Code::H3_REQUEST_CANCELLED,
+                ),
+                b"WebTransport session cancelled",
+            );
+        }
+    }
 }
 
 #[cfg(feature = "matched-path")]
@@ -1221,6 +1257,10 @@ impl Request {
         }
 
         /// Try to get a WebTransport session from the request.
+        ///
+        /// Enforces the connection's WebTransport handshake timeout while waiting for the
+        /// peer's HTTP/3 `SETTINGS` frame. Once the session is accepted, the establishment
+        /// deadline is cleared and does not restrict the lifetime of the session.
         pub async fn web_transport_mut(&mut self) -> Result<&mut crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>, crate::Error> {
             type Session = crate::proto::WebTransportSession<salvo_http3::quinn::Connection, Bytes>;
 
@@ -1238,9 +1278,97 @@ impl Request {
                     self.extensions.insert(pending);
                     crate::Error::Other("WebTransport upgrade is still shared".into())
                 })?;
-                let conn = pending.conn.into_inner()
+                let PendingWebTransport {
+                    conn,
+                    stream,
+                    raw_conn,
+                    handshake_timeout,
+                } = pending;
+                let conn = conn.into_inner()
                     .map_err(|_| crate::Error::Other("invalid WebTransport connection".into()))?;
-                let session = Session::accept(upgrade, pending.stream, conn).await?;
+                let conn_ctrl = self.conn_ctrl.clone();
+                // Pin `accept` outside `tokio::select!` and declare `accept_guard` *after* it so
+                // our explicit close code (`H3_SETTINGS_ERROR` on timeout, `H3_REQUEST_CANCELLED`
+                // on cancellation) runs before `h3::server::Connection::drop` sends `H3_NO_ERROR`.
+                let accept = Session::accept(upgrade, stream, conn);
+                tokio::pin!(accept);
+                let mut accept_guard = AcceptCancelGuard::new(raw_conn.clone());
+                let accept_result = tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(ctrl) = &conn_ctrl {
+                            let _ = ctrl.aborted().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        accept_guard.disarm();
+                        if raw_conn.close_reason().is_none() {
+                            raw_conn.close(0u32.into(), b"aborted by handler");
+                        }
+                        return Err(crate::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "WebTransport connection aborted",
+                        )));
+                    }
+                    result = &mut accept => result,
+                    _ = async {
+                        match handshake_timeout {
+                            Some(timeout) => tokio::time::sleep(timeout).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        accept_guard.disarm();
+                        if raw_conn.close_reason().is_none() {
+                            raw_conn.close(
+                                crate::conn::quinn::h3_code_to_varint(
+                                    salvo_http3::error::Code::H3_SETTINGS_ERROR,
+                                ),
+                                b"WebTransport SETTINGS timed out",
+                            );
+                        }
+                        return Err(crate::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "WebTransport session establishment timed out",
+                        )));
+                    }
+                };
+                accept_guard.disarm();
+                let session = match accept_result {
+                    Ok(session) => session,
+                    Err(err) => {
+                        if raw_conn.close_reason().is_none() {
+                            #[allow(clippy::unneeded_struct_pattern)]
+                            match &err {
+                                salvo_http3::error::StreamError::ConnectionError(
+                                    salvo_http3::error::ConnectionError::Local {
+                                        error:
+                                            salvo_http3::error::LocalError::Application {
+                                                code,
+                                                reason,
+                                                ..
+                                            },
+                                        ..
+                                    },
+                                ) => {
+                                    raw_conn.close(
+                                        crate::conn::quinn::h3_code_to_varint(*code),
+                                        reason.as_bytes(),
+                                    );
+                                }
+                                _ => {
+                                    raw_conn.close(
+                                        crate::conn::quinn::h3_code_to_varint(
+                                            salvo_http3::error::Code::H3_REQUEST_CANCELLED,
+                                        ),
+                                        b"WebTransport session establishment failed",
+                                    );
+                                }
+                            }
+                        }
+                        return Err(err.into());
+                    }
+                };
                 self.extensions.insert(Arc::new(session));
             }
             self.extensions.get_mut::<Arc<Session>>()
