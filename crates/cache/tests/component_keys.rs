@@ -1,3 +1,6 @@
+//! Key component boundary tests for `RequestIssuer`.
+#![allow(missing_docs, clippy::unwrap_used)]
+
 use salvo_cache::{CacheIssuer, RequestIssuer};
 use salvo_core::Depot;
 use salvo_core::http::Method;

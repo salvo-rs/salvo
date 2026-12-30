@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use salvo_cache::{Cache, CacheStore, CachedEntry, MokaStore};
+#[cfg(feature = "moka-store")]
+use salvo_cache::MokaStore;
+use salvo_cache::{Cache, CacheStore, CachedEntry};
 use salvo_core::prelude::*;
 use salvo_core::test::TestClient;
 use tokio::sync::{Notify, Semaphore};
@@ -22,12 +24,14 @@ async fn outer(req: &mut Request, res: &mut Response) {
     }
 }
 
+#[cfg(feature = "moka-store")]
 #[derive(Debug)]
 struct Page {
     calls: Arc<AtomicUsize>,
     remove: bool,
 }
 
+#[cfg(feature = "moka-store")]
 #[async_trait]
 impl Handler for Page {
     async fn handle(&self, _: &mut Request, _: &mut Depot, res: &mut Response, _: &mut FlowCtrl) {
@@ -45,6 +49,7 @@ fn key(_: &mut Request, _: &Depot) -> Option<String> {
     Some("one-key".into())
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn deferred_request_ids_are_fresh_on_cache_hits() {
     use salvo_extra::request_id::RequestId;
@@ -116,6 +121,7 @@ async fn appended_headers_require_the_same_ordered_outer_values() {
     assert_eq!(store.0.saves.load(Ordering::SeqCst), 7);
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn same_value_rewrites_and_fresh_request_ids_match_uncached_responses() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -143,6 +149,7 @@ async fn same_value_rewrites_and_fresh_request_ids_match_uncached_responses() {
     }
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn newly_added_outer_header_cannot_bypass_an_inner_deletion() {
     let calls = Arc::new(AtomicUsize::new(0));

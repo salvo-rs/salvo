@@ -1,4 +1,5 @@
 //! Request bypass directives must not read, write, or join an in-flight cache entry.
+#![cfg(feature = "moka-store")]
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use std::sync::Arc;

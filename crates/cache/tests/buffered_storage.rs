@@ -1,3 +1,6 @@
+//! Buffered response body storage and observation tests.
+#![allow(missing_docs, clippy::unwrap_used)]
+
 use std::collections::VecDeque;
 
 use bytes::Bytes;
@@ -58,6 +61,7 @@ fn observed_buffered_bodies_remain_cacheable() {
     );
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn cache_populates_from_observed_body_without_stealing_or_leaking_body_permits() {
     use std::sync::Arc;

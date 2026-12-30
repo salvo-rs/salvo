@@ -21,6 +21,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [[bench]]
 name = "cache_headers"
 harness = false
+required-features = ["moka-store"]
 
 [features]
 default = ["moka-store"]
@@ -36,7 +37,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 salvo_extra = { workspace = true, features = ["request-id"] }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["async-await-macro"] }
 jiff = { workspace = true, features = ["std"] }
 stats_alloc = "0.1.10"
 salvo_core = { workspace = true, features = ["test", "cookie", "server", "server-handle"] }
@@ -48,3 +49,4 @@ workspace = true
 [[bench]]
 name = "cache_chunks"
 harness = false
+required-features = ["moka-store"]

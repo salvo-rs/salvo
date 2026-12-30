@@ -1,11 +1,16 @@
 //! Host isolation must not depend on the HTTP/1 URI-normalization feature.
 #![allow(missing_docs, clippy::unwrap_used)]
 
+#[cfg(feature = "moka-store")]
 use std::time::Duration;
 
-use salvo_cache::{Cache, CacheIssuer, MokaStore, RequestIssuer};
+#[cfg(feature = "moka-store")]
+use salvo_cache::{Cache, MokaStore};
+use salvo_cache::{CacheIssuer, RequestIssuer};
+#[cfg(feature = "moka-store")]
 use salvo_core::conn::Acceptor;
 use salvo_core::prelude::*;
+#[cfg(feature = "moka-store")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -37,6 +42,7 @@ async fn origin_form_keys_use_a_single_valid_host_or_decline_caching() {
     );
 }
 
+#[cfg(feature = "moka-store")]
 #[handler]
 async fn host_page(req: &mut Request) -> String {
     eprintln!(
@@ -46,6 +52,7 @@ async fn host_page(req: &mut Request) -> String {
     req.header::<String>("host").unwrap()
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn real_origin_form_requests_do_not_share_representations_across_hosts() {
     let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
@@ -127,6 +134,7 @@ async fn absolute_form_keys_require_a_matching_host() {
     );
 }
 
+#[cfg(feature = "moka-store")]
 #[tokio::test]
 async fn absolute_form_target_does_not_store_another_hosts_representation() {
     let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
