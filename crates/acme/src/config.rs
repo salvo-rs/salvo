@@ -202,9 +202,14 @@ impl AcmeConfigBuilder {
     ///
     /// 1. **Service account & root ACL/mode**: Prepare `path` owned by the dedicated service
     ///    account with mode `0700` under non-world-writable ancestors on Unix, or configure a
-    ///    protected inheritable DACL on Windows before startup: `icacls <dir> /inheritance:r
-    ///    /grant:r "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`.
-    /// 2. **Subdirectory inheritance**: Confirm newly created `certificates/`, `accounts/`, and
+    ///    protected inheritable DACL on Windows before startup:
+    ///
+    ///    ```text
+    ///    icacls <dir> /inheritance:r /grant:r ^
+    ///      "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+    ///    ```
+    ///
+    /// 2. **Subdirectory inheritance**: Confirm newly created `certificates/`, `acme/`, and
     ///    `locks/` subdirectories carry `0700` on Unix or inherit the `(OI)(CI)` DACL on Windows
     ///    without `BUILTIN\Users`, `Authenticated Users`, or `Everyone`.
     /// 3. **Temporary staging files**: Atomic writes stage data in sibling `.certon-write-*.tmp`

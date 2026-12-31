@@ -351,11 +351,16 @@ impl<T> AcmeListenerBuilder<T> {
     ///
     /// 1. **Service account & root ACL/mode**: On Unix, create `path` owned by the service account
     ///    with mode `0700` beneath non-world-writable ancestors. On Windows, configure a protected
-    ///    inheritable DACL before startup: `icacls <dir> /inheritance:r /grant:r
-    ///    "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`.
-    /// 2. **Subdirectory inheritance**: Verify newly created `certificates/`, `accounts/`, and
-    ///    `locks/` subdirectories carry `0700` on Unix or inherit the `(OI)(CI)` DACL on Windows
-    ///    with `BUILTIN\Users`, `Authenticated Users`, and `Everyone` absent.
+    ///    inheritable DACL before startup:
+    ///
+    ///    ```text
+    ///    icacls <dir> /inheritance:r /grant:r ^
+    ///      "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+    ///    ```
+    ///
+    /// 2. **Subdirectory inheritance**: Verify newly created `certificates/`, `acme/`, and `locks/`
+    ///    subdirectories carry `0700` on Unix or inherit the `(OI)(CI)` DACL on Windows with
+    ///    `BUILTIN\Users`, `Authenticated Users`, and `Everyone` absent.
     /// 3. **Temporary staging files**: Atomic key writes stage `.certon-write-*.tmp` files in the
     ///    destination directory (`0600` on Unix; inherited `(OI)(CI)` DACL on Windows) prior to
     ///    rename.

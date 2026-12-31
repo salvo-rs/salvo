@@ -385,6 +385,15 @@ mod tests {
     const UNPRIV_CONNECT_PROBE_PATH_ENV: &str = "SALVO_UNIX_CONNECT_PROBE_PATH";
     const UNPRIV_CONNECT_PROBE_DROP_UID_ENV: &str = "SALVO_UNIX_CONNECT_PROBE_DROP_UID";
     const UNPRIV_CONNECT_PROBE_DROP_GID_ENV: &str = "SALVO_UNIX_CONNECT_PROBE_DROP_GID";
+    const UNPRIV_CONNECT_PROBE_ALLOW_UNMAPPED_ENV: &str =
+        "SALVO_UNIX_CONNECT_PROBE_ALLOW_UNMAPPED";
+
+    #[derive(Clone, Copy)]
+    struct UnprivilegedTarget {
+        uid: u32,
+        gid: u32,
+        explicit: bool,
+    }
 
     struct RestoreDirMode {
         path: PathBuf,
@@ -410,13 +419,29 @@ mod tests {
         let Some(sock_path) = std::env::var_os(UNPRIV_CONNECT_PROBE_PATH_ENV) else {
             return;
         };
+        let allow_unmapped =
+            std::env::var_os(UNPRIV_CONNECT_PROBE_ALLOW_UNMAPPED_ENV).is_some_and(|v| v == "1");
         if let Some(raw_gid) = std::env::var_os(UNPRIV_CONNECT_PROBE_DROP_GID_ENV) {
             let gid: u32 = raw_gid.to_string_lossy().parse().unwrap();
-            nix::unistd::setgid(Gid::from_raw(gid)).unwrap();
+            match nix::unistd::setgid(Gid::from_raw(gid)) {
+                Ok(()) => {}
+                Err(nix::errno::Errno::EINVAL) if allow_unmapped => {
+                    println!("SALVO_UNIX_PROBE_UNMAPPED_SKIPPED");
+                    return;
+                }
+                Err(err) => panic!("failed to drop GID to {gid}: {err}"),
+            }
         }
         if let Some(raw_uid) = std::env::var_os(UNPRIV_CONNECT_PROBE_DROP_UID_ENV) {
             let uid: u32 = raw_uid.to_string_lossy().parse().unwrap();
-            nix::unistd::setuid(Uid::from_raw(uid)).unwrap();
+            match nix::unistd::setuid(Uid::from_raw(uid)) {
+                Ok(()) => {}
+                Err(nix::errno::Errno::EINVAL) if allow_unmapped => {
+                    println!("SALVO_UNIX_PROBE_UNMAPPED_SKIPPED");
+                    return;
+                }
+                Err(err) => panic!("failed to drop UID to {uid}: {err}"),
+            }
         }
         assert!(
             !Uid::effective().is_root(),
@@ -433,9 +458,10 @@ mod tests {
         println!("SALVO_UNIX_PROBE_PERMISSION_DENIED");
     }
 
-    fn configured_unprivileged_ids() -> Option<(u32, u32)> {
-        let env_uid = std::env::var("SALVO_TEST_UNPRIVILEGED_UID")
-            .ok()
+    fn configured_unprivileged_ids() -> Option<UnprivilegedTarget> {
+        let raw_uid_env = std::env::var("SALVO_TEST_UNPRIVILEGED_UID").ok();
+        let env_uid = raw_uid_env
+            .as_deref()
             .and_then(|val| val.parse::<u32>().ok())
             .filter(|&uid| uid != 0 && uid != Uid::effective().as_raw());
         let env_gid = std::env::var("SALVO_TEST_UNPRIVILEGED_GID")
@@ -443,15 +469,23 @@ mod tests {
             .and_then(|val| val.parse::<u32>().ok());
 
         if let Some(uid) = env_uid {
-            Some((uid, env_gid.unwrap_or(uid)))
-        } else if Uid::effective().is_root() {
-            Some((65534, env_gid.unwrap_or(65534)))
+            Some(UnprivilegedTarget {
+                uid,
+                gid: env_gid.unwrap_or(uid),
+                explicit: true,
+            })
+        } else if raw_uid_env.is_none() && Uid::effective().is_root() {
+            Some(UnprivilegedTarget {
+                uid: 65534,
+                gid: env_gid.unwrap_or(65534),
+                explicit: false,
+            })
         } else {
             None
         }
     }
 
-    fn assert_unrelated_account_connect_denied(sock_path: &Path, uid: u32, gid: u32) {
+    fn assert_unrelated_account_connect_denied(sock_path: &Path, target: UnprivilegedTarget) {
         let exe = std::env::current_exe().unwrap();
         let direct = Command::new(&exe)
             .args([
@@ -460,34 +494,41 @@ mod tests {
                 "--nocapture",
             ])
             .env(UNPRIV_CONNECT_PROBE_PATH_ENV, sock_path)
-            .uid(uid)
-            .gid(gid)
+            .uid(target.uid)
+            .gid(target.gid)
             .output();
 
         let output = match direct {
             Ok(out) => out,
+            // Single-UID rootless user namespaces (`unshare -Ur`, rootless containers without
+            // subuid mappings) report `euid == 0` while leaving UID/GID 65534 unmapped (`EINVAL`).
+            Err(err) if err.kind() == ErrorKind::InvalidInput && !target.explicit => return,
             Err(err) if err.kind() == ErrorKind::PermissionDenied && Uid::effective().is_root() => {
                 // If the test binary resides under a mode-0o700 build directory (e.g. /root),
                 // exec as root first and drop UID/GID inside the probe before connecting.
-                Command::new(&exe)
-                    .args([
-                        "--exact",
-                        "conn::unix::tests::unix_socket_unprivileged_connect_probe",
-                        "--nocapture",
-                    ])
-                    .env(UNPRIV_CONNECT_PROBE_PATH_ENV, sock_path)
-                    .env(UNPRIV_CONNECT_PROBE_DROP_UID_ENV, uid.to_string())
-                    .env(UNPRIV_CONNECT_PROBE_DROP_GID_ENV, gid.to_string())
-                    .output()
-                    .unwrap()
+                let mut cmd = Command::new(&exe);
+                cmd.args([
+                    "--exact",
+                    "conn::unix::tests::unix_socket_unprivileged_connect_probe",
+                    "--nocapture",
+                ])
+                .env(UNPRIV_CONNECT_PROBE_PATH_ENV, sock_path)
+                .env(UNPRIV_CONNECT_PROBE_DROP_UID_ENV, target.uid.to_string())
+                .env(UNPRIV_CONNECT_PROBE_DROP_GID_ENV, target.gid.to_string());
+                if !target.explicit {
+                    cmd.env(UNPRIV_CONNECT_PROBE_ALLOW_UNMAPPED_ENV, "1");
+                }
+                cmd.output().unwrap()
             }
             Err(err) => panic!("failed to spawn unprivileged connect probe: {err:?}"),
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let probe_ok = stdout.contains("SALVO_UNIX_PROBE_PERMISSION_DENIED")
+            || (!target.explicit && stdout.contains("SALVO_UNIX_PROBE_UNMAPPED_SKIPPED"));
         assert!(
-            output.status.success() && stdout.contains("SALVO_UNIX_PROBE_PERMISSION_DENIED"),
+            output.status.success() && probe_ok,
             "unprivileged connect probe failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status
         );
@@ -556,8 +597,8 @@ mod tests {
 
                 // 4) Verify an unrelated ordinary account CANNOT connect while the socket is
                 //    still `0o777` before `set_permissions(0o600)` has taken effect.
-                if let Some((uid, gid)) = configured_unprivileged_ids() {
-                    assert_unrelated_account_connect_denied(bound_path, uid, gid);
+                if let Some(target) = configured_unprivileged_ids() {
+                    assert_unrelated_account_connect_denied(bound_path, target);
                 }
 
                 if !Uid::effective().is_root() {

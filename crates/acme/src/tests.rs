@@ -455,7 +455,7 @@ mod key_directory_boundary_tests {
     use crate::AcmeConfig;
 
     const ACCOUNT_KEY_STORAGE_PATH: &str =
-        "accounts/acme-v02.api.letsencrypt.org/service@example.com/account.key";
+        "acme/acme-v02.api.letsencrypt.org/users/service@example.com/account.key";
     const CERT_KEY_STORAGE_PATH: &str =
         "certificates/acme-v02.api.letsencrypt.org/example.com/example.com.key";
     const CERT_PEM_STORAGE_PATH: &str =
@@ -499,7 +499,14 @@ mod key_directory_boundary_tests {
             return;
         }
 
-        let probe_tmp = tempfile::tempdir().unwrap();
+        // Use `/tmp` explicitly rather than `$TMPDIR`, which is often a mode-`0700` directory
+        // owned by the invoking user (e.g. macOS `/var/folders/.../T/` under `sudo` or
+        // `pam_tmpdir` / Nix builds) and inaccessible after dropping to UID 65534 (`nobody`).
+        let probe_tmp = tempfile::Builder::new()
+            .prefix("salvo-acme-probe-")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         let euid = std::fs::symlink_metadata(probe_tmp.path()).unwrap().uid();
         assert_ne!(euid, 0, "unprivileged probe must not run as root");
 
@@ -545,22 +552,38 @@ mod key_directory_boundary_tests {
             }
         }
 
+        #[derive(Clone, Copy)]
+        struct UnprivilegedTarget {
+            uid: u32,
+            gid: u32,
+            explicit: bool,
+        }
+
         fn effective_uid(reference_dir: &Path) -> u32 {
             std::fs::symlink_metadata(reference_dir).unwrap().uid()
         }
 
-        fn unprivileged_ids(euid: u32) -> Option<(u32, u32)> {
-            let env_uid = std::env::var("SALVO_TEST_UNPRIVILEGED_UID")
-                .ok()
+        fn unprivileged_ids(euid: u32) -> Option<UnprivilegedTarget> {
+            let raw_uid_env = std::env::var("SALVO_TEST_UNPRIVILEGED_UID").ok();
+            let env_uid = raw_uid_env
+                .as_deref()
                 .and_then(|val| val.parse::<u32>().ok())
                 .filter(|&uid| uid != 0 && uid != euid);
             let env_gid = std::env::var("SALVO_TEST_UNPRIVILEGED_GID")
                 .ok()
                 .and_then(|val| val.parse::<u32>().ok());
             if let Some(uid) = env_uid {
-                Some((uid, env_gid.unwrap_or(uid)))
-            } else if euid == 0 {
-                Some((65534, env_gid.unwrap_or(65534)))
+                Some(UnprivilegedTarget {
+                    uid,
+                    gid: env_gid.unwrap_or(uid),
+                    explicit: true,
+                })
+            } else if raw_uid_env.is_none() && euid == 0 {
+                Some(UnprivilegedTarget {
+                    uid: 65534,
+                    gid: env_gid.unwrap_or(65534),
+                    explicit: false,
+                })
             } else {
                 None
             }
@@ -570,8 +593,7 @@ mod key_directory_boundary_tests {
             outer_dir: &Path,
             cache_dir: &Path,
             secret_file: &Path,
-            uid: u32,
-            gid: u32,
+            target: UnprivilegedTarget,
         ) {
             let exe = std::env::current_exe().unwrap();
             let run_probe = |bin: &Path| {
@@ -583,20 +605,31 @@ mod key_directory_boundary_tests {
                     ])
                     .env(UNPRIV_KEY_PROBE_DIR_ENV, cache_dir)
                     .env(UNPRIV_KEY_PROBE_FILE_ENV, secret_file)
-                    .uid(uid)
-                    .gid(gid)
+                    .uid(target.uid)
+                    .gid(target.gid)
                     .output()
             };
 
             let output = match run_probe(&exe) {
                 Ok(out) => out,
+                // Single-UID rootless user namespaces (`unshare -Ur`, rootless containers without
+                // subuid mappings) report `euid == 0` while leaving UID/GID 65534 unmapped.
+                Err(err) if err.kind() == ErrorKind::InvalidInput && !target.explicit => return,
                 Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                     let copied = outer_dir.join("acme-unpriv-probe-bin");
                     if !copied.exists() {
                         std::fs::copy(&exe, &copied).unwrap();
                         set_permissions(&copied, Permissions::from_mode(0o755)).unwrap();
                     }
-                    run_probe(&copied).unwrap()
+                    match run_probe(&copied) {
+                        Ok(out) => out,
+                        Err(err) if err.kind() == ErrorKind::InvalidInput && !target.explicit => {
+                            return;
+                        }
+                        Err(err) => {
+                            panic!("failed to spawn copied unprivileged ACME key probe: {err:?}")
+                        }
+                    }
                 }
                 Err(err) => panic!("failed to spawn unprivileged ACME key probe: {err:?}"),
             };
@@ -658,7 +691,7 @@ mod key_directory_boundary_tests {
             cache_dir.as_path(),
             &cache_dir.join("certificates"),
             cert_leaf_dir,
-            &cache_dir.join("accounts"),
+            &cache_dir.join("acme"),
             account_leaf_dir,
             locks_dir.as_path(),
         ] {
@@ -714,8 +747,8 @@ mod key_directory_boundary_tests {
             std::fs::symlink_metadata(&staged_tmp).unwrap().mode() & 0o777,
             0o600
         );
-        if let Some((uid, gid)) = unprivileged_ids(euid) {
-            assert_unrelated_account_denied(outer_dir.path(), &cache_dir, &staged_tmp, uid, gid);
+        if let Some(target) = unprivileged_ids(euid) {
+            assert_unrelated_account_denied(outer_dir.path(), &cache_dir, &staged_tmp, target);
         }
         std::fs::remove_file(&staged_tmp).unwrap();
 
@@ -750,14 +783,13 @@ mod key_directory_boundary_tests {
 
         // Unrelated ordinary account cannot list `cache_dir` or read rotated `.key` /
         // `account.key`.
-        if let Some((uid, gid)) = unprivileged_ids(euid) {
-            assert_unrelated_account_denied(outer_dir.path(), &cache_dir, &cert_key_path, uid, gid);
+        if let Some(target) = unprivileged_ids(euid) {
+            assert_unrelated_account_denied(outer_dir.path(), &cache_dir, &cert_key_path, target);
             assert_unrelated_account_denied(
                 outer_dir.path(),
                 &cache_dir,
                 &account_key_path,
-                uid,
-                gid,
+                target,
             );
         } else {
             // Unprivileged runner: verify kernel POSIX DAC enforcement denies reading a `.key`
@@ -784,12 +816,14 @@ mod key_directory_boundary_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn acme_cache_path_enforces_windows_icacls_inheritance_staging_and_rotation_boundaries() {
+        use std::ffi::OsStr;
         use std::process::Command;
 
         const SDDL_LOCAL_SYSTEM: &str = concat!("S", "Y");
+        const SDDL_LOCAL_SERVICE: &str = concat!("L", "S");
+        const SDDL_NETWORK_SERVICE: &str = concat!("N", "S");
         const SDDL_BUILTIN_ADMINS: &str = concat!("B", "A");
         const SDDL_LOCAL_ADMIN: &str = concat!("L", "A");
-        const SDDL_DOMAIN_ADMIN: &str = concat!("D", "A");
 
         fn current_user_sid() -> String {
             let output = Command::new("whoami").args(["/user"]).output().unwrap();
@@ -816,20 +850,23 @@ mod key_directory_boundary_tests {
 
         fn has_service_ace(sddl: &str, ace_prefix: &str, service_sid: &str) -> bool {
             let mut trustees = vec![service_sid];
-            // Windows SDDL abbreviates well-known RID -500 (such as `runneradmin` / built-in
-            // Administrator) to its two-letter trustee alias rather than emitting the raw SID.
+            // Windows SDDL abbreviates built-in Administrator RID -500 (`LA`) and well-known
+            // service SIDs (`SY`, `LS`, `NS`) to two-letter trustee aliases instead of raw SIDs.
             if service_sid.ends_with("-500") {
                 trustees.push(SDDL_LOCAL_ADMIN);
-                trustees.push(SDDL_DOMAIN_ADMIN);
             } else if service_sid == "S-1-5-18" {
                 trustees.push(SDDL_LOCAL_SYSTEM);
+            } else if service_sid == "S-1-5-19" {
+                trustees.push(SDDL_LOCAL_SERVICE);
+            } else if service_sid == "S-1-5-20" {
+                trustees.push(SDDL_NETWORK_SERVICE);
             }
             trustees
                 .into_iter()
                 .any(|trustee| sddl.contains(&format!("{ace_prefix}{trustee})")))
         }
 
-        fn run_icacls(args: &[&str]) {
+        fn run_icacls(args: &[&OsStr]) {
             let output = Command::new("icacls").args(args).output().unwrap();
             assert!(
                 output.status.success(),
@@ -841,9 +878,11 @@ mod key_directory_boundary_tests {
 
         fn save_sddl(target: &Path, scratch_dir: &Path, tag: &str) -> String {
             let acl_file = scratch_dir.join(format!("{tag}.sddl"));
-            let target_str = target.to_str().unwrap();
-            let acl_str = acl_file.to_str().unwrap();
-            run_icacls(&[target_str, "/save", acl_str]);
+            run_icacls(&[
+                target.as_os_str(),
+                OsStr::new("/save"),
+                acl_file.as_os_str(),
+            ]);
             let bytes = std::fs::read(&acl_file).unwrap();
             assert!(
                 bytes.len() >= 2 && bytes.len().is_multiple_of(2),
@@ -889,11 +928,22 @@ mod key_directory_boundary_tests {
             .any(|needle| sddl.contains(needle))
         }
 
-        // Unit check on SDDL trustee matching for both ordinary SIDs and RID -500 (`runneradmin`).
+        // Unit checks on SDDL trustee matching for ordinary SIDs, RID -500 (`LA`), and service
+        // accounts (`LS` / `NS`).
         assert!(has_service_ace(
             &format!("D:PAI(A;OICI;FA;;;{SDDL_LOCAL_ADMIN})"),
             "(A;OICI;FA;;;",
             "S-1-5-21-111-222-333-500",
+        ));
+        assert!(has_service_ace(
+            &format!("D:PAI(A;OICI;FA;;;{SDDL_LOCAL_SERVICE})"),
+            "(A;OICI;FA;;;",
+            "S-1-5-19",
+        ));
+        assert!(has_service_ace(
+            &format!("D:PAI(A;OICI;FA;;;{SDDL_NETWORK_SERVICE})"),
+            "(A;OICI;FA;;;",
+            "S-1-5-20",
         ));
         assert!(!has_service_ace(
             &format!("D:PAI(A;OICI;FA;;;{SDDL_LOCAL_ADMIN})"),
@@ -909,9 +959,9 @@ mod key_directory_boundary_tests {
         let control_dir = outer_dir.path().join("unrestricted-control");
         std::fs::create_dir_all(&control_dir).unwrap();
         run_icacls(&[
-            control_dir.to_str().unwrap(),
-            "/grant",
-            "*S-1-5-32-545:(OI)(CI)R",
+            control_dir.as_os_str(),
+            OsStr::new("/grant"),
+            OsStr::new("*S-1-5-32-545:(OI)(CI)R"),
         ]);
         let control_key = control_dir.join("control.key");
         std::fs::write(&control_key, b"control").unwrap();
@@ -928,18 +978,18 @@ mod key_directory_boundary_tests {
         std::fs::create_dir_all(&cache_dir).unwrap();
         let service_grant = format!("*{service_sid}:(OI)(CI)F");
         run_icacls(&[
-            cache_dir.to_str().unwrap(),
-            "/inheritance:r",
-            "/grant:r",
-            &service_grant,
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "/remove",
-            "*S-1-5-32-545",
-            "*S-1-5-11",
-            "*S-1-1-0",
-            "*S-1-5-32-546",
-            "*S-1-5-7",
+            cache_dir.as_os_str(),
+            OsStr::new("/inheritance:r"),
+            OsStr::new("/grant:r"),
+            OsStr::new(&service_grant),
+            OsStr::new("*S-1-5-18:(OI)(CI)F"),
+            OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+            OsStr::new("/remove"),
+            OsStr::new("*S-1-5-32-545"),
+            OsStr::new("*S-1-5-11"),
+            OsStr::new("*S-1-1-0"),
+            OsStr::new("*S-1-5-32-546"),
+            OsStr::new("*S-1-5-7"),
         ]);
 
         let root_sddl = save_sddl(&cache_dir, sddl_scratch.path(), "root");
@@ -989,7 +1039,7 @@ mod key_directory_boundary_tests {
         for (idx, subdir) in [
             cache_dir.join("certificates"),
             cert_leaf_dir.to_path_buf(),
-            cache_dir.join("accounts"),
+            cache_dir.join("acme"),
             account_leaf_dir.to_path_buf(),
             locks_dir.clone(),
         ]

@@ -50,11 +50,16 @@
 //!      root- or service-owned non-world-writable ancestors.
 //!    - Windows: strip inherited broad principals (`BUILTIN\Users`, `Authenticated Users`,
 //!      `Everyone`) and grant inheritable full control only to the service account, `SYSTEM`, and
-//!      `Administrators`: `icacls <dir> /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F"
-//!      "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`.
-//! 2. **Directory inheritance for `certificates/`, `accounts/`, and `locks/`**: Verify newly
-//!    created `certificates/`, `accounts/`, and `locks/` subdirectories carry `0700` on Unix or
-//!    inherited `(OI)(CI)` private ACEs on Windows with no `Users` / `Everyone` grants.
+//!      `Administrators`:
+//!
+//!      ```text
+//!      icacls <dir> /inheritance:r /grant:r ^
+//!        "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+//!      ```
+//!
+//! 2. **Directory inheritance for `certificates/`, `acme/`, and `locks/`**: Verify newly created
+//!    `certificates/`, `acme/`, and `locks/` subdirectories carry `0700` on Unix or inherited
+//!    `(OI)(CI)` private ACEs on Windows with no `Users` / `Everyone` grants.
 //! 3. **Temporary staging files (`.certon-write-*.tmp`)**: `FileStorage` stages atomic updates via
 //!    sibling `.certon-write-<random>.tmp` files before renaming them over `.key`. Verify staging
 //!    files are created with mode `0600` on Unix and inherit the restricted `(OI)(CI)` DACL on

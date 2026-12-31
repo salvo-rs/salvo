@@ -69,12 +69,12 @@ Never place `cache_path` inside `/tmp`, `%TEMP%`, or any shared/untrusted direct
   ```
   (On localized Windows installations, well-known SIDs `*S-1-5-18:(OI)(CI)F` for `SYSTEM` and `*S-1-5-32-544:(OI)(CI)F` for `Administrators` can be used in place of localized account names.)
 
-### 2. Directory Inheritance (`certificates/`, `accounts/`, `locks/`)
+### 2. Directory Inheritance (`certificates/`, `acme/`, `locks/`)
 
-During startup and issuance, `FileStorage` creates nested `certificates/`, `accounts/`, and `locks/` subdirectories beneath `cache_path`:
+During startup and issuance, `FileStorage` creates nested `certificates/`, `acme/` (ACME account registrations and private keys under `acme/<issuer>/users/...`), and `locks/` subdirectories beneath `cache_path`:
 
 - On **Unix**, verify newly created subdirectories carry mode `0700` (`drwx------`) and `locks/*.lock` files carry `0600`.
-- On **Windows**, `(OI)` (Object Inherit) and `(CI)` (Container Inherit) on the root `cache_path` ensure every newly created `certificates\`, `accounts\`, and `locks\` subdirectory inherits `(I)(OI)(CI)(F)` for `<ServiceAccount>`, `SYSTEM`, and `Administrators` only, with no `BUILTIN\Users` or `Authenticated Users` ACEs.
+- On **Windows**, `(OI)` (Object Inherit) and `(CI)` (Container Inherit) on the root `cache_path` ensure every newly created `certificates\`, `acme\`, and `locks\` subdirectory inherits `(I)(OI)(CI)(F)` for `<ServiceAccount>`, `SYSTEM`, and `Administrators` only, with no `BUILTIN\Users` or `Authenticated Users` ACEs.
 
 ### 3. Temporary Staging Files (`.certon-write-*.tmp`) Before Atomic Rename
 
@@ -91,17 +91,24 @@ Because certificate renewal and key rotation replace `.key` files with brand-new
   - Unix:
     ```sh
     sudo -u salvo-svc sh -c '
-      test -r /var/lib/salvo-svc/acme/certificates/*/*/*.key &&
+      found=0
+      for f in /var/lib/salvo-svc/acme/certificates/*/*/*.key; do
+        [ -e "$f" ] || continue
+        test -r "$f" || exit 1
+        found=1
+      done
+      [ "$found" -eq 1 ] &&
       touch /var/lib/salvo-svc/acme/.write-check &&
       rm /var/lib/salvo-svc/acme/.write-check
     '
     ```
   - Windows (run under `<ServiceAccount>`, e.g. via `PsExec -u "<ServiceAccount>"` or a service check task): verify reading `certificates\*\*\*.key` and writing/renaming a probe file inside `cache_path` succeed, and inspect `icacls "C:\ProgramData\salvo-svc\acme\certificates" /t` to confirm rotated `.key` files carry `(I)(F)` only for `<ServiceAccount>`, `SYSTEM`, and `Administrators`.
 - **Unrelated ordinary account verification (must be denied)**:
-  - Unix (using an unprivileged non-service account such as `nobody` or `acme-audit`):
+  - Unix (using an unprivileged non-service account such as `nobody` or `acme-audit`; avoid outer-shell globs beneath restricted directories):
     ```sh
-    ! sudo -u nobody ls /var/lib/salvo-svc/acme
-    ! sudo -u nobody cat /var/lib/salvo-svc/acme/certificates/*/*/*.key
+    # Both commands must fail with "Permission denied" (not "No such file or directory"):
+    sudo -u nobody ls /var/lib/salvo-svc/acme
+    sudo -u nobody cat /var/lib/salvo-svc/acme/certificates/<issuer>/<domain>/<domain>.key
     ```
   - Windows (run as a standard local user not in `Administrators` and distinct from `<ServiceAccount>`):
     ```powershell
