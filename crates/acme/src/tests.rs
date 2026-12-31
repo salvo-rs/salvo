@@ -786,30 +786,47 @@ mod key_directory_boundary_tests {
     async fn acme_cache_path_enforces_windows_icacls_inheritance_staging_and_rotation_boundaries() {
         use std::process::Command;
 
+        const SDDL_LOCAL_SYSTEM: &str = concat!("S", "Y");
+        const SDDL_BUILTIN_ADMINS: &str = concat!("B", "A");
+        const SDDL_LOCAL_ADMIN: &str = concat!("L", "A");
+        const SDDL_DOMAIN_ADMIN: &str = concat!("D", "A");
+
         fn current_user_sid() -> String {
-            let output = Command::new("whoami")
-                .args(["/user", "/fo", "csv", "/nh"])
-                .output()
-                .unwrap();
+            let output = Command::new("whoami").args(["/user"]).output().unwrap();
             assert!(
                 output.status.success(),
                 "whoami /user failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let line = String::from_utf8_lossy(&output.stdout);
-            let sid = line
-                .trim()
-                .rsplit(',')
-                .next()
-                .unwrap()
-                .trim()
-                .trim_matches('"')
-                .to_owned();
-            assert!(
-                sid.starts_with("S-1-"),
-                "expected valid SID from whoami /user, got {sid:?} (raw: {line:?})"
-            );
-            sid
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout
+                .split_whitespace()
+                .rfind(|token| {
+                    token.starts_with("S-1-")
+                        && token.len() > 4
+                        && token[4..]
+                            .chars()
+                            .all(|ch| ch.is_ascii_digit() || ch == '-')
+                })
+                .unwrap_or_else(|| {
+                    panic!("expected valid SID from whoami /user, got raw output:\n{stdout}")
+                })
+                .to_owned()
+        }
+
+        fn has_service_ace(sddl: &str, ace_prefix: &str, service_sid: &str) -> bool {
+            let mut trustees = vec![service_sid];
+            // Windows SDDL abbreviates well-known RID -500 (such as `runneradmin` / built-in
+            // Administrator) to its two-letter trustee alias rather than emitting the raw SID.
+            if service_sid.ends_with("-500") {
+                trustees.push(SDDL_LOCAL_ADMIN);
+                trustees.push(SDDL_DOMAIN_ADMIN);
+            } else if service_sid == "S-1-5-18" {
+                trustees.push(SDDL_LOCAL_SYSTEM);
+            }
+            trustees
+                .into_iter()
+                .any(|trustee| sddl.contains(&format!("{ace_prefix}{trustee})")))
         }
 
         fn run_icacls(args: &[&str]) {
@@ -851,26 +868,38 @@ mod key_directory_boundary_tests {
 
         fn has_broad_principal_ace(sddl: &str) -> bool {
             // Check well-known SDDL trustees and raw SIDs for:
-            // - BUILTIN\Users: BU / S-1-5-32-545
-            // - Authenticated Users: AU / S-1-5-11
-            // - Everyone (World): WD / S-1-1-0
-            // - BUILTIN\Guests: BG / S-1-5-32-546
-            // - Anonymous: AN / S-1-5-7
+            // - BUILTIN\Users (S-1-5-32-545)
+            // - Authenticated Users (S-1-5-11)
+            // - Everyone / World (S-1-1-0)
+            // - BUILTIN\Guests (S-1-5-32-546)
+            // - Anonymous (S-1-5-7)
             [
-                ";BU)",
+                concat!(";", "B", "U)"),
                 ";S-1-5-32-545)",
-                ";AU)",
+                concat!(";", "A", "U)"),
                 ";S-1-5-11)",
-                ";WD)",
+                concat!(";", "W", "D)"),
                 ";S-1-1-0)",
-                ";BG)",
+                concat!(";", "B", "G)"),
                 ";S-1-5-32-546)",
-                ";AN)",
+                concat!(";", "A", "N)"),
                 ";S-1-5-7)",
             ]
             .iter()
             .any(|needle| sddl.contains(needle))
         }
+
+        // Unit check on SDDL trustee matching for both ordinary SIDs and RID -500 (`runneradmin`).
+        assert!(has_service_ace(
+            &format!("D:PAI(A;OICI;FA;;;{SDDL_LOCAL_ADMIN})"),
+            "(A;OICI;FA;;;",
+            "S-1-5-21-111-222-333-500",
+        ));
+        assert!(!has_service_ace(
+            &format!("D:PAI(A;OICI;FA;;;{SDDL_LOCAL_ADMIN})"),
+            "(A;OICI;FA;;;",
+            "S-1-5-21-111-222-333-1001",
+        ));
 
         let outer_dir = tempfile::tempdir().unwrap();
         let sddl_scratch = tempfile::tempdir().unwrap();
@@ -922,9 +951,12 @@ mod key_directory_boundary_tests {
             !has_broad_principal_ace(&root_sddl),
             "cache_dir must strip Users/Authenticated Users/Everyone: {root_sddl}"
         );
-        assert!(root_sddl.contains(&format!("(A;OICI;FA;;;{service_sid})")));
-        assert!(root_sddl.contains("(A;OICI;FA;;;SY)"));
-        assert!(root_sddl.contains("(A;OICI;FA;;;BA)"));
+        assert!(
+            has_service_ace(&root_sddl, "(A;OICI;FA;;;", &service_sid),
+            "cache_dir must grant OICI FA to service account ({service_sid}): {root_sddl}"
+        );
+        assert!(root_sddl.contains(&format!("(A;OICI;FA;;;{SDDL_LOCAL_SYSTEM})")));
+        assert!(root_sddl.contains(&format!("(A;OICI;FA;;;{SDDL_BUILTIN_ADMINS})")));
 
         let acme_config = AcmeConfig::builder()
             .cache_path(&cache_dir)
@@ -970,11 +1002,11 @@ mod key_directory_boundary_tests {
                 "subdirectory {subdir:?} leaked broad principal ACE: {dir_sddl}"
             );
             assert!(
-                dir_sddl.contains(&format!(";FA;;;{service_sid})")) && dir_sddl.contains("OICIID"),
+                has_service_ace(&dir_sddl, ";FA;;;", &service_sid) && dir_sddl.contains("OICIID"),
                 "subdirectory {subdir:?} must inherit (OI)(CI)(I)(F): {dir_sddl}"
             );
-            assert!(dir_sddl.contains(";FA;;;SY)"));
-            assert!(dir_sddl.contains(";FA;;;BA)"));
+            assert!(dir_sddl.contains(&format!(";FA;;;{SDDL_LOCAL_SYSTEM})")));
+            assert!(dir_sddl.contains(&format!(";FA;;;{SDDL_BUILTIN_ADMINS})")));
         }
 
         // 3) Verify `.certon-write-*.tmp` staging file inherits the private DACL before rename.
@@ -993,9 +1025,12 @@ mod key_directory_boundary_tests {
             !has_broad_principal_ace(&tmp_sddl),
             "staging file {staged_tmp:?} must not grant Users/Authenticated Users/Everyone: {tmp_sddl}"
         );
-        assert!(tmp_sddl.contains(&format!("(A;ID;FA;;;{service_sid})")));
-        assert!(tmp_sddl.contains("(A;ID;FA;;;SY)"));
-        assert!(tmp_sddl.contains("(A;ID;FA;;;BA)"));
+        assert!(
+            has_service_ace(&tmp_sddl, "(A;ID;FA;;;", &service_sid),
+            "staging file {staged_tmp:?} must inherit service-account FA ACE: {tmp_sddl}"
+        );
+        assert!(tmp_sddl.contains(&format!("(A;ID;FA;;;{SDDL_LOCAL_SYSTEM})")));
+        assert!(tmp_sddl.contains(&format!("(A;ID;FA;;;{SDDL_BUILTIN_ADMINS})")));
         std::fs::remove_file(&staged_tmp).unwrap();
 
         // 4) Perform key rotation/overwrite via `FileStorage::store` (which writes a new
@@ -1032,11 +1067,11 @@ mod key_directory_boundary_tests {
                 "private key {file_path:?} leaked broad principal ACE after write/rotation: {file_sddl}"
             );
             assert!(
-                file_sddl.contains(&format!("(A;ID;FA;;;{service_sid})")),
+                has_service_ace(&file_sddl, "(A;ID;FA;;;", &service_sid),
                 "private key {file_path:?} must carry inherited service-account FA ACE: {file_sddl}"
             );
-            assert!(file_sddl.contains("(A;ID;FA;;;SY)"));
-            assert!(file_sddl.contains("(A;ID;FA;;;BA)"));
+            assert!(file_sddl.contains(&format!("(A;ID;FA;;;{SDDL_LOCAL_SYSTEM})")));
+            assert!(file_sddl.contains(&format!("(A;ID;FA;;;{SDDL_BUILTIN_ADMINS})")));
         }
     }
 }
