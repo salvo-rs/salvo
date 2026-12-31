@@ -377,3 +377,108 @@ async fn listener_bounded_cache_capacity_evicts_on_demand_preserves_static_and_r
 
     reloaded_server.abort();
 }
+
+#[tokio::test]
+async fn listener_reloads_evicted_static_domains_when_capacity_is_smaller_than_static_set() {
+    let _ = salvo_core::conn::rustls::default_crypto_provider()
+        .as_ref()
+        .clone()
+        .install_default();
+
+    let (issuer, client) = LocalIssuer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = TrackingStorage::new(dir.path());
+
+    let acceptor = TcpListener::new("127.0.0.1:0")
+        .acme()
+        .directory("local", "http://127.0.0.1:1/directory")
+        .storage(storage.clone())
+        .cache_capacity(1)
+        .domains(vec!["s1.example".to_owned(), "s2.example".to_owned()])
+        .ocsp(OcspConfig {
+            disable_stapling: true,
+            ..Default::default()
+        })
+        .add_issuer(issuer.clone())
+        .try_bind()
+        .await
+        .unwrap();
+
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    let addr = acceptor.holdings()[0]
+        .local_addr
+        .clone()
+        .into_std()
+        .unwrap();
+    let server = tokio::spawn(Server::new(acceptor).serve(Router::new().goal(ok_handler)));
+
+    storage.reset_loads();
+    // `s2.example` is resident and succeeds on the first synchronous lookup.
+    assert!(try_tls_handshake(&client, addr, "s2.example").await);
+    assert_eq!(storage.cert_loads_for("s2.example"), 0);
+
+    // `s1.example` was evicted during startup (`cache_capacity = 1 < 2`); connecting triggers
+    // background reload from Storage without OnDemandConfig and with 0 new CA calls.
+    handshake_until_ready(&client, addr, "s1.example").await;
+    assert!(storage.cert_loads_for("s1.example") >= 1);
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn listener_reloads_static_domain_evicted_by_on_demand_when_capacity_equals_static_count() {
+    let _ = salvo_core::conn::rustls::default_crypto_provider()
+        .as_ref()
+        .clone()
+        .install_default();
+
+    let (issuer, client) = LocalIssuer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = TrackingStorage::new(dir.path());
+
+    let acceptor = TcpListener::new("127.0.0.1:0")
+        .acme()
+        .directory("local", "http://127.0.0.1:1/directory")
+        .storage(storage.clone())
+        .cache_capacity(1)
+        .add_domain("bootstrap.example")
+        .ocsp(OcspConfig {
+            disable_stapling: true,
+            ..Default::default()
+        })
+        .add_issuer(issuer.clone())
+        .on_demand(Arc::new(OnDemandConfig {
+            decision_func: Some(Arc::new(|name| name.ends_with(".od.example"))),
+            host_allowlist: None,
+            rate_limit: None,
+            obtain_func: None,
+        }))
+        .try_bind()
+        .await
+        .unwrap();
+
+    let addr = acceptor.holdings()[0]
+        .local_addr
+        .clone()
+        .into_std()
+        .unwrap();
+    let server = tokio::spawn(Server::new(acceptor).serve(Router::new().goal(ok_handler)));
+
+    assert!(try_tls_handshake(&client, addr, "bootstrap.example").await);
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
+
+    // On-Demand domain obtains and evicts `bootstrap.example` from the `capacity = 1` cache.
+    handshake_until_ready(&client, addr, "tenant.od.example").await;
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    storage.reset_loads();
+    // Reconnecting to `bootstrap.example` (not allowed by `OnDemandConfig`) reloads its persisted
+    // certificate from Storage with 0 new CA issuances.
+    handshake_until_ready(&client, addr, "bootstrap.example").await;
+    assert!(storage.cert_loads_for("bootstrap.example") >= 1);
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}

@@ -253,8 +253,20 @@ impl AcmeConfigBuilder {
     /// certificates (obtained at handshake time via [`on_demand`](Self::on_demand)) before
     /// pre-configured statically managed ACME certificates (configured via
     /// [`domains`](Self::domains) / [`add_domain`](Self::add_domain)). If no On-Demand entry is
-    /// available to evict, an unreferenced statically managed certificate may be evicted so
-    /// managed memory remains bounded.
+    /// available to evict, Clock second-chance prefers unreferenced statically managed entries
+    /// first (clearing `referenced` bits on the first sweep and evicting on the second sweep if
+    /// all candidates were recently referenced) so managed memory remains bounded.
+    ///
+    /// # Sizing for Static Domains
+    ///
+    /// To keep all pre-configured static [`domains`](Self::domains) permanently resident in memory
+    /// (avoiding cache-miss reload handshakes and keeping all static domains continuously in the
+    /// in-memory renewal loop), set `cache_capacity` to `0` (unlimited), `>= domains.len()`
+    /// (without On-Demand TLS), or `>= domains.len() + 1` (when combined with
+    /// [`on_demand`](Self::on_demand)). When `0 < cache_capacity <= domains.len()`, an evicted
+    /// static domain's persisted certificate in [`Storage`] is preserved and reloaded into memory
+    /// in the background on a subsequent TLS handshake for that domain without re-issuing from the
+    /// CA.
     ///
     /// # When Cached Entries May Exceed `capacity`
     ///

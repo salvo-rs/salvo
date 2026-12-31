@@ -48,10 +48,18 @@
 //!   `certon` uses Clock (second-chance) eviction and evicts On-Demand TLS certificates (obtained
 //!   at handshake time via [`OnDemandConfig`]) before pre-configured statically managed ACME
 //!   domains (configured via [`AcmeConfigBuilder::domains`] / [`AcmeConfigBuilder::add_domain`]).
-//!   If no On-Demand entry is available to evict, an unreferenced statically managed entry may be
-//!   evicted to stay within `capacity`. Persisted certificates and private keys in [`Storage`] /
-//!   [`FileStorage`] are **never** deleted by cache eviction and can be reloaded on subsequent
-//!   demand without re-issuing from the CA.
+//!   If no On-Demand entry is available to evict, Clock second-chance prefers unreferenced
+//!   statically managed entries first (clearing `referenced` bits on the first sweep and evicting
+//!   on the second sweep if all candidates were recently referenced) to stay within `capacity`.
+//!   Persisted certificates and private keys in [`Storage`] / [`FileStorage`] are **never** deleted
+//!   by cache eviction and are reloaded on subsequent demand without re-issuing from the CA.
+//! - **Sizing for static domains**: To keep all pre-configured static `domains` permanently
+//!   resident in memory (avoiding cache-miss reload handshakes and keeping all static domains
+//!   continuously in the in-memory renewal loop), set `cache_capacity` to `0` (unlimited), `>=
+//!   domains.len()` (without On-Demand TLS), or `>= domains.len() + 1` (when combined with
+//!   [`OnDemandConfig`]). When `0 < cache_capacity <= domains.len()`, an evicted static domain's
+//!   persisted certificate in [`Storage`] is preserved and reloaded into memory in the background
+//!   on a subsequent TLS handshake for that domain without CA re-issuance.
 //! - **When cached entries may exceed `capacity`**: Unmanaged static certificates (`managed =
 //!   false`, such as certificates manually imported into [`CertCache`]) are protected from
 //!   eviction. If protected unmanaged entries exceed `capacity`, all of them remain resident; if

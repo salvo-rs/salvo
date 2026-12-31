@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 use std::io::Result as IoResult;
 use std::path::PathBuf;
@@ -81,8 +82,24 @@ impl Drop for AcmeMaintenance {
     }
 }
 
+struct StaticReloadGuard {
+    in_flight: Arc<Mutex<HashSet<Arc<str>>>>,
+    domain: Arc<str>,
+}
+
+impl Drop for StaticReloadGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.domain);
+    }
+}
+
 struct ManagedResolver {
     resolver: Arc<CertResolver>,
+    static_domains: HashSet<Arc<str>>,
+    reloading_static: Arc<Mutex<HashSet<Arc<str>>>>,
     // ServerConfig clones (including QUIC) share the same lifecycle owner.
     _maintenance: Arc<AcmeMaintenance>,
 }
@@ -95,7 +112,64 @@ impl Debug for ManagedResolver {
 
 impl ResolvesServerCert for ManagedResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.resolver.resolve(hello)
+        let static_sni = if self.static_domains.is_empty()
+            || hello.alpn().is_some_and(|mut protocols| {
+                protocols.next() == Some(ACME_TLS_ALPN_NAME) && protocols.next().is_none()
+            }) {
+            None
+        } else {
+            hello.server_name().and_then(|name| {
+                if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    self.static_domains.get(name).cloned()
+                } else {
+                    let lower = name.to_ascii_lowercase();
+                    self.static_domains.get(lower.as_str()).cloned()
+                }
+            })
+        };
+
+        if let Some(certified_key) = self.resolver.resolve(hello) {
+            return Some(certified_key);
+        }
+
+        if let Some(domain) = static_sni
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let inserted = self
+                .reloading_static
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(Arc::clone(&domain));
+            if inserted {
+                let guard = StaticReloadGuard {
+                    in_flight: Arc::clone(&self.reloading_static),
+                    domain: Arc::clone(&domain),
+                };
+                let manager = Arc::downgrade(&self._maintenance.manager);
+                handle.spawn(async move {
+                    let _guard = guard;
+                    let Some(manager) = manager.upgrade() else {
+                        return;
+                    };
+                    // Reload only when a persisted certificate already exists in Storage;
+                    // domains that failed initial CA issuance remain governed by the
+                    // exponential backoff in `retry_missing_certificates`.
+                    if matches!(manager.load_certificate(&domain).await, Ok(None)) {
+                        return;
+                    }
+                    let domain_owned = domain.to_string();
+                    if let Err(error) = manager.manage(std::slice::from_ref(&domain_owned)).await {
+                        tracing::warn!(
+                            domain = %domain_owned,
+                            error = ?error,
+                            "failed to reload evicted static ACME certificate from storage"
+                        );
+                    }
+                });
+            }
+        }
+
+        None
     }
 }
 
@@ -147,19 +221,15 @@ async fn retry_missing_certificates(
         if domains.is_empty() {
             return;
         }
-        if let Err(error) = manager.manage(&domains).await {
-            tracing::warn!(?domains, error = ?error, "retrying initial ACME certificate issuance failed");
-        }
-        let managed = manager.cache.get_managed_certificates().await;
         let mut pending = Vec::new();
         for domain in domains {
-            let is_cached = managed.iter().any(|cert| {
-                cert.names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&domain))
-            });
-            if !is_cached {
-                tracing::debug!(domain, "certificate still unavailable after retry");
+            if let Err(error) = manager.manage(std::slice::from_ref(&domain)).await {
+                tracing::warn!(
+                    %domain,
+                    error = ?error,
+                    "retrying initial ACME certificate issuance failed"
+                );
+                tracing::debug!(%domain, "certificate still unavailable after retry");
                 pending.push(domain);
             }
         }
@@ -385,11 +455,18 @@ impl<T> AcmeListenerBuilder<T> {
     ///
     /// Capacity eviction only removes **managed** entries from the in-memory `CertCache` (using
     /// Clock second-chance eviction, evicting On-Demand TLS certificates before pre-configured
-    /// statically managed ACME domains) and never deletes persisted certificates or keys in
-    /// [`Storage`]. Protected unmanaged static certificates (`managed = false`) are never evicted
-    /// and may cause the total cached certificate count to exceed `capacity` (including allowing
-    /// one additional evictable managed entry when all existing entries are protected unmanaged
-    /// certificates). See [`AcmeConfigBuilder::cache_capacity`] for details.
+    /// statically managed ACME domains, and preferring unreferenced statically managed entries
+    /// before clearing `referenced` bits to evict on a second sweep when no On-Demand entry is
+    /// available) and never deletes persisted certificates or keys in [`Storage`]. To keep all
+    /// pre-configured static `domains` permanently resident in memory, set `cache_capacity` to
+    /// `0` (unlimited), `>= domains.len()` (without On-Demand TLS), or `>= domains.len() + 1`
+    /// (when combined with `on_demand`); when `0 < cache_capacity <= domains.len()`, an evicted
+    /// static domain is preserved in [`Storage`] and reloaded in the background on a subsequent
+    /// TLS handshake without CA re-issuance. Protected unmanaged static certificates (`managed =
+    /// false`) are never evicted and may cause the total cached certificate count to exceed
+    /// `capacity` (including allowing one additional evictable managed entry when all existing
+    /// entries are protected unmanaged certificates). See [`AcmeConfigBuilder::cache_capacity`]
+    /// for details.
     #[inline]
     #[must_use]
     pub fn cache_capacity(self, capacity: usize) -> Self {
@@ -627,6 +704,15 @@ impl<T> AcmeListenerBuilder<T> {
             manager: certon_manager,
             tasks: Mutex::new(Vec::new()),
         });
+        let static_domains = if config.cache_capacity > 0 && !config.domains.is_empty() {
+            config
+                .domains
+                .iter()
+                .map(|domain| Arc::<str>::from(domain.to_ascii_lowercase()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         let mut server_config = ServerConfig::builder_with_provider(default_crypto_provider())
             .with_safe_default_protocol_versions()
@@ -634,6 +720,8 @@ impl<T> AcmeListenerBuilder<T> {
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(ManagedResolver {
                 resolver: cert_resolver,
+                static_domains,
+                reloading_static: Arc::new(Mutex::new(HashSet::new())),
                 _maintenance: maintenance.clone(),
             }));
 
@@ -673,20 +761,42 @@ where
         let server_config = Arc::new(server_config);
         let tls_acceptor = TlsAcceptor::from(server_config.clone());
 
+        let mut unique_domains: Vec<String> = Vec::with_capacity(acme_config.domains.len());
+        for domain in &acme_config.domains {
+            if !unique_domains
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(domain))
+            {
+                unique_domains.push(domain.clone());
+            }
+        }
+
         // Certificate issuance remains synchronous. While the CA validates a
         // TLS-ALPN-01 challenge, complete handshakes on the bound listener using
         // the same resolver that will serve renewals after startup.
+        let missing;
         {
             let mut handshakes = tokio::task::JoinSet::new();
             let mut accept_retry_at = None;
-            let management = certon_manager.manage(&acme_config.domains);
+            let management = async {
+                let mut failed = Vec::new();
+                for domain in &unique_domains {
+                    if let Err(error) = certon_manager.manage(std::slice::from_ref(domain)).await {
+                        tracing::warn!(
+                            %domain,
+                            error = ?error,
+                            "certificate unavailable after initial management"
+                        );
+                        failed.push(domain.clone());
+                    }
+                }
+                failed
+            };
             tokio::pin!(management);
             loop {
                 tokio::select! {
-                    result = &mut management => {
-                        if let Err(error) = result {
-                            tracing::warn!(error = ?error, "initial certificate management failed");
-                        }
+                    failed = &mut management => {
+                        missing = failed;
                         break;
                     }
                     accepted = async {
@@ -718,23 +828,17 @@ where
             handshakes.abort_all();
             while handshakes.join_next().await.is_some() {}
         }
-        let managed = certon_manager.cache.get_managed_certificates().await;
-        let mut missing = Vec::new();
-        for domain in &acme_config.domains {
-            let is_cached = managed.iter().any(|cert| {
-                cert.names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(domain))
-            });
-            if !is_cached {
-                missing.push(domain.clone());
-                tracing::warn!(domain, "certificate unavailable after initial management");
-            }
-        }
 
         maintenance.start(missing, check_duration);
 
-        let acceptor = AcmeAcceptor::new(acme_config, server_config, inner, tls_acceptor);
+        let acceptor = AcmeAcceptor::new(
+            acme_config,
+            server_config,
+            inner,
+            tls_acceptor,
+            #[cfg(test)]
+            maintenance,
+        );
         Ok(acceptor)
     }
 }
@@ -795,6 +899,8 @@ pub struct AcmeAcceptor<T> {
     inner: T,
     holdings: Vec<Holding>,
     tls_acceptor: TlsAcceptor,
+    #[cfg(test)]
+    maintenance: Arc<AcmeMaintenance>,
 }
 impl<T> Debug for AcmeAcceptor<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -810,11 +916,12 @@ where
     T: Acceptor + Send + 'static,
     T::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    pub(crate) fn new(
+    fn new(
         _config: AcmeConfig,
         server_config: Arc<ServerConfig>,
         inner: T,
         tls_acceptor: TlsAcceptor,
+        #[cfg(test)] maintenance: Arc<AcmeMaintenance>,
     ) -> Self {
         let holdings = inner
             .holdings()
@@ -840,6 +947,8 @@ where
             inner,
             holdings,
             tls_acceptor,
+            #[cfg(test)]
+            maintenance,
         }
     }
 
@@ -1363,6 +1472,207 @@ mod tests {
                 assert!(cache.get_by_name(host).await.is_some());
                 assert!(duplex_handshake_once(&tls_acceptor, &connector, host).await);
             }
+        }
+
+        #[tokio::test]
+        async fn static_domains_exceeding_capacity_spawn_no_retry_task_and_reload_on_handshake() {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+            let storage_dir = tempfile::tempdir().unwrap();
+
+            let acceptor = TcpListener::new("127.0.0.1:0")
+                .acme()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(1)
+                .domains(vec![
+                    "s1.example.com".to_owned(),
+                    "s2.example.com".to_owned(),
+                ])
+                .add_issuer(issuer.clone())
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .try_bind()
+                .await
+                .unwrap();
+
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                acceptor
+                    .maintenance
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1,
+                "capacity eviction during startup must not spawn retry_missing_certificates"
+            );
+            assert_eq!(acceptor.maintenance.manager.cache.count().await, 1);
+
+            let tls_acceptor = TlsAcceptor::from(acceptor.server_config());
+            // `s2.example.com` is currently resident and succeeds on the first attempt.
+            assert!(duplex_handshake_once(&tls_acceptor, &connector, "s2.example.com").await);
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+            // `s1.example.com` was evicted at startup; handshake miss reloads it from FileStorage
+            // without any OnDemandConfig and with zero new CA issuances.
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "s1.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(acceptor.maintenance.manager.cache.count().await, 1);
+            assert!(
+                acceptor
+                    .maintenance
+                    .manager
+                    .cache
+                    .get_by_name("s1.example.com")
+                    .await
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        async fn static_domain_evicted_by_on_demand_reloads_into_static_tier_without_ca_call() {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+            let storage_dir = tempfile::tempdir().unwrap();
+
+            let acceptor = TcpListener::new("127.0.0.1:0")
+                .acme()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(1)
+                .add_domain("bootstrap.example.com")
+                .add_issuer(issuer.clone())
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .on_demand(Arc::new(OnDemandConfig {
+                    decision_func: Some(Arc::new(|name| name.ends_with(".od.example.com"))),
+                    host_allowlist: None,
+                    rate_limit: None,
+                    obtain_func: None,
+                }))
+                .try_bind()
+                .await
+                .unwrap();
+
+            let tls_acceptor = TlsAcceptor::from(acceptor.server_config());
+            let cache = &acceptor.maintenance.manager.cache;
+
+            assert!(
+                duplex_handshake_once(&tls_acceptor, &connector, "bootstrap.example.com").await
+            );
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
+
+            // On-Demand domain obtains and evicts `bootstrap.example.com` (Clock Pass 2 at cap=1).
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "tenant.od.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert!(cache.get_by_name("bootstrap.example.com").await.is_none());
+            assert!(cache.get_by_name("tenant.od.example.com").await.is_some());
+
+            // Even though `OnDemandConfig` rejects `bootstrap.example.com`, `ManagedResolver`
+            // reloads it from FileStorage with 0 new CA calls and restores it to the static tier.
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "bootstrap.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert!(cache.get_by_name("bootstrap.example.com").await.is_some());
+
+            // Prove `bootstrap.example.com` was restored to the static tier (`on_demand = false`):
+            // widen capacity to 2, admit `od2` (unreferenced) and `od3`; `bootstrap.example.com`
+            // must survive On-Demand eviction while `od2` is evicted.
+            cache
+                .set_options(certon::CacheOptions {
+                    capacity: 2,
+                    ..Default::default()
+                })
+                .await;
+            let _ = duplex_handshake_once(&tls_acceptor, &connector, "od2.od.example.com").await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache.get_by_name("od2.od.example.com").await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "od3.od.example.com").await;
+            assert_eq!(cache.count().await, 2);
+            assert!(
+                cache.get_by_name("bootstrap.example.com").await.is_some(),
+                "reloaded static domain must be restored to static tier and survive On-Demand churn"
+            );
+            assert!(cache.get_by_name("od2.od.example.com").await.is_none());
+            assert!(cache.get_by_name("od3.od.example.com").await.is_some());
+        }
+
+        #[tokio::test]
+        async fn retry_missing_certificates_exits_cleanly_when_capacity_evicts_earlier_retried_domain()
+         {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let storage_dir = tempfile::tempdir().unwrap();
+
+            let acme_config = AcmeConfig::builder()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(1)
+                .domains(vec![
+                    "r1.example.com".to_owned(),
+                    "r2.example.com".to_owned(),
+                ])
+                .add_issuer(issuer.clone())
+                .agree_to_tos(false)
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+
+            let (_server_config, maintenance) =
+                AcmeListenerBuilder::<TcpListener<&str>>::build_server_config(
+                    &acme_config,
+                    Duration::from_millis(20),
+                )
+                .await
+                .unwrap();
+
+            // Both `r1` and `r2` succeed during the retry pass, even though `r2` evicts `r1`
+            // from the `capacity = 1` cache; the retry loop must finish rather than thrashing.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                retry_missing_certificates(
+                    Arc::downgrade(&maintenance.manager),
+                    vec!["r1.example.com".to_owned(), "r2.example.com".to_owned()],
+                    Duration::from_millis(20),
+                ),
+            )
+            .await
+            .expect("retry_missing_certificates must terminate once each domain succeeds");
+
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert!(
+                maintenance
+                    .manager
+                    .load_certificate("r1.example.com")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                maintenance
+                    .manager
+                    .load_certificate("r2.example.com")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
 }
