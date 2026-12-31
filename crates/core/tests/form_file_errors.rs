@@ -5,7 +5,7 @@
 use salvo_core::extract::{Extractible, FormFile, FormFiles};
 use salvo_core::http::{ParseError, StatusCode};
 use salvo_core::test::TestClient;
-use salvo_core::{Depot, Request, Router, Service, Writer, handler};
+use salvo_core::{Depot, Request, Router, Service, handler};
 
 fn request() -> Request {
     TestClient::post("http://localhost/")
@@ -16,13 +16,30 @@ fn request() -> Request {
 
 #[tokio::test]
 async fn file_extractors_preserve_byte_and_count_limit_errors() {
+    #[derive(Clone, Copy)]
+    enum LimitMode {
+        Byte,
+        FileCount,
+        PartHeaders,
+    }
+
     for multiple in [false, true] {
-        for byte_limit in [false, true] {
+        for mode in [
+            LimitMode::Byte,
+            LimitMode::FileCount,
+            LimitMode::PartHeaders,
+        ] {
             let mut req = request();
-            if byte_limit {
-                req.set_secure_max_size(8);
-            } else {
-                req.set_form_limits(salvo_core::http::form::FormLimits::new().max_files(0));
+            match mode {
+                LimitMode::Byte => req.set_secure_max_size(8),
+                LimitMode::FileCount => {
+                    req.set_form_limits(salvo_core::http::form::FormLimits::new().max_files(0));
+                }
+                LimitMode::PartHeaders => {
+                    req.set_form_limits(
+                        salvo_core::http::form::FormLimits::new().max_part_headers(0),
+                    );
+                }
             }
             let error = if multiple {
                 FormFiles::extract_with_arg(&mut req, &mut Depot::new(), "files")
