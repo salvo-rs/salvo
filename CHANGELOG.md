@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.5] - 2026-12-31
+
+- Update certon to 0.9.0, saysion to 0.8.1, multra to 3.2.0 and mime-infer to 6.0.2.
+- Align OpenAPI extraction metadata, path templates and container ordering. (#2200)
+- Add session builders, signed and encrypted cookies, proxy trailer forwarding and WebSocket heartbeats. (#2194, #2196, #2190)
+- Fix WebTransport deadlines, HTTP/3 shutdown and cache handling of pre-populated responses. (#2198, #2195, #2197)
+
 ### Migration from rc.4
 
 - Salvo and the examples now require Rust 1.100 or newer. (#2184)

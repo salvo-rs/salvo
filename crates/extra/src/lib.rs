@@ -12,14 +12,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! salvo_extra = { version = "2.0.0-rc.4", default-features = false, features = ["basic-auth", "websocket"] }
+//! salvo_extra = { version = "2.0.0-rc.5", default-features = false, features = ["basic-auth", "websocket"] }
 //! ```
 //!
 //! Or use the `salvo` umbrella crate which re-exports these features:
 //!
 //! ```toml
 //! [dependencies]
-//! salvo = { version = "2.0.0-rc.4", features = ["basic-auth", "websocket"] }
+//! salvo = { version = "2.0.0-rc.5", features = ["basic-auth", "websocket"] }
 //! ```
 //!
 //! # Feature Categories
