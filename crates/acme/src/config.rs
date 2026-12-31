@@ -189,11 +189,30 @@ impl AcmeConfigBuilder {
         self
     }
 
-    /// Sets the cache path for caching certificates.
+    /// Sets the cache path for persisting ACME accounts, certificates, private keys, and locks.
     ///
-    /// This is not a necessary option. Without a cache path or custom storage,
-    /// the obtained certificate will be stored in memory and will need to be
-    /// obtained again when the server is restarted next time.
+    /// This option is optional: without a cache path or custom [`storage`](Self::storage),
+    /// obtained certificates and account keys live only in memory and must be re-issued on
+    /// restart.
+    ///
+    /// # Access Boundary & Deployment Verification
+    ///
+    /// When set, `salvo-acme` stores private keys using [`certon::FileStorage`] at `path`. Never
+    /// use `/tmp`, `%TEMP%`, or an untrusted/shared directory tree:
+    ///
+    /// 1. **Service account & root ACL/mode**: Prepare `path` owned by the dedicated service
+    ///    account with mode `0700` under non-world-writable ancestors on Unix, or configure a
+    ///    protected inheritable DACL on Windows before startup: `icacls <dir> /inheritance:r
+    ///    /grant:r "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`.
+    /// 2. **Subdirectory inheritance**: Confirm newly created `certificates/`, `accounts/`, and
+    ///    `locks/` subdirectories carry `0700` on Unix or inherit the `(OI)(CI)` DACL on Windows
+    ///    without `BUILTIN\Users`, `Authenticated Users`, or `Everyone`.
+    /// 3. **Temporary staging files**: Atomic writes stage data in sibling `.certon-write-*.tmp`
+    ///    files (`0600` on Unix; inherited `(OI)(CI)` DACL on Windows) before renaming into place.
+    /// 4. **Post-rotation two-account check**: After initial issuance and after key rotation or
+    ///    renewal (which replaces `.key` with a new `.tmp` inode), verify the **service account**
+    ///    can read and rotate keys while an **unrelated ordinary account** is denied directory
+    ///    traversal and cannot read `.key` or `.certon-write-*.tmp` files.
     #[inline]
     #[must_use]
     pub fn cache_path(self, path: impl Into<PathBuf>) -> Self {
