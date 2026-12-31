@@ -338,11 +338,36 @@ impl<T> AcmeListenerBuilder<T> {
         }
     }
 
-    /// Sets the cache path for caching certificates.
+    /// Sets the cache path for persisting ACME accounts, certificates, private keys, and locks.
     ///
-    /// This is not a necessary option. Without a cache path or custom storage,
-    /// the obtained certificate will be stored in memory and will need to be
-    /// obtained again when the server is restarted next time.
+    /// This option is optional: without a cache path or custom [`storage`](Self::storage),
+    /// obtained certificates and account keys live only in memory and must be re-issued on
+    /// restart.
+    ///
+    /// # Access Boundary & Deployment Verification
+    ///
+    /// When set, `salvo-acme` uses [`certon::FileStorage`] at `path`. Prepare and verify four
+    /// boundaries in production deployments (never use `/tmp`, `%TEMP%`, or an untrusted tree):
+    ///
+    /// 1. **Service account & root ACL/mode**: On Unix, create `path` owned by the service account
+    ///    with mode `0700` beneath non-world-writable ancestors. On Windows, configure a protected
+    ///    inheritable DACL before startup:
+    ///
+    ///    ```text
+    ///    icacls <dir> /inheritance:r /grant:r ^
+    ///      "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+    ///    ```
+    ///
+    /// 2. **Subdirectory inheritance**: Verify newly created `certificates/`, `acme/`, and `locks/`
+    ///    subdirectories carry `0700` on Unix or inherit the `(OI)(CI)` DACL on Windows with
+    ///    `BUILTIN\Users`, `Authenticated Users`, and `Everyone` absent.
+    /// 3. **Temporary staging files**: Atomic key writes stage `.certon-write-*.tmp` files in the
+    ///    destination directory (`0600` on Unix; inherited `(OI)(CI)` DACL on Windows) prior to
+    ///    rename.
+    /// 4. **Post-rotation two-account check**: After initial issuance and after renewal/rotation
+    ///    replaces `.key` via atomic rename, verify the **service account** can read and rotate
+    ///    keys while an **unrelated ordinary account** cannot traverse `path` or read `.key` or
+    ///    `.certon-write-*.tmp` files.
     #[inline]
     #[must_use]
     pub fn cache_path(self, path: impl Into<PathBuf>) -> Self {

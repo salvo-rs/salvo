@@ -34,6 +34,42 @@
 //! but they are explicit opt-in via [`AcmeConfigBuilder::key_type`] or
 //! [`AcmeListenerBuilder::key_type`].
 //!
+//! ## Key Directory Access Boundaries & Deployment Verification
+//!
+//! Configuring [`AcmeConfigBuilder::cache_path`] or [`AcmeListenerBuilder::cache_path`] backs
+//! persistent ACME storage with [`FileStorage`]. On Unix, `FileStorage` creates subdirectories
+//! with mode `0700` and private keys (`.key`) / lock files with mode `0600`, while existing
+//! ancestor directories keep their permissions; on Windows, ACLs must be configured by the
+//! operator on the root directory before startup. Never point `cache_path` at `/tmp`, `%TEMP%`,
+//! or any untrusted/world-writable directory tree.
+//!
+//! Operators should configure and verify four boundaries at deployment time:
+//!
+//! 1. **Service account ownership & restricted root permissions**:
+//!    - Unix: create `cache_path` owned by the dedicated service account with mode `0700` beneath
+//!      root- or service-owned non-world-writable ancestors.
+//!    - Windows: strip inherited broad principals (`BUILTIN\Users`, `Authenticated Users`,
+//!      `Everyone`) and grant inheritable full control only to the service account, `SYSTEM`, and
+//!      `Administrators`:
+//!
+//!      ```text
+//!      icacls <dir> /inheritance:r /grant:r ^
+//!        "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+//!      ```
+//!
+//! 2. **Directory inheritance for `certificates/`, `acme/`, and `locks/`**: Verify newly created
+//!    `certificates/`, `acme/`, and `locks/` subdirectories carry `0700` on Unix or inherited
+//!    `(OI)(CI)` private ACEs on Windows with no `Users` / `Everyone` grants.
+//! 3. **Temporary staging files (`.certon-write-*.tmp`)**: `FileStorage` stages atomic updates via
+//!    sibling `.certon-write-<random>.tmp` files before renaming them over `.key`. Verify staging
+//!    files are created with mode `0600` on Unix and inherit the restricted `(OI)(CI)` DACL on
+//!    Windows before rename.
+//! 4. **Post-renewal / post-rotation verification with two accounts**: Because renewal replaces
+//!    `.key` with a new `.certon-write-*.tmp` inode via atomic rename, verify both initially and
+//!    after a renewal/rotation that the **service account** can read, write, and rotate keys while
+//!    an **unrelated ordinary account** cannot traverse `cache_path` or read any `.key` or
+//!    `.certon-write-*.tmp` file.
+//!
 //! ## Quick Start - HTTP-01
 //!
 //! ```ignore
