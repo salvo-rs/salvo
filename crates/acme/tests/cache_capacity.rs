@@ -379,7 +379,7 @@ async fn listener_bounded_cache_capacity_evicts_on_demand_preserves_static_and_r
 }
 
 #[tokio::test]
-async fn listener_reloads_evicted_static_domains_when_capacity_is_smaller_than_static_set() {
+async fn listener_preserves_all_static_domains_on_first_handshake_when_capacity_is_smaller() {
     let _ = salvo_core::conn::rustls::default_crypto_provider()
         .as_ref()
         .clone()
@@ -394,7 +394,11 @@ async fn listener_reloads_evicted_static_domains_when_capacity_is_smaller_than_s
         .directory("local", "http://127.0.0.1:1/directory")
         .storage(storage.clone())
         .cache_capacity(1)
-        .domains(vec!["s1.example".to_owned(), "s2.example".to_owned()])
+        .domains(vec![
+            "s1.example".to_owned(),
+            "s2.example".to_owned(),
+            "s3.example".to_owned(),
+        ])
         .ocsp(OcspConfig {
             disable_stapling: true,
             ..Default::default()
@@ -404,7 +408,7 @@ async fn listener_reloads_evicted_static_domains_when_capacity_is_smaller_than_s
         .await
         .unwrap();
 
-    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
 
     let addr = acceptor.holdings()[0]
         .local_addr
@@ -414,21 +418,22 @@ async fn listener_reloads_evicted_static_domains_when_capacity_is_smaller_than_s
     let server = tokio::spawn(Server::new(acceptor).serve(Router::new().goal(ok_handler)));
 
     storage.reset_loads();
-    // `s2.example` is resident and succeeds on the first synchronous lookup.
-    assert!(try_tls_handshake(&client, addr, "s2.example").await);
-    assert_eq!(storage.cert_loads_for("s2.example"), 0);
-
-    // `s1.example` was evicted during startup (`cache_capacity = 1 < 2`); connecting triggers
-    // background reload from Storage without OnDemandConfig and with 0 new CA calls.
-    handshake_until_ready(&client, addr, "s1.example").await;
-    assert!(storage.cert_loads_for("s1.example") >= 1);
-    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+    // Every pre-configured static domain remains protected and succeeds on the very first
+    // synchronous TLS handshake even though `cache_capacity(1) < 3`.
+    for host in ["s1.example", "s2.example", "s3.example"] {
+        assert!(
+            try_tls_handshake(&client, addr, host).await,
+            "static domain {host} must succeed on the first TLS handshake"
+        );
+        assert_eq!(storage.cert_loads_for(host), 0);
+    }
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
 
     server.abort();
 }
 
 #[tokio::test]
-async fn listener_reloads_static_domain_evicted_by_on_demand_when_capacity_equals_static_count() {
+async fn listener_preserves_multi_static_domains_on_first_handshake_under_low_capacity_on_demand() {
     let _ = salvo_core::conn::rustls::default_crypto_provider()
         .as_ref()
         .clone()
@@ -443,7 +448,10 @@ async fn listener_reloads_static_domain_evicted_by_on_demand_when_capacity_equal
         .directory("local", "http://127.0.0.1:1/directory")
         .storage(storage.clone())
         .cache_capacity(1)
-        .add_domain("bootstrap.example")
+        .domains(vec![
+            "bootstrap1.example".to_owned(),
+            "bootstrap2.example".to_owned(),
+        ])
         .ocsp(OcspConfig {
             disable_stapling: true,
             ..Default::default()
@@ -466,19 +474,28 @@ async fn listener_reloads_static_domain_evicted_by_on_demand_when_capacity_equal
         .unwrap();
     let server = tokio::spawn(Server::new(acceptor).serve(Router::new().goal(ok_handler)));
 
-    assert!(try_tls_handshake(&client, addr, "bootstrap.example").await);
-    assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
-
-    // On-Demand domain obtains and evicts `bootstrap.example` from the `capacity = 1` cache.
-    handshake_until_ready(&client, addr, "tenant.od.example").await;
     assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    // Issue two On-Demand certificates under configured `cache_capacity(1)`.
+    // Effective capacity is `2 static + 1 on-demand = 3`, so `od2` evicts `od1` while both
+    // pre-configured static domains remain permanently resident.
+    handshake_until_ready(&client, addr, "od1.od.example").await;
+    handshake_until_ready(&client, addr, "od2.od.example").await;
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 4);
 
     storage.reset_loads();
-    // Reconnecting to `bootstrap.example` (not allowed by `OnDemandConfig`) reloads its persisted
-    // certificate from Storage with 0 new CA issuances.
-    handshake_until_ready(&client, addr, "bootstrap.example").await;
-    assert!(storage.cert_loads_for("bootstrap.example") >= 1);
-    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+    for host in ["bootstrap1.example", "bootstrap2.example", "od2.od.example"] {
+        assert!(
+            try_tls_handshake(&client, addr, host).await,
+            "{host} must succeed on its very first synchronous TLS handshake"
+        );
+        assert_eq!(storage.cert_loads_for(host), 0);
+    }
+    assert!(
+        !try_tls_handshake(&client, addr, "od1.od.example").await,
+        "older On-Demand certificate must be evicted when the On-Demand slot rotates"
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 4);
 
     server.abort();
 }

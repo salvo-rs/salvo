@@ -43,30 +43,22 @@
 //!
 //! - **Default and `0` semantics**: Defaults to `0` (unlimited in-memory capacity); passing `0`
 //!   explicitly also disables capacity-based eviction.
-//! - **Evictable scope**: Capacity eviction applies only to **managed** certificates (`managed =
-//!   true`) in the in-memory [`CertCache`]. When `capacity > 0` and the cache reaches capacity,
-//!   `certon` uses Clock (second-chance) eviction and evicts On-Demand TLS certificates (obtained
-//!   at handshake time via [`OnDemandConfig`]) before pre-configured statically managed ACME
-//!   domains (configured via [`AcmeConfigBuilder::domains`] / [`AcmeConfigBuilder::add_domain`]).
-//!   If no On-Demand entry is available to evict, Clock second-chance prefers unreferenced
-//!   statically managed entries first (clearing `referenced` bits on the first sweep and evicting
-//!   on the second sweep if all candidates were recently referenced) to stay within `capacity`.
-//!   Persisted certificates and private keys in [`Storage`] / [`FileStorage`] are **never** deleted
-//!   by cache eviction and are reloaded on subsequent demand without re-issuing from the CA.
-//! - **Sizing for static domains**: To keep all pre-configured static `domains` permanently
-//!   resident in memory (avoiding cache-miss reload handshakes and keeping all static domains
-//!   continuously in the in-memory renewal loop), set `cache_capacity` to `0` (unlimited), `>=
-//!   domains.len()` (without On-Demand TLS), or `>= domains.len() + 1` (when combined with
-//!   [`OnDemandConfig`]). When `0 < cache_capacity <= domains.len()`, an evicted static domain's
-//!   persisted certificate in [`Storage`] is preserved and reloaded into memory in the background
-//!   on a subsequent TLS handshake for that domain without CA re-issuance.
-//! - **When cached entries may exceed `capacity`**: Unmanaged static certificates (`managed =
-//!   false`, such as certificates manually imported into [`CertCache`]) are protected from
-//!   eviction. If protected unmanaged entries exceed `capacity`, all of them remain resident; if
-//!   all cached entries at or above `capacity` are protected unmanaged certificates, a subsequent
-//!   managed or On-Demand admission can still add one evictable managed entry (`unmanaged_count +
-//!   1`), with later managed admissions evicting from the managed pool while leaving protected
-//!   entries intact.
+//! - **Evictable scope & protected static floor**: Capacity eviction applies only to the in-memory
+//!   [`CertCache`] and never deletes persisted certificates or private keys in [`Storage`] /
+//!   [`FileStorage`] (which remain available to reload on demand without CA re-issuance).
+//!   Pre-configured static ACME domains (configured via [`AcmeConfigBuilder::domains`] /
+//!   [`AcmeConfigBuilder::add_domain`]) are protected from capacity-induced TLS service loss: when
+//!   `capacity > 0`, `salvo-acme` enforces an effective in-memory capacity floor of at least
+//!   `unique_static_domains` (or `unique_static_domains + 1` when [`OnDemandConfig`] is enabled).
+//!   Capacity eviction therefore evicts On-Demand TLS certificates via `certon`'s Clock
+//!   (second-chance) policy while keeping every pre-configured static domain resident for immediate
+//!   first-handshake TLS resolution and continuous background renewal.
+//! - **When cached entries may exceed `capacity`**: Total cached certificates in memory can exceed
+//!   a non-zero configured `capacity` when the pre-configured static domain set exceeds `capacity`
+//!   (or equals `capacity` when [`OnDemandConfig`] is enabled, due to the `+ 1` On-Demand slot), or
+//!   when protected unmanaged static certificates (`managed = false`, manually imported into
+//!   [`CertCache`]) exceed the effective capacity (including admitting one evictable managed entry
+//!   when all resident entries at or above capacity are unmanaged).
 //!
 //! ## Key Directory Access Boundaries & Deployment Verification
 //!

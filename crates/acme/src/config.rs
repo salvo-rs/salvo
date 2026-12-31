@@ -248,38 +248,31 @@ impl AcmeConfigBuilder {
     /// memory, and remain available to reload from storage on subsequent demand without requesting
     /// a new certificate from the ACME CA.
     ///
-    /// When `capacity > 0` and the cache reaches capacity, `certon` evicts a **managed**
-    /// certificate (`managed = true`) using Clock (second-chance) eviction, evicting On-Demand TLS
-    /// certificates (obtained at handshake time via [`on_demand`](Self::on_demand)) before
-    /// pre-configured statically managed ACME certificates (configured via
-    /// [`domains`](Self::domains) / [`add_domain`](Self::add_domain)). If no On-Demand entry is
-    /// available to evict, Clock second-chance prefers unreferenced statically managed entries
-    /// first (clearing `referenced` bits on the first sweep and evicting on the second sweep if
-    /// all candidates were recently referenced) so managed memory remains bounded.
-    ///
-    /// # Sizing for Static Domains
-    ///
-    /// To keep all pre-configured static [`domains`](Self::domains) permanently resident in memory
-    /// (avoiding cache-miss reload handshakes and keeping all static domains continuously in the
-    /// in-memory renewal loop), set `cache_capacity` to `0` (unlimited), `>= domains.len()`
-    /// (without On-Demand TLS), or `>= domains.len() + 1` (when combined with
-    /// [`on_demand`](Self::on_demand)). When `0 < cache_capacity <= domains.len()`, an evicted
-    /// static domain's persisted certificate in [`Storage`] is preserved and reloaded into memory
-    /// in the background on a subsequent TLS handshake for that domain without re-issuing from the
-    /// CA.
+    /// Pre-configured static ACME [`domains`](Self::domains) (configured via
+    /// [`domains`](Self::domains) / [`add_domain`](Self::add_domain)) are protected from
+    /// capacity-induced TLS service loss: when `capacity > 0`, `salvo-acme` enforces an effective
+    /// in-memory cache floor of at least `unique_static_domains` (or `unique_static_domains + 1`
+    /// when [`on_demand`](Self::on_demand) is enabled so at least one evictable On-Demand serving
+    /// slot is available alongside all static domains). As a result, capacity-based eviction in
+    /// `salvo-acme` evicts On-Demand TLS certificates using `certon`'s Clock (second-chance)
+    /// policy while keeping every pre-configured static domain resident for synchronous
+    /// first-handshake TLS resolution and continuous background renewal.
     ///
     /// # When Cached Entries May Exceed `capacity`
     ///
-    /// Unmanaged static certificates (`managed = false`, such as certificates manually imported
-    /// into [`CertCache`](crate::CertCache)) are **protected** from eviction and are never removed
-    /// by capacity enforcement. Consequently:
+    /// The total number of certificates in the in-memory `CertCache` can exceed a non-zero
+    /// configured `capacity` in two situations:
     ///
-    /// - If the number of protected unmanaged certificates exceeds `capacity`, all of them remain
-    ///   resident and the total cached count exceeds `capacity`.
-    /// - If all currently cached entries at or above `capacity` are protected unmanaged
-    ///   certificates, a subsequent managed or On-Demand admission can still add **one** evictable
-    ///   managed entry (bringing the total to `unmanaged_count + 1`), while further managed
-    ///   admissions evict from the managed pool without disturbing protected entries.
+    /// - **Pre-configured static [`domains`](Self::domains) exceed `capacity`** (or equal
+    ///   `capacity` when [`on_demand`](Self::on_demand) is enabled): the effective capacity floor
+    ///   retains all unique pre-configured static domains (plus one On-Demand slot when
+    ///   [`on_demand`](Self::on_demand) is enabled) so configured domains never lose TLS serving
+    ///   capability.
+    /// - **Protected unmanaged static certificates (`managed = false`)**: certificates manually
+    ///   imported into [`CertCache`](crate::CertCache) are never evicted by `certon`; if they
+    ///   exceed the effective capacity, all of them stay resident, and when all resident entries at
+    ///   or above capacity are unmanaged, one additional evictable managed entry can still be
+    ///   admitted (`unmanaged_count + 1`).
     #[inline]
     #[must_use]
     pub fn cache_capacity(mut self, capacity: usize) -> Self {
@@ -403,6 +396,27 @@ impl AcmeConfigBuilder {
 
         self.sync_http01_distributed();
         Ok(self)
+    }
+
+    /// Computes the effective [`certon::CertCache`] capacity so pre-configured static
+    /// [`domains`](Self::domains) never lose residency or synchronous TLS serving capability.
+    pub(crate) fn effective_cache_capacity(&self) -> usize {
+        if self.cache_capacity == 0 {
+            return 0;
+        }
+        let unique_static_domains = self
+            .domains
+            .iter()
+            .map(|domain| domain.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let min_capacity = if self.on_demand.is_some() {
+            unique_static_domains.saturating_add(1)
+        } else {
+            unique_static_domains
+        };
+        self.cache_capacity.max(min_capacity)
     }
 
     pub(crate) fn sync_http01_distributed(&self) {
@@ -569,6 +583,28 @@ mod tests {
 
         let unlimited = bounded.cache_capacity(0).tls_alpn01_challenge();
         assert_eq!(unlimited.cache_capacity, 0);
+        assert_eq!(unlimited.effective_cache_capacity(), 0);
+    }
+
+    #[test]
+    fn test_effective_cache_capacity_protects_static_domains_and_on_demand_slot() {
+        let static_only = AcmeConfig::builder()
+            .cache_capacity(1)
+            .add_domain("One.Example.com")
+            .add_domain("one.example.com.")
+            .add_domain("two.example.com")
+            .build()
+            .unwrap();
+        assert_eq!(static_only.cache_capacity, 1);
+        assert_eq!(static_only.effective_cache_capacity(), 2);
+
+        let with_on_demand = static_only.on_demand(Arc::new(OnDemandConfig {
+            decision_func: None,
+            host_allowlist: None,
+            rate_limit: None,
+            obtain_func: None,
+        }));
+        assert_eq!(with_on_demand.effective_cache_capacity(), 3);
     }
     #[test]
     fn invalid_renewal_window_is_rejected_before_binding() {

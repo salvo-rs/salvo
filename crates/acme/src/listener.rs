@@ -119,10 +119,11 @@ impl ResolvesServerCert for ManagedResolver {
             None
         } else {
             hello.server_name().and_then(|name| {
-                if name.bytes().all(|b| !b.is_ascii_uppercase()) {
-                    self.static_domains.get(name).cloned()
+                let trimmed = name.trim_end_matches('.');
+                if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    self.static_domains.get(trimmed).cloned()
                 } else {
-                    let lower = name.to_ascii_lowercase();
+                    let lower = trimmed.to_ascii_lowercase();
                     self.static_domains.get(lower.as_str()).cloned()
                 }
             })
@@ -453,20 +454,15 @@ impl<T> AcmeListenerBuilder<T> {
     /// Defaults to `0` (unlimited in-memory capacity); passing `0` explicitly also disables
     /// eviction limits.
     ///
-    /// Capacity eviction only removes **managed** entries from the in-memory `CertCache` (using
-    /// Clock second-chance eviction, evicting On-Demand TLS certificates before pre-configured
-    /// statically managed ACME domains, and preferring unreferenced statically managed entries
-    /// before clearing `referenced` bits to evict on a second sweep when no On-Demand entry is
-    /// available) and never deletes persisted certificates or keys in [`Storage`]. To keep all
-    /// pre-configured static `domains` permanently resident in memory, set `cache_capacity` to
-    /// `0` (unlimited), `>= domains.len()` (without On-Demand TLS), or `>= domains.len() + 1`
-    /// (when combined with `on_demand`); when `0 < cache_capacity <= domains.len()`, an evicted
-    /// static domain is preserved in [`Storage`] and reloaded in the background on a subsequent
-    /// TLS handshake without CA re-issuance. Protected unmanaged static certificates (`managed =
-    /// false`) are never evicted and may cause the total cached certificate count to exceed
-    /// `capacity` (including allowing one additional evictable managed entry when all existing
-    /// entries are protected unmanaged certificates). See [`AcmeConfigBuilder::cache_capacity`]
-    /// for details.
+    /// Capacity eviction applies only to the in-memory `CertCache` (using Clock second-chance
+    /// eviction over On-Demand TLS certificates) and never deletes persisted certificates or keys
+    /// in [`Storage`]. Pre-configured static `domains` are protected from capacity-induced service
+    /// loss: when `capacity > 0`, `salvo-acme` raises the effective cache capacity floor to at
+    /// least `unique_static_domains` (or `unique_static_domains + 1` when `on_demand` is enabled
+    /// so On-Demand admissions never evict static domains). Total cached entries may therefore
+    /// exceed `capacity` when pre-configured static `domains` (or manually imported unmanaged
+    /// `managed = false` certificates) exceed `capacity`. See
+    /// [`AcmeConfigBuilder::cache_capacity`] for details.
     #[inline]
     #[must_use]
     pub fn cache_capacity(self, capacity: usize) -> Self {
@@ -643,10 +639,11 @@ impl<T> AcmeListenerBuilder<T> {
         // Add the default ACME issuer.
         issuers.push(Arc::new(super::solvers::AcmeIssuer(acme_issuer)));
 
+        let effective_capacity = config.effective_cache_capacity();
         let mut certon_builder = certon::CertManager::builder()
             .storage(storage)
             .cache(cache)
-            .cache_capacity(config.cache_capacity)
+            .cache_capacity(effective_capacity)
             .issuers(issuers)
             .renewal_window_ratio(config.renewal_window_ratio)
             .key_type(config.key_type)
@@ -665,9 +662,10 @@ impl<T> AcmeListenerBuilder<T> {
         check_duration: Duration,
     ) -> CoreResult<(ServerConfig, Arc<AcmeMaintenance>)> {
         // Build the cert resolver backed by certon's cache.
+        let effective_capacity = config.effective_cache_capacity();
         let cache = certon::CertCache::new(certon::CacheOptions {
             renew_check_interval: check_duration,
-            capacity: config.cache_capacity,
+            capacity: effective_capacity,
             ..Default::default()
         });
         let manager_slot: Arc<OnceLock<Weak<certon::CertManager>>> = Arc::new(OnceLock::new());
@@ -704,11 +702,13 @@ impl<T> AcmeListenerBuilder<T> {
             manager: certon_manager,
             tasks: Mutex::new(Vec::new()),
         });
-        let static_domains = if config.cache_capacity > 0 && !config.domains.is_empty() {
+        let static_domains = if !config.domains.is_empty() {
             config
                 .domains
                 .iter()
-                .map(|domain| Arc::<str>::from(domain.to_ascii_lowercase()))
+                .map(|domain| domain.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|domain| !domain.is_empty())
+                .map(Arc::<str>::from)
                 .collect()
         } else {
             HashSet::new()
@@ -1235,6 +1235,40 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn review_two_domains() {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+            let storage_dir = tempfile::tempdir().unwrap();
+            let cfg = AcmeConfig::builder()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(1)
+                .add_domain("one.example.com")
+                .add_domain("two.example.com")
+                .add_issuer(issuer.clone())
+                .agree_to_tos(false)
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let (server, maintenance) =
+                AcmeListenerBuilder::<TcpListener<&str>>::build_server_config(
+                    &cfg,
+                    Duration::from_secs(600),
+                )
+                .await
+                .unwrap();
+            maintenance.manager.manage(&cfg.domains).await.unwrap();
+            let tls = TlsAcceptor::from(Arc::new(server));
+            let a = duplex_handshake_once(&tls, &connector, "one.example.com").await;
+            let b = duplex_handshake_once(&tls, &connector, "two.example.com").await;
+            assert!(a && b, "one={a} two={b}");
+        }
+
+        #[tokio::test]
         async fn full_cache_evicts_unreferenced_on_demand_and_reloads_from_storage() {
             let _ = default_crypto_provider().as_ref().clone().install_default();
 
@@ -1475,7 +1509,83 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn static_domains_exceeding_capacity_spawn_no_retry_task_and_reload_on_handshake() {
+        async fn static_domains_exceeding_configured_capacity_all_stay_resident_on_first_handshake()
+        {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+            let storage_dir = tempfile::tempdir().unwrap();
+
+            let acceptor = TcpListener::new("127.0.0.1:0")
+                .acme()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(1)
+                .domains(vec![
+                    "s1.example.com".to_owned(),
+                    "s2.example.com".to_owned(),
+                    "s3.example.com".to_owned(),
+                ])
+                .add_issuer(issuer.clone())
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .try_bind()
+                .await
+                .unwrap();
+
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                acceptor
+                    .maintenance
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1,
+                "startup must not spawn retry_missing_certificates when all static domains succeed"
+            );
+            // All 3 protected static domains remain resident (exceeding configured capacity 1).
+            assert_eq!(acceptor.maintenance.manager.cache.count().await, 3);
+
+            let tls_acceptor = TlsAcceptor::from(acceptor.server_config());
+            for host in ["s1.example.com", "s2.example.com", "s3.example.com"] {
+                assert!(
+                    duplex_handshake_once(&tls_acceptor, &connector, host).await,
+                    "pre-configured static domain {host} must succeed on the first TLS handshake"
+                );
+            }
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
+
+            // Defense-in-depth: if a static certificate is manually removed from CertCache,
+            // `ManagedResolver` reloads it from FileStorage without calling the CA again.
+            let s1_hash = acceptor
+                .maintenance
+                .manager
+                .cache
+                .get_by_name("s1.example.com")
+                .await
+                .unwrap()
+                .hash;
+            acceptor.maintenance.manager.cache.remove(&s1_hash).await;
+            assert!(
+                acceptor
+                    .maintenance
+                    .manager
+                    .cache
+                    .get_by_name("s1.example.com")
+                    .await
+                    .is_none()
+            );
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "s1.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(acceptor.maintenance.manager.cache.count().await, 3);
+        }
+
+        #[tokio::test]
+        async fn multi_static_domains_with_low_capacity_and_on_demand_preserve_first_handshake() {
             let _ = default_crypto_provider().as_ref().clone().install_default();
 
             let issuer = CountingIssuer::new();
@@ -1496,63 +1606,6 @@ mod tests {
                     disable_stapling: true,
                     ..Default::default()
                 })
-                .try_bind()
-                .await
-                .unwrap();
-
-            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                acceptor
-                    .maintenance
-                    .tasks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .len(),
-                1,
-                "capacity eviction during startup must not spawn retry_missing_certificates"
-            );
-            assert_eq!(acceptor.maintenance.manager.cache.count().await, 1);
-
-            let tls_acceptor = TlsAcceptor::from(acceptor.server_config());
-            // `s2.example.com` is currently resident and succeeds on the first attempt.
-            assert!(duplex_handshake_once(&tls_acceptor, &connector, "s2.example.com").await);
-            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
-
-            // `s1.example.com` was evicted at startup; handshake miss reloads it from FileStorage
-            // without any OnDemandConfig and with zero new CA issuances.
-            duplex_handshake_until_ready(&tls_acceptor, &connector, "s1.example.com").await;
-            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(acceptor.maintenance.manager.cache.count().await, 1);
-            assert!(
-                acceptor
-                    .maintenance
-                    .manager
-                    .cache
-                    .get_by_name("s1.example.com")
-                    .await
-                    .is_some()
-            );
-        }
-
-        #[tokio::test]
-        async fn static_domain_evicted_by_on_demand_reloads_into_static_tier_without_ca_call() {
-            let _ = default_crypto_provider().as_ref().clone().install_default();
-
-            let issuer = CountingIssuer::new();
-            let connector = issuer.client_connector();
-            let storage_dir = tempfile::tempdir().unwrap();
-
-            let acceptor = TcpListener::new("127.0.0.1:0")
-                .acme()
-                .directory("local", "http://127.0.0.1:1/directory")
-                .cache_path(storage_dir.path())
-                .cache_capacity(1)
-                .add_domain("bootstrap.example.com")
-                .add_issuer(issuer.clone())
-                .ocsp(OcspConfig {
-                    disable_stapling: true,
-                    ..Default::default()
-                })
                 .on_demand(Arc::new(OnDemandConfig {
                     decision_func: Some(Arc::new(|name| name.ends_with(".od.example.com"))),
                     host_allowlist: None,
@@ -1565,49 +1618,29 @@ mod tests {
 
             let tls_acceptor = TlsAcceptor::from(acceptor.server_config());
             let cache = &acceptor.maintenance.manager.cache;
-
-            assert!(
-                duplex_handshake_once(&tls_acceptor, &connector, "bootstrap.example.com").await
-            );
-            assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
-
-            // On-Demand domain obtains and evicts `bootstrap.example.com` (Clock Pass 2 at cap=1).
-            duplex_handshake_until_ready(&tls_acceptor, &connector, "tenant.od.example.com").await;
             assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
-            assert!(cache.get_by_name("bootstrap.example.com").await.is_none());
-            assert!(cache.get_by_name("tenant.od.example.com").await.is_some());
-
-            // Even though `OnDemandConfig` rejects `bootstrap.example.com`, `ManagedResolver`
-            // reloads it from FileStorage with 0 new CA calls and restores it to the static tier.
-            duplex_handshake_until_ready(&tls_acceptor, &connector, "bootstrap.example.com").await;
-            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
-            assert!(cache.get_by_name("bootstrap.example.com").await.is_some());
-
-            // Prove `bootstrap.example.com` was restored to the static tier (`on_demand = false`):
-            // widen capacity to 2, admit `od2` (unreferenced) and `od3`; `bootstrap.example.com`
-            // must survive On-Demand eviction while `od2` is evicted.
-            cache
-                .set_options(certon::CacheOptions {
-                    capacity: 2,
-                    ..Default::default()
-                })
-                .await;
-            let _ = duplex_handshake_once(&tls_acceptor, &connector, "od2.od.example.com").await;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while cache.get_by_name("od2.od.example.com").await.is_none() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            duplex_handshake_until_ready(&tls_acceptor, &connector, "od3.od.example.com").await;
             assert_eq!(cache.count().await, 2);
-            assert!(
-                cache.get_by_name("bootstrap.example.com").await.is_some(),
-                "reloaded static domain must be restored to static tier and survive On-Demand churn"
-            );
+
+            // Churn through multiple On-Demand domains under configured `cache_capacity(1)`.
+            // Effective capacity is `2 static + 1 on-demand = 3`, so On-Demand entries evict
+            // earlier On-Demand entries while both static domains stay permanently resident.
+            for host in [
+                "od1.od.example.com",
+                "od2.od.example.com",
+                "od3.od.example.com",
+            ] {
+                duplex_handshake_until_ready(&tls_acceptor, &connector, host).await;
+            }
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 5);
+            assert_eq!(cache.count().await, 3);
+            assert!(cache.get_by_name("od1.od.example.com").await.is_none());
             assert!(cache.get_by_name("od2.od.example.com").await.is_none());
             assert!(cache.get_by_name("od3.od.example.com").await.is_some());
+
+            // Both static domains succeed immediately on their very first TLS handshake.
+            assert!(duplex_handshake_once(&tls_acceptor, &connector, "s1.example.com").await);
+            assert!(duplex_handshake_once(&tls_acceptor, &connector, "s2.example.com").await);
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 5);
         }
 
         #[tokio::test]
@@ -1642,6 +1675,15 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // Force raw cache capacity to 1 to exercise eviction during a multi-domain retry batch.
+            maintenance
+                .manager
+                .cache
+                .set_options(certon::CacheOptions {
+                    capacity: 1,
+                    ..Default::default()
+                })
+                .await;
 
             // Both `r1` and `r2` succeed during the retry pass, even though `r2` evicts `r1`
             // from the `capacity = 1` cache; the retry loop must finish rather than thrashing.
