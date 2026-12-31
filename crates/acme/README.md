@@ -45,6 +45,14 @@ This is an official crate, so you can enable it in `Cargo.toml` like this:
 salvo = { version = "*", features = ["acme"] }
 ```
 
+## In-Memory Certificate Cache Capacity
+
+`AcmeConfig::cache_capacity` and `AcmeListenerBuilder::cache_capacity` configure the maximum number of certificates retained in `certon`'s in-memory `CertCache`:
+
+- **Default & `0` (unlimited)**: Defaults to `0` (unlimited capacity, no capacity-based eviction). Passing `0` explicitly also disables eviction limits.
+- **Evictable scope & protected static floor**: Eviction applies exclusively to the in-memory `CertCache`; persisted certificates and private keys in `Storage` (such as `FileStorage` at `cache_path`) are **never** deleted on cache eviction and remain available to reload without CA re-issuance. Pre-configured static ACME domains (`domains` / `add_domain`) are protected from capacity-induced TLS service loss: when `cache_capacity > 0`, `salvo-acme` enforces an effective cache capacity floor of `unique_static_domains` (or `unique_static_domains + 1` when `OnDemandConfig` is enabled). Capacity eviction therefore evicts On-Demand TLS certificates via `certon`'s Clock (second-chance) policy while keeping every pre-configured static domain resident for immediate first-handshake TLS resolution and background renewal.
+- **When total cached certificates may exceed `cache_capacity`**: The in-memory certificate count can exceed a non-zero `cache_capacity` when pre-configured static `domains` exceed `cache_capacity` (or equal `cache_capacity` alongside `OnDemandConfig`), or when manually imported unmanaged static certificates (`managed = false` in `CertCache`, which are also protected from eviction) exceed the effective capacity (including admitting one evictable managed entry when all resident entries at or above capacity are unmanaged).
+
 ## Key Directory Access Boundaries & Deployment Verification
 
 When [`cache_path`](https://docs.rs/salvo-acme/latest/salvo_acme/struct.AcmeConfig.html#method.cache_path) is configured, `salvo-acme` persists ACME account private keys, certificate private keys (`.key`), certificates (`.crt`), and advisory lock files through `certon::FileStorage`. On Unix, `FileStorage` creates directories with mode `0700` and private keys/lock files with mode `0600`, while ancestor directories retain their existing permissions; on Windows, ACLs must be configured by the operator on the cache directory before first startup.

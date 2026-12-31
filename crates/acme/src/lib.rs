@@ -13,6 +13,8 @@
 //! - **OCSP stapling**: automatic OCSP response fetching and stapling.
 //! - **Multiple key types**: ECDSA P-256/P-384/P-521, RSA, Ed25519.
 //! - **Persistent storage**: pluggable storage backend via [`Storage`].
+//! - **Bounded in-memory cache**: configurable [`CertCache`] capacity via
+//!   [`AcmeConfigBuilder::cache_capacity`] and [`AcmeListenerBuilder::cache_capacity`].
 //! - **Background renewal**: automatic certificate renewal and OCSP refresh.
 //!
 //! Initial certificate management is synchronous. TLS-ALPN-01 validation is
@@ -33,6 +35,30 @@
 //! certificate private keys. RSA key types remain available for compatibility,
 //! but they are explicit opt-in via [`AcmeConfigBuilder::key_type`] or
 //! [`AcmeListenerBuilder::key_type`].
+//!
+//! ## In-Memory Certificate Cache Capacity
+//!
+//! [`AcmeConfigBuilder::cache_capacity`] and [`AcmeListenerBuilder::cache_capacity`] control the
+//! maximum number of certificates retained in the in-memory [`CertCache`]:
+//!
+//! - **Default and `0` semantics**: Defaults to `0` (unlimited in-memory capacity); passing `0`
+//!   explicitly also disables capacity-based eviction.
+//! - **Evictable scope & protected static floor**: Capacity eviction applies only to the in-memory
+//!   [`CertCache`] and never deletes persisted certificates or private keys in [`Storage`] /
+//!   [`FileStorage`] (which remain available to reload on demand without CA re-issuance).
+//!   Pre-configured static ACME domains (configured via [`AcmeConfigBuilder::domains`] /
+//!   [`AcmeConfigBuilder::add_domain`]) are protected from capacity-induced TLS service loss: when
+//!   `capacity > 0`, `salvo-acme` enforces an effective in-memory capacity floor of at least
+//!   `unique_static_domains` (or `unique_static_domains + 1` when [`OnDemandConfig`] is enabled).
+//!   Capacity eviction therefore evicts On-Demand TLS certificates via `certon`'s Clock
+//!   (second-chance) policy while keeping every pre-configured static domain resident for immediate
+//!   first-handshake TLS resolution and continuous background renewal.
+//! - **When cached entries may exceed `capacity`**: Total cached certificates in memory can exceed
+//!   a non-zero configured `capacity` when the pre-configured static domain set exceeds `capacity`
+//!   (or equals `capacity` when [`OnDemandConfig`] is enabled, due to the `+ 1` On-Demand slot), or
+//!   when protected unmanaged static certificates (`managed = false`, manually imported into
+//!   [`CertCache`]) exceed the effective capacity (including admitting one evictable managed entry
+//!   when all resident entries at or above capacity are unmanaged).
 //!
 //! ## Key Directory Access Boundaries & Deployment Verification
 //!
