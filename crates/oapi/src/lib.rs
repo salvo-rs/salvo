@@ -52,6 +52,8 @@ use salvo_core::http::StatusError;
 #[cfg(feature = "rfc9457")]
 use salvo_core::http::{NoExtensions, Problem};
 use salvo_core::writing;
+/// Derive [`EndpointArgRegister`] for `#[derive(Extractible)]` request structs.
+pub use salvo_oapi_macros::EndpointArgRegister;
 #[doc = include_str!("../docs/derive_to_parameters.md")]
 pub use salvo_oapi_macros::ToParameters;
 #[doc = include_str!("../docs/derive_to_response.md")]

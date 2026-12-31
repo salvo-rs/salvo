@@ -183,6 +183,17 @@ pub fn derive_validate(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Internal stateless craft expansion; not a user-facing handler attribute.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn __craft_handler(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as handler::CraftArgs);
+    let input = parse_macro_input!(input as syn::ItemFn);
+    handler::craft_helper(args, input)
+        .unwrap_or_else(|error| error.into_compile_error())
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
@@ -421,15 +432,4 @@ mod tests {
             .to_string()
         );
     }
-}
-
-/// Internal stateless craft expansion; not a user-facing handler attribute.
-#[doc(hidden)]
-#[proc_macro_attribute]
-pub fn __craft_handler(attr: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(attr as handler::CraftArgs);
-    let input = parse_macro_input!(input as syn::ItemFn);
-    handler::craft_helper(args, input)
-        .unwrap_or_else(|error| error.into_compile_error())
-        .into()
 }

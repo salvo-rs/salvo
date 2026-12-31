@@ -43,6 +43,12 @@ fn build_creator_body(
     mut modifiers: Vec<TokenStream>,
     auto_operation_id: TokenStream,
 ) -> DiagResult<TokenStream> {
+    if attr.skip {
+        return Ok(quote! {
+            let _ = components;
+            #oapi::oapi::Operation::skipped()
+        });
+    }
     let opt = Operation::new(attr);
     modifiers.append(opt.modifiers()?.as_mut());
     let mut status_code_tokens = Vec::with_capacity(attr.status_codes.len());
@@ -134,6 +140,11 @@ fn handler_and_metadata(spec: EndpointImplSpec<'_>) -> DiagResult<TokenStream> {
     };
     let creator_body = build_creator_body(salvo, oapi, attr, modifiers, auto_operation_id)?;
     let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let type_data_body = if attr.skip {
+        quote! { ::std::option::Option::None }
+    } else {
+        quote! { ::std::option::Option::Some(&<Self as #metadata_trait>::CREATOR) }
+    };
     Ok(quote! {
         #(#cfg)*
         const _: () = {
@@ -153,7 +164,7 @@ fn handler_and_metadata(spec: EndpointImplSpec<'_>) -> DiagResult<TokenStream> {
             #[#salvo::async_trait]
             impl #impl_generics #salvo::Handler for #type_path #where_clause {
                 fn type_data(&self) -> ::std::option::Option<&(dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync)> {
-                    ::std::option::Option::Some(&<Self as #metadata_trait>::CREATOR)
+                    #type_data_body
                 }
                 #hfn
             }
@@ -214,7 +225,7 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
                 None
             };
 
-            let (hfn, modifiers) = handle_fn(&salvo, &oapi, sig, &reserved)?;
+            let (hfn, modifiers) = handle_fn(&salvo, &oapi, sig, &reserved, attr.skip)?;
             let impl_block = handler_and_metadata(EndpointImplSpec {
                 salvo: &salvo,
                 oapi: &oapi,
@@ -274,15 +285,16 @@ pub(crate) fn generate(mut attr: EndpointAttr, input: Item) -> syn::Result<Token
             let mut implementations = Vec::new();
             for method in methods {
                 let cfg = cfg_attributes(&method.attrs)?;
-                let (hfn, modifiers) = match handle_fn(&salvo, &oapi, &method.sig, &reserved) {
-                    Ok(result) => result,
-                    Err(error) if !cfg.is_empty() => {
-                        let error = error.into_compile_error();
-                        implementations.push(quote! { #(#cfg)* const _: () = { #error }; });
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+                let (hfn, modifiers) =
+                    match handle_fn(&salvo, &oapi, &method.sig, &reserved, attr.skip) {
+                        Ok(result) => result,
+                        Err(error) if !cfg.is_empty() => {
+                            let error = error.into_compile_error();
+                            implementations.push(quote! { #(#cfg)* const _: () = { #error }; });
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                 implementations.push(handler_and_metadata(EndpointImplSpec {
                     salvo: &salvo,
                     oapi: &oapi,
@@ -308,14 +320,18 @@ fn handle_fn(
     oapi: &syn::Path,
     sig: &Signature,
     reserved: &::std::collections::HashSet<String>,
+    skip_oapi: bool,
 ) -> syn::Result<(TokenStream, Vec<TokenStream>)> {
     let mut modifiers = Vec::new();
     let hfn = generate_handle_fn(salvo, sig, reserved, |name, ty| {
-        modifiers.push(quote! {
-            <#ty as #oapi::oapi::EndpointArgRegister>::register(components, operation, #name);
-        });
+        if !skip_oapi {
+            modifiers.push(quote! {
+                <#ty as #oapi::oapi::EndpointArgRegister>::register(components, operation, #name);
+            });
+        }
     })?;
-    if let ReturnType::Type(_, ty) = &sig.output
+    if !skip_oapi
+        && let ReturnType::Type(_, ty) = &sig.output
         && !matches!(salvo_serde_util::proc_macro_util::unwrapped_type(ty), Type::Tuple(tuple) if tuple.elems.is_empty())
     {
         modifiers.push(quote! {
@@ -323,6 +339,115 @@ fn handle_fn(
         });
     }
     Ok((hfn, modifiers))
+}
+
+pub(crate) struct CraftArgs<'a> {
+    dispatch: Ident,
+    creator: Ident,
+    request_lifetime: syn::Lifetime,
+    method: Ident,
+    reserved: TokenStream,
+    attr: EndpointAttr<'a>,
+}
+
+impl syn::parse::Parse for CraftArgs<'_> {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let dispatch = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let creator = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let request_lifetime = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let method = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let reserved;
+        syn::parenthesized!(reserved in input);
+        let reserved = reserved.parse()?;
+        input.parse::<syn::Token![;]>()?;
+        Ok(Self {
+            dispatch,
+            creator,
+            request_lifetime,
+            method,
+            reserved,
+            attr: input.parse()?,
+        })
+    }
+}
+
+pub(crate) fn craft_helper(
+    mut args: CraftArgs,
+    mut helper: syn::ItemFn,
+) -> syn::Result<TokenStream> {
+    let salvo = crate::salvo_crate();
+    let oapi = crate::oapi_crate();
+    let reserved_tokens = &args.reserved;
+    let mut reserved = reserved_identifiers(quote!(#helper #reserved_tokens));
+    let endpoint_type_id = fresh_binding("__salvo_endpoint_type_id", &mut reserved);
+    let (hfn, modifiers) = handle_fn(&salvo, &oapi, &helper.sig, &reserved, args.attr.skip)?;
+    args.attr.doc_comments = Some(CommentAttributes::from_attributes(&helper.attrs).0);
+    args.attr.deprecated = args.attr.deprecated.or_else(|| {
+        helper
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("deprecated"))
+            .then_some(true)
+    });
+    let allow_deprecated = args
+        .attr
+        .deprecated
+        .unwrap_or_default()
+        .then(|| quote!(#[allow(deprecated)]));
+    let method = &args.method;
+    let creator_ident = &args.creator;
+    let auto_operation_id = quote! {
+        components.assign_name_for_type_id(
+            #endpoint_type_id,
+            ::std::any::type_name_of_val(&Self::#method),
+            #oapi::oapi::naming::NameRule::Auto,
+        )
+    };
+    let creator_body = build_creator_body(&salvo, &oapi, &args.attr, modifiers, auto_operation_id)?;
+    let creator = quote! {
+        #allow_deprecated
+        fn #creator_ident(
+            #endpoint_type_id: ::std::any::TypeId,
+            components: &mut #oapi::oapi::Components,
+        ) -> #oapi::oapi::Operation {
+            #creator_body
+        }
+    };
+    let mut creator: syn::ImplItemFn = syn::parse2(creator)?;
+    creator.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
+    creator
+        .attrs
+        .push(syn::parse_quote!(#[allow(non_snake_case)]));
+    let mut dispatch: syn::ImplItemFn = syn::parse2(hfn)?;
+    let lifetime = &args.request_lifetime;
+    dispatch.sig.ident = args.dispatch;
+    dispatch
+        .attrs
+        .push(syn::parse_quote!(#[allow(non_snake_case)]));
+    dispatch.sig.asyncness = None;
+    dispatch.sig.inputs = dispatch.sig.inputs.into_iter().skip(1).collect();
+    for input in &mut dispatch.sig.inputs {
+        if let syn::FnArg::Typed(input) = input
+            && let Type::Reference(reference) = input.ty.as_mut()
+        {
+            reference.lifetime = Some(lifetime.clone());
+        }
+    }
+    dispatch.sig.generics = syn::parse_quote!(<#lifetime>);
+    dispatch.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
+    dispatch.sig.output = syn::parse_quote!(-> ::std::pin::Pin<::std::boxed::Box<
+        dyn ::std::future::Future<Output = ()> + ::std::marker::Send + #lifetime
+    >>);
+    let body = dispatch.block;
+    dispatch.block = syn::parse_quote!({ ::std::boxed::Box::pin(async move #body) });
+    helper
+        .attrs
+        .retain(|attr| !attr.path().is_ident("deprecated"));
+    Ok(quote! { #helper #dispatch #creator })
 }
 
 #[cfg(test)]
@@ -337,7 +462,7 @@ mod tests {
         let salvo: syn::Path = syn::parse_quote!(salvo);
         let oapi: syn::Path = syn::parse_quote!(salvo_oapi);
         let sig: Signature = parse_str("fn hello(name: String)").unwrap();
-        let (hfn, modifiers) = handle_fn(&salvo, &oapi, &sig, &Default::default()).unwrap();
+        let (hfn, modifiers) = handle_fn(&salvo, &oapi, &sig, &Default::default(), false).unwrap();
         let expected_hfn = quote! {
             async fn handle(&self, __macro_gen_req: &mut salvo::Request, __macro_gen_depot: &mut salvo::Depot, __macro_gen_res: &mut salvo::Response, __macro_gen_ctrl: &mut salvo::FlowCtrl) {
                 let name: String = match <String as salvo::Extractible>::extract_with_arg(__macro_gen_req, __macro_gen_depot, "name").await {
@@ -449,113 +574,4 @@ mod conditional_diagnostic_tests {
         assert!(generated.contains("the inputs parameters must be Request"));
         assert!(generated.contains("cfg (all ())"));
     }
-}
-
-pub(crate) struct CraftArgs<'a> {
-    dispatch: Ident,
-    creator: Ident,
-    request_lifetime: syn::Lifetime,
-    method: Ident,
-    reserved: TokenStream,
-    attr: EndpointAttr<'a>,
-}
-
-impl syn::parse::Parse for CraftArgs<'_> {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let dispatch = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let creator = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let request_lifetime = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let method = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let reserved;
-        syn::parenthesized!(reserved in input);
-        let reserved = reserved.parse()?;
-        input.parse::<syn::Token![;]>()?;
-        Ok(Self {
-            dispatch,
-            creator,
-            request_lifetime,
-            method,
-            reserved,
-            attr: input.parse()?,
-        })
-    }
-}
-
-pub(crate) fn craft_helper(
-    mut args: CraftArgs,
-    mut helper: syn::ItemFn,
-) -> syn::Result<TokenStream> {
-    let salvo = crate::salvo_crate();
-    let oapi = crate::oapi_crate();
-    let reserved_tokens = &args.reserved;
-    let mut reserved = reserved_identifiers(quote!(#helper #reserved_tokens));
-    let endpoint_type_id = fresh_binding("__salvo_endpoint_type_id", &mut reserved);
-    let (hfn, modifiers) = handle_fn(&salvo, &oapi, &helper.sig, &reserved)?;
-    args.attr.doc_comments = Some(CommentAttributes::from_attributes(&helper.attrs).0);
-    args.attr.deprecated = args.attr.deprecated.or_else(|| {
-        helper
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("deprecated"))
-            .then_some(true)
-    });
-    let allow_deprecated = args
-        .attr
-        .deprecated
-        .unwrap_or_default()
-        .then(|| quote!(#[allow(deprecated)]));
-    let method = &args.method;
-    let creator_ident = &args.creator;
-    let auto_operation_id = quote! {
-        components.assign_name_for_type_id(
-            #endpoint_type_id,
-            ::std::any::type_name_of_val(&Self::#method),
-            #oapi::oapi::naming::NameRule::Auto,
-        )
-    };
-    let creator_body = build_creator_body(&salvo, &oapi, &args.attr, modifiers, auto_operation_id)?;
-    let creator = quote! {
-        #allow_deprecated
-        fn #creator_ident(
-            #endpoint_type_id: ::std::any::TypeId,
-            components: &mut #oapi::oapi::Components,
-        ) -> #oapi::oapi::Operation {
-            #creator_body
-        }
-    };
-    let mut creator: syn::ImplItemFn = syn::parse2(creator)?;
-    creator.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
-    creator
-        .attrs
-        .push(syn::parse_quote!(#[allow(non_snake_case)]));
-    let mut dispatch: syn::ImplItemFn = syn::parse2(hfn)?;
-    let lifetime = &args.request_lifetime;
-    dispatch.sig.ident = args.dispatch;
-    dispatch
-        .attrs
-        .push(syn::parse_quote!(#[allow(non_snake_case)]));
-    dispatch.sig.asyncness = None;
-    dispatch.sig.inputs = dispatch.sig.inputs.into_iter().skip(1).collect();
-    for input in &mut dispatch.sig.inputs {
-        if let syn::FnArg::Typed(input) = input
-            && let Type::Reference(reference) = input.ty.as_mut()
-        {
-            reference.lifetime = Some(lifetime.clone());
-        }
-    }
-    dispatch.sig.generics = syn::parse_quote!(<#lifetime>);
-    dispatch.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
-    dispatch.sig.output = syn::parse_quote!(-> ::std::pin::Pin<::std::boxed::Box<
-        dyn ::std::future::Future<Output = ()> + ::std::marker::Send + #lifetime
-    >>);
-    let body = dispatch.block;
-    dispatch.block = syn::parse_quote!({ ::std::boxed::Box::pin(async move #body) });
-    helper
-        .attrs
-        .retain(|attr| !attr.path().is_ident("deprecated"));
-    Ok(quote! { #helper #dispatch #creator })
 }

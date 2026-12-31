@@ -2,12 +2,16 @@
 //! destructuring.
 #![allow(missing_docs, clippy::unwrap_used)]
 
+#[cfg(feature = "fs")]
 use std::convert::Infallible;
 
+#[cfg(feature = "fs")]
 use salvo_core::fs::NamedFile;
 use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
-use salvo_oapi::extract::{FormFile, JsonBody, PathParam, QueryParam};
+#[cfg(feature = "multipart")]
+use salvo_oapi::extract::FormFile;
+use salvo_oapi::extract::{JsonBody, PathParam, QueryParam};
 use salvo_oapi::schema::{AnyOf, BasicType, Discriminator, Object, Schema, SchemaType};
 use salvo_oapi::{
     Components, EndpointOutRegister, OpenApi, Operation, RefOr, ToResponse, ToResponses, ToSchema,
@@ -189,6 +193,7 @@ async fn maybe_item(payload: Option<JsonBody<ItemPayload>>) -> Option<Text<Strin
     payload.map(|JsonBody(item)| Text::Plain(item.title))
 }
 
+#[cfg(feature = "multipart")]
 #[endpoint]
 async fn maybe_upload(upload: Option<FormFile>) -> &'static str {
     if upload.is_some() { "uploaded" } else { "none" }
@@ -204,31 +209,37 @@ async fn bounce_permanent() -> Redirect {
     Redirect::with_status_code(StatusCode::MOVED_PERMANENTLY, "/next").unwrap()
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn download() -> Result<NamedFile, Infallible> {
     unreachable!("schema registration check only")
 }
 
+#[cfg(feature = "fs")]
 #[endpoint(status_codes(206))]
 async fn download_range() -> NamedFile {
     unreachable!("schema registration check only")
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn fallible_download() -> salvo_core::Result<NamedFile> {
     NamedFile::open("nonexistent.bin").await
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn json_or_file() -> Result<Json<ItemPayload>, NamedFile> {
     unreachable!("schema registration check only")
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn file_or_json() -> Result<NamedFile, Json<ItemPayload>> {
     unreachable!("schema registration check only")
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn string_or_file() -> Result<String, NamedFile> {
     unreachable!("schema registration check only")
@@ -254,6 +265,7 @@ async fn tuple_or_plain_unfiltered() -> Result<(StatusCode, Json<ItemPayload>), 
     Ok((StatusCode::OK, Json(ItemPayload { title: "ok".into() })))
 }
 
+#[cfg(feature = "fs")]
 #[endpoint]
 async fn tuple_or_file_unfiltered() -> Result<(StatusCode, Json<ItemPayload>), NamedFile> {
     unreachable!("schema registration check only")
@@ -324,20 +336,12 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/items-explicit").post(create_item_explicit_status))
         .push(Router::with_path("/dual-tuples").get(dual_status_tuples))
         .push(Router::with_path("/maybe").post(maybe_item))
-        .push(Router::with_path("/maybe-upload").post(maybe_upload))
         .push(Router::with_path("/bounce").get(bounce))
         .push(Router::with_path("/bounce-permanent").get(bounce_permanent))
-        .push(Router::with_path("/download").get(download))
-        .push(Router::with_path("/download-range").get(download_range))
-        .push(Router::with_path("/maybe-download").get(fallible_download))
-        .push(Router::with_path("/json-or-file").get(json_or_file))
-        .push(Router::with_path("/file-or-json").get(file_or_json))
-        .push(Router::with_path("/string-or-file").get(string_or_file))
         .push(Router::with_path("/anyof-then-string").get(anyof_then_string))
         .push(Router::with_path("/string-then-anyof").get(string_then_anyof))
         .push(Router::with_path("/tuple-or-plain").get(tuple_or_plain))
         .push(Router::with_path("/tuple-or-plain-unfiltered").get(tuple_or_plain_unfiltered))
-        .push(Router::with_path("/tuple-or-file-unfiltered").get(tuple_or_file_unfiltered))
         .push(Router::with_path("/ref-tuple-or-plain").get(ref_tuple_or_plain))
         .push(Router::with_path("/plain-or-ref").get(plain_or_ref_response))
         .push(Router::with_path("/explicit-override-tuple").get(explicit_override_tuple))
@@ -353,6 +357,17 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         .push(Router::with_path("/manual-default-tuple").get(manual_default_in_tuple))
         .push(Router::with_path("/profiles").get(parameterized_media_and_content_headers))
         .push(Router::with_path("/plain/{id}").post(handler_destructure));
+    #[cfg(feature = "multipart")]
+    let router = router.push(Router::with_path("/maybe-upload").post(maybe_upload));
+    #[cfg(feature = "fs")]
+    let router = router
+        .push(Router::with_path("/download").get(download))
+        .push(Router::with_path("/download-range").get(download_range))
+        .push(Router::with_path("/maybe-download").get(fallible_download))
+        .push(Router::with_path("/json-or-file").get(json_or_file))
+        .push(Router::with_path("/file-or-json").get(file_or_json))
+        .push(Router::with_path("/string-or-file").get(string_or_file))
+        .push(Router::with_path("/tuple-or-file-unfiltered").get(tuple_or_file_unfiltered));
     #[cfg(feature = "rfc9457")]
     let router = router.push(Router::with_path("/items-problem").post(create_item_or_problem));
 
@@ -435,18 +450,21 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(maybe_op["responses"]["200"]["content"]["application/xml"].is_object());
     assert!(maybe_op["responses"]["404"].is_object());
 
-    let upload_op = &spec["paths"]["/maybe-upload"]["post"];
-    assert_eq!(upload_op["requestBody"]["required"], false);
-    assert_eq!(
-        upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["upload"]
-            ["format"],
-        "binary"
-    );
-    assert!(
-        upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]
-            .get("required")
-            .is_none()
-    );
+    #[cfg(feature = "multipart")]
+    {
+        let upload_op = &spec["paths"]["/maybe-upload"]["post"];
+        assert_eq!(upload_op["requestBody"]["required"], false);
+        assert_eq!(
+            upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["upload"]
+                ["format"],
+            "binary"
+        );
+        assert!(
+            upload_op["requestBody"]["content"]["multipart/form-data"]["schema"]
+                .get("required")
+                .is_none()
+        );
+    }
 
     // Redirect registers 3xx responses (including 301/303) with Location header and
     // preserves Location on custom 3xx codes filtered via `status_codes(...)`.
@@ -457,84 +475,88 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
     assert!(bounce_perm_op["responses"]["301"]["headers"]["Location"].is_object());
     assert!(bounce_perm_op["responses"]["399"]["headers"]["Location"].is_object());
     assert!(bounce_perm_op["responses"].get("303").is_none());
-    let download_op = &spec["paths"]["/download"]["get"];
-    assert_eq!(
-        download_op["responses"]["200"]["content"]["*/*"]["schema"]["format"],
-        "binary"
-    );
-    assert_eq!(
-        download_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
-        "binary"
-    );
-    assert!(download_op["responses"]["206"]["headers"]["Content-Range"].is_object());
-    assert!(download_op["responses"]["304"].is_object());
-    assert!(download_op["responses"]["304"].get("content").is_none());
-    assert!(download_op["responses"]["412"].is_object());
-    assert!(download_op["responses"]["416"]["headers"]["Content-Range"].is_object());
-    assert!(download_op["responses"].get("404").is_none());
+    #[cfg(feature = "fs")]
+    {
+        let download_op = &spec["paths"]["/download"]["get"];
+        assert_eq!(
+            download_op["responses"]["200"]["content"]["*/*"]["schema"]["format"],
+            "binary"
+        );
+        assert_eq!(
+            download_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
+            "binary"
+        );
+        assert!(download_op["responses"]["206"]["headers"]["Content-Range"].is_object());
+        assert!(download_op["responses"]["304"].is_object());
+        assert!(download_op["responses"]["304"].get("content").is_none());
+        assert!(download_op["responses"]["412"].is_object());
+        assert!(download_op["responses"]["416"]["headers"]["Content-Range"].is_object());
+        assert!(download_op["responses"].get("404").is_none());
 
-    let range_op = &spec["paths"]["/download-range"]["get"];
-    assert_eq!(
-        range_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
-        "binary"
-    );
-    assert!(range_op["responses"].get("200").is_none());
-    assert!(range_op["responses"].get("default").is_none());
+        let range_op = &spec["paths"]["/download-range"]["get"];
+        assert_eq!(
+            range_op["responses"]["206"]["content"]["*/*"]["schema"]["format"],
+            "binary"
+        );
+        assert!(range_op["responses"].get("200").is_none());
+        assert!(range_op["responses"].get("default").is_none());
 
-    let maybe_dl_op = &spec["paths"]["/maybe-download"]["get"];
-    assert!(maybe_dl_op["responses"]["200"].is_object());
-    assert!(maybe_dl_op["responses"]["206"].is_object());
-    assert!(maybe_dl_op["responses"]["default"].is_object());
-    assert!(maybe_dl_op["responses"].get("418").is_none());
+        let maybe_dl_op = &spec["paths"]["/maybe-download"]["get"];
+        assert!(maybe_dl_op["responses"]["200"].is_object());
+        assert!(maybe_dl_op["responses"]["206"].is_object());
+        assert!(maybe_dl_op["responses"]["default"].is_object());
+        assert!(maybe_dl_op["responses"].get("418").is_none());
 
-    // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
-    // preserve both `application/json` (combining `ItemPayload` and the wildcard file
-    // alternative via `anyOf`) and `*/*` on `200` regardless of branch order.
-    for path in ["/json-or-file", "/file-or-json"] {
-        let mixed_op = &spec["paths"][path]["get"];
-        let json_items =
-            mixed_op["responses"]["200"]["content"]["application/json"]["schema"]["anyOf"]
+        // `Result<Json<ItemPayload>, NamedFile>` and `Result<NamedFile, Json<ItemPayload>>`
+        // preserve both `application/json` (combining `ItemPayload` and the wildcard file
+        // alternative via `anyOf`) and `*/*` on `200` regardless of branch order.
+        for path in ["/json-or-file", "/file-or-json"] {
+            let mixed_op = &spec["paths"][path]["get"];
+            let json_items = mixed_op["responses"]["200"]["content"]["application/json"]["schema"]
+                ["anyOf"]
                 .as_array()
                 .unwrap();
-        assert_eq!(json_items.len(), 2, "path={path}");
+            assert_eq!(json_items.len(), 2, "path={path}");
+            assert!(
+                json_items.iter().any(|item| {
+                    item["$ref"] == "#/components/schemas/endpoint_handler_parity.ItemPayload"
+                }),
+                "path={path}"
+            );
+            assert!(
+                json_items
+                    .iter()
+                    .any(|item| item["type"] == "string" && item["format"] == "binary"),
+                "path={path}"
+            );
+            assert_eq!(
+                mixed_op["responses"]["200"]["content"]["*/*"]["schema"]["format"], "binary",
+                "path={path}"
+            );
+            assert_eq!(
+                mixed_op["responses"]["206"]["content"]["*/*"]["schema"]["format"], "binary",
+                "path={path}"
+            );
+        }
+
+        // `Result<String, NamedFile>` also folds the wildcard binary representation into
+        // `text/plain`.
+        let string_file_items = spec["paths"]["/string-or-file"]["get"]["responses"]["200"]
+            ["content"]["text/plain"]["schema"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(string_file_items.len(), 2);
         assert!(
-            json_items.iter().any(|item| {
-                item["$ref"] == "#/components/schemas/endpoint_handler_parity.ItemPayload"
-            }),
-            "path={path}"
-        );
-        assert!(
-            json_items
+            string_file_items
                 .iter()
-                .any(|item| item["type"] == "string" && item["format"] == "binary"),
-            "path={path}"
+                .any(|item| item["type"] == "string" && item.get("format").is_none())
         );
-        assert_eq!(
-            mixed_op["responses"]["200"]["content"]["*/*"]["schema"]["format"], "binary",
-            "path={path}"
-        );
-        assert_eq!(
-            mixed_op["responses"]["206"]["content"]["*/*"]["schema"]["format"], "binary",
-            "path={path}"
+        assert!(
+            string_file_items
+                .iter()
+                .any(|item| item["type"] == "string" && item["format"] == "binary")
         );
     }
-
-    // `Result<String, NamedFile>` also folds the wildcard binary representation into `text/plain`.
-    let string_file_items = spec["paths"]["/string-or-file"]["get"]["responses"]["200"]["content"]
-        ["text/plain"]["schema"]["anyOf"]
-        .as_array()
-        .unwrap();
-    assert_eq!(string_file_items.len(), 2);
-    assert!(
-        string_file_items
-            .iter()
-            .any(|item| item["type"] == "string" && item.get("format").is_none())
-    );
-    assert!(
-        string_file_items
-            .iter()
-            .any(|item| item["type"] == "string" && item["format"] == "binary")
-    );
 
     // Constrained `AnyOf` schemas (with outer `type: object` and `discriminator`) keep their
     // constraints intact without imposing `type: object` onto merged sibling schemas.
@@ -590,11 +612,14 @@ async fn endpoint_registers_optional_args_return_types_and_destructures_inputs()
         "#/components/schemas/endpoint_handler_parity.ItemPayload"
     );
 
-    // Bodyless statuses such as `304 Not Modified` stay bodyless when merging tuple templates.
-    let tuple_file_op = &spec["paths"]["/tuple-or-file-unfiltered"]["get"];
-    assert!(tuple_file_op["responses"]["200"]["content"]["application/json"].is_object());
-    assert!(tuple_file_op["responses"]["200"]["content"]["*/*"].is_object());
-    assert!(tuple_file_op["responses"]["304"].get("content").is_none());
+    #[cfg(feature = "fs")]
+    {
+        // Bodyless statuses such as `304 Not Modified` stay bodyless when merging tuple templates.
+        let tuple_file_op = &spec["paths"]["/tuple-or-file-unfiltered"]["get"];
+        assert!(tuple_file_op["responses"]["200"]["content"]["application/json"].is_object());
+        assert!(tuple_file_op["responses"]["200"]["content"]["*/*"].is_object());
+        assert!(tuple_file_op["responses"]["304"].get("content").is_none());
+    }
 
     // `ToResponse` component `$ref` responses resolve through `components.responses`
     // when merged with overlapping alternatives (`Result<(StatusCode, R), String>` or

@@ -274,7 +274,7 @@ impl Serialize for Parameter {
         }
         if self.examples.is_empty() {
             if let Some(example) = &self.example {
-                map.serialize_entry("example", example)?;
+                map.serialize_entry("example", &crate::openapi::map::OrderedJsonValue(example))?;
             }
         } else {
             map.serialize_entry("examples", &self.examples)?;
@@ -282,8 +282,19 @@ impl Serialize for Parameter {
         if !self.content.is_empty() {
             map.serialize_entry("content", &self.content)?;
         }
-        for (key, value) in &self.extensions {
-            map.serialize_entry(key, value)?;
+        match crate::openapi::map::current_output_order().prop_order {
+            crate::MapOrder::Preserve => {
+                for (key, value) in &self.extensions {
+                    map.serialize_entry(key, &crate::openapi::map::OrderedJsonValue(value))?;
+                }
+            }
+            crate::MapOrder::Sorted => {
+                let mut entries: Vec<(&String, &Value)> = self.extensions.iter().collect();
+                entries.sort_by_key(|(a, _)| *a);
+                for (key, value) in entries {
+                    map.serialize_entry(key, &crate::openapi::map::OrderedJsonValue(value))?;
+                }
+            }
         }
         map.end()
     }

@@ -56,7 +56,12 @@ pub struct Xml {
     pub wrapped: Option<bool>,
 
     /// Optional specification extensions (`x-something`).
-    #[serde(default, skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 

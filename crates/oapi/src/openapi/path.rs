@@ -18,7 +18,12 @@ pub struct Paths {
     #[serde(flatten)]
     paths: PathMap<String, PathItem>,
     /// Optional specification extensions (`x-something`).
-    #[serde(default, skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -27,17 +32,34 @@ impl<'de> Deserialize<'de> for Paths {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = PathMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        let mut result = Self::new();
-        for (name, value) in raw {
-            if name.starts_with("x-") {
-                result.extensions.insert(name, value);
-            } else {
-                let item = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-                result.paths.insert(name, item);
+        struct PathsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PathsVisitor {
+            type Value = Paths;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an OpenAPI Paths object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut result = Paths::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if name.starts_with("x-") {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        result.extensions.insert(name, value);
+                    } else {
+                        let item = map.next_value::<PathItem>()?;
+                        result.paths.insert(name, item);
+                    }
+                }
+                Ok(result)
             }
         }
-        Ok(result)
+
+        deserializer.deserialize_map(PathsVisitor)
     }
 }
 impl Deref for Paths {
@@ -158,58 +180,94 @@ pub struct PathItem {
     pub additional_operations: PropMap<String, Operation>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
 /// Deserializing a [`PathItem`] cannot be derived: the operation map and the extension map are
 /// both `flatten`ed, so serde would hand every unmatched key to *both* of them and an operation
 /// such as `get` would end up duplicated in `extensions`, making the value re-serialize with
-/// repeated keys. Partition the keys explicitly instead.
+/// repeated keys. Partition the keys explicitly instead while streaming nested objects directly
+/// to preserve their property order.
 impl<'de> Deserialize<'de> for PathItem {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        fn field<T, E>(name: &str, value: serde_json::Value) -> Result<T, E>
-        where
-            T: serde::de::DeserializeOwned,
-            E: serde::de::Error,
-        {
-            serde_json::from_value(value)
-                .map_err(|e| E::custom(format!("invalid `{name}` in path item: {e}")))
-        }
+        struct PathItemVisitor;
 
-        let raw = PropMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        let mut item = Self::default();
-        for (key, value) in raw {
-            match &*key {
-                "$ref" => item.ref_location = Some(field("$ref", value)?),
-                "summary" => item.summary = Some(field("summary", value)?),
-                "description" => item.description = Some(field("description", value)?),
-                "servers" => item.servers = field("servers", value)?,
-                "parameters" => item.parameters = field("parameters", value)?,
-                "additionalOperations" => {
-                    item.additional_operations = field("additionalOperations", value)?;
-                }
-                _ => {
-                    // A key naming an operation with a dedicated field goes to `operations`;
-                    // everything else (`x-*` and unknown keys) is kept as an extension.
-                    match serde_json::from_value::<PathItemType>(serde_json::Value::String(
-                        key.clone(),
-                    )) {
-                        Ok(item_type) => {
-                            item.operations
-                                .insert(item_type, field::<Operation, _>(&key, value)?);
+        impl<'de> serde::de::Visitor<'de> for PathItemVisitor {
+            type Value = PathItem;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an OpenAPI PathItem object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut item = PathItem::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match &*key {
+                        "$ref" => item.ref_location = Some(map.next_value()?),
+                        "summary" => item.summary = Some(map.next_value()?),
+                        "description" => item.description = Some(map.next_value()?),
+                        "servers" => item.servers = map.next_value()?,
+                        "parameters" => item.parameters = map.next_value()?,
+                        "additionalOperations" => {
+                            item.additional_operations = map.next_value()?;
                         }
-                        Err(_) => {
-                            item.extensions.insert(key, value);
+                        "get" => {
+                            item.operations
+                                .insert(PathItemType::Get, map.next_value::<Operation>()?);
+                        }
+                        "post" => {
+                            item.operations
+                                .insert(PathItemType::Post, map.next_value::<Operation>()?);
+                        }
+                        "put" => {
+                            item.operations
+                                .insert(PathItemType::Put, map.next_value::<Operation>()?);
+                        }
+                        "delete" => {
+                            item.operations
+                                .insert(PathItemType::Delete, map.next_value::<Operation>()?);
+                        }
+                        "options" => {
+                            item.operations
+                                .insert(PathItemType::Options, map.next_value::<Operation>()?);
+                        }
+                        "head" => {
+                            item.operations
+                                .insert(PathItemType::Head, map.next_value::<Operation>()?);
+                        }
+                        "patch" => {
+                            item.operations
+                                .insert(PathItemType::Patch, map.next_value::<Operation>()?);
+                        }
+                        "trace" => {
+                            item.operations
+                                .insert(PathItemType::Trace, map.next_value::<Operation>()?);
+                        }
+                        "query" => {
+                            item.operations
+                                .insert(PathItemType::Query, map.next_value::<Operation>()?);
+                        }
+                        _ => {
+                            item.extensions.insert(key, map.next_value()?);
                         }
                     }
                 }
+                Ok(item)
             }
         }
-        Ok(item)
+
+        deserializer.deserialize_map(PathItemVisitor)
     }
 }
 

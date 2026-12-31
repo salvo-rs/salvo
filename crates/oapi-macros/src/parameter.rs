@@ -79,6 +79,7 @@ impl TryToTokens for Parameter<'_> {
                     tokens.extend(quote!{
                         {
                             let mut new_parameter = #parameter;
+                            operation.mark_explicit_parameter(new_parameter.name.clone());
                             if let Some(exist_parameter) = operation.parameters.iter_inline_mut().find(|p|p.name == new_parameter.name) {
                                 new_parameter.parameter_in = exist_parameter.parameter_in.clone();
                                 exist_parameter.merge(new_parameter);
@@ -89,13 +90,21 @@ impl TryToTokens for Parameter<'_> {
                     });
                 } else {
                     let parameter = parameter.try_to_token_stream()?;
-                    tokens.extend(quote! { operation.parameters.insert(#parameter); })
+                    tokens.extend(quote! {
+                        {
+                            let new_parameter = #parameter;
+                            operation.mark_explicit_parameter(new_parameter.name.clone());
+                            operation.parameters.insert(new_parameter);
+                        }
+                    })
                 }
             }
             Parameter::Struct(StructParameter { path }) => tokens.extend(quote! {
-                operation.parameters.extend(
-                    <#path as #oapi::oapi::ToParameters>::to_parameters(components)
-                );
+                {
+                    let explicit_params = <#path as #oapi::oapi::ToParameters>::to_parameters(components);
+                    operation.mark_explicit_parameters_from(&explicit_params);
+                    operation.parameters.extend(explicit_params);
+                }
             }),
         }
         Ok(())

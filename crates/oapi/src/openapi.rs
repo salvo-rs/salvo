@@ -11,6 +11,7 @@ mod external_docs;
 mod header;
 pub mod info;
 mod link;
+pub(crate) mod map;
 pub mod operation;
 pub mod parameter;
 pub mod path;
@@ -22,11 +23,10 @@ pub mod server;
 mod tag;
 mod xml;
 
-use std::collections::BTreeSet;
-use std::fmt::{self, Debug, Formatter};
-use std::sync::{LazyLock, OnceLock};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::{self, Debug, Display, Formatter};
+use std::sync::OnceLock;
 
-use regex::Regex;
 use salvo_core::hyper::body::Bytes;
 use salvo_core::{Depot, FlowCtrl, Handler, Router, async_trait};
 use serde::de::{Error, Expected, Visitor};
@@ -41,6 +41,7 @@ pub use self::external_docs::ExternalDocs;
 pub use self::header::Header;
 pub use self::info::{Contact, Info, License};
 pub use self::link::Link;
+pub use self::map::{MapOrder, OutputOrder, PathMap, PropMap, with_output_order};
 pub use self::operation::{Operation, Operations};
 pub use self::parameter::{Parameter, ParameterIn, ParameterStyle, Parameters};
 pub use self::path::{PathItem, PathItemType, Paths};
@@ -67,49 +68,334 @@ pub struct RouterDiagnostic {
     pub issue: RouterIssue,
 }
 
+impl Display for RouterDiagnostic {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.handler {
+            Some(handler) => write!(f, "{} (path `{}` -> `{}`)", self.issue, self.path, handler),
+            None => write!(f, "{} (path `{}`)", self.issue, self.path),
+        }
+    }
+}
+
 /// The kind of problem encountered during an OpenAPI router merge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RouterIssue {
     /// The document version cannot represent this HTTP method.
     UnsupportedMethod(String),
-    /// Another operation already occupies this HTTP method and path.
+    /// Another operation already occupies this HTTP method and exact path.
     DuplicateOperation(String),
     /// The handler can run for any method, which has no OpenAPI equivalent.
     MissingMethod,
-    /// Neither the operation nor its path item declares the route parameter inline.
+    /// Neither the operation nor its path item declares the route parameter as `in: path`.
     MissingParameter(String),
-    /// An inline path parameter has no matching template variable.
+    /// A path parameter has no matching template variable.
     UnknownParameter(String),
+    /// A path parameter is not marked `required: true` as mandated by OpenAPI.
+    OptionalPathParameter(String),
+    /// The route contains an anonymous wildcard capture (such as `{**}`, `{*+}`, `{*?}`, `{*}`)
+    /// that cannot be represented in an OpenAPI path template.
+    AnonymousWildcard {
+        /// Anonymous wildcard token (e.g. `"{**}"`).
+        capture: String,
+        /// Raw route filter chain leading to the endpoint.
+        route: String,
+        /// HTTP method of the endpoint, if specified.
+        method: Option<String>,
+    },
+    /// The route path is malformed or violates OpenAPI Path Templating rules.
+    InvalidPathTemplate {
+        /// Human-readable reason why the template is invalid.
+        reason: String,
+        /// Raw route filter chain leading to the endpoint.
+        route: String,
+        /// HTTP method of the endpoint, if specified.
+        method: Option<String>,
+    },
+    /// Two distinct route templates normalize to the same canonical OpenAPI path hierarchy or
+    /// Salvo-equivalent trailing-slash path.
+    PathCollision {
+        /// The OpenAPI path template already present in the document.
+        existing_path: String,
+        /// The conflicting OpenAPI path template produced by this route.
+        conflicting_path: String,
+        /// HTTP method of the conflicting operation.
+        method: String,
+        /// Whether the existing path also defines an operation for this same HTTP method.
+        same_method: bool,
+    },
+    /// An extractor uses a multi-source fallback or alias rule that OpenAPI cannot accurately
+    /// express without losing constraints, and no explicit OpenAPI override was declared.
+    UnrepresentableExtraction {
+        /// Qualified field path on the extractor struct.
+        field: String,
+        /// Human-readable explanation of why the rule cannot be accurately represented.
+        reason: String,
+    },
 }
 
-static PATH_PARAMETER_NAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{([^}:]+)").expect("invalid regex"));
+impl Display for RouterIssue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedMethod(method) => {
+                write!(
+                    f,
+                    "HTTP method `{method}` is not supported by this OpenAPI version"
+                )
+            }
+            Self::DuplicateOperation(method) => {
+                write!(f, "duplicate `{method}` operation on the same OpenAPI path")
+            }
+            Self::MissingMethod => {
+                write!(
+                    f,
+                    "endpoint has no HTTP method filter and cannot map to OpenAPI"
+                )
+            }
+            Self::MissingParameter(name) => {
+                write!(
+                    f,
+                    "route template parameter `{{{name}}}` has no matching `in: path` parameter"
+                )
+            }
+            Self::UnknownParameter(name) => {
+                write!(
+                    f,
+                    "`in: path` parameter `{name}` does not appear in the route template"
+                )
+            }
+            Self::OptionalPathParameter(name) => {
+                write!(
+                    f,
+                    "`in: path` parameter `{name}` must have `required: true`"
+                )
+            }
+            Self::AnonymousWildcard {
+                capture,
+                route,
+                method,
+            } => {
+                let method_label = method.as_deref().unwrap_or("ANY");
+                write!(
+                    f,
+                    "anonymous wildcard capture `{capture}` in route `{route}` ({method_label}) \
+                     cannot be mapped to an OpenAPI path template; name the capture (e.g. `{{**rest}}`) \
+                     with a matching path parameter or exclude the route via `.oapi_skip()` / `#[endpoint(skip)]`"
+                )
+            }
+            Self::InvalidPathTemplate {
+                reason,
+                route,
+                method,
+            } => {
+                let method_label = method.as_deref().unwrap_or("ANY");
+                write!(
+                    f,
+                    "invalid OpenAPI path template in route `{route}` ({method_label}): {reason}"
+                )
+            }
+            Self::PathCollision {
+                existing_path,
+                conflicting_path,
+                method,
+                same_method,
+            } => {
+                if *same_method {
+                    write!(
+                        f,
+                        "`{method}` operation on `{conflicting_path}` collides after path normalization \
+                         with existing `{method}` operation on `{existing_path}`"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "path template `{conflicting_path}` (`{method}`) collides with existing \
+                         OpenAPI template hierarchy `{existing_path}`"
+                    )
+                }
+            }
+            Self::UnrepresentableExtraction { field, reason } => {
+                write!(
+                    f,
+                    "unrepresentable extraction rule on `{field}`: {reason}; \
+                     declare explicit OpenAPI behavior via `#[salvo(extract(..., oapi = \"explicit\"))]` / \
+                     `#[salvo(extract(..., oapi(source = \"...\", required = ...)))]` or explicit `#[endpoint(...)]` attributes"
+                )
+            }
+        }
+    }
+}
 
-/// The structure of the internal storage object paths.
-#[cfg(not(feature = "preserve-path-order"))]
-pub type PathMap<K, V> = std::collections::BTreeMap<K, V>;
-/// The structure of the internal storage object paths.
-#[cfg(feature = "preserve-path-order")]
-pub type PathMap<K, V> = indexmap::IndexMap<K, V>;
+#[derive(Clone, Default)]
+struct RouteProvenance {
+    raw_segments: Vec<String>,
+    invalid_filters: Vec<String>,
+    had_tail_wildcard: bool,
+    segment_after_tail_wildcard: bool,
+}
 
-/// The structure of the internal storage object properties.
-#[cfg(not(feature = "preserve-prop-order"))]
-pub type PropMap<K, V> = std::collections::BTreeMap<K, V>;
-/// The structure of the internal storage object properties.
-#[cfg(feature = "preserve-prop-order")]
-pub type PropMap<K, V> = indexmap::IndexMap<K, V>;
+impl RouteProvenance {
+    fn display_route(&self, fallback_path: &str) -> String {
+        let non_empty: Vec<&str> = self
+            .raw_segments
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            fallback_path.to_owned()
+        } else {
+            non_empty.join(" -> ")
+        }
+    }
+}
+
+enum TemplateValidationError {
+    AnonymousWildcard(String),
+    Invalid(String),
+}
+
+fn parse_oas_path_template(path: &str) -> Result<Vec<String>, TemplateValidationError> {
+    if !path.starts_with('/') {
+        return Err(TemplateValidationError::Invalid(format!(
+            "OpenAPI path `{path}` must start with `/`"
+        )));
+    }
+    let mut params = Vec::new();
+    let mut seen = HashSet::new();
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '}' => {
+                return Err(TemplateValidationError::Invalid(format!(
+                    "unmatched `}}` in path template `{path}`"
+                )));
+            }
+            '{' => {
+                let mut expr = String::new();
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if inner == '{' {
+                        return Err(TemplateValidationError::Invalid(format!(
+                            "nested `{{` inside template expression in `{path}`"
+                        )));
+                    }
+                    if inner == '/' {
+                        return Err(TemplateValidationError::Invalid(format!(
+                            "`/` is not allowed inside template expression in `{path}`"
+                        )));
+                    }
+                    expr.push(inner);
+                }
+                if !closed {
+                    return Err(TemplateValidationError::Invalid(format!(
+                        "unclosed `{{` in path template `{path}`"
+                    )));
+                }
+                if expr.is_empty() {
+                    return Err(TemplateValidationError::Invalid(format!(
+                        "empty template expression `{{}}` in `{path}`"
+                    )));
+                }
+                if expr.starts_with('*') {
+                    return Err(TemplateValidationError::AnonymousWildcard(format!(
+                        "{{{expr}}}"
+                    )));
+                }
+                if expr.contains(':') || expr.contains('|') {
+                    return Err(TemplateValidationError::Invalid(format!(
+                        "unnormalized constraint expression `{{{expr}}}` in `{path}`"
+                    )));
+                }
+                if !seen.insert(expr.clone()) {
+                    return Err(TemplateValidationError::Invalid(format!(
+                        "duplicate path template parameter `{{{expr}}}` in `{path}`"
+                    )));
+                }
+                params.push(expr);
+            }
+            _ => {}
+        }
+    }
+    Ok(params)
+}
+
+fn canonical_oas_path_signature(path: &str) -> String {
+    let trimmed = if path.len() > 1 {
+        let stripped = path.trim_end_matches('/');
+        if stripped.is_empty() { "/" } else { stripped }
+    } else {
+        path
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            out.push_str("{}");
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_parameter_pointer_token(token: &str) -> std::borrow::Cow<'_, str> {
+    if token.contains('~') {
+        std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+    } else {
+        std::borrow::Cow::Borrowed(token)
+    }
+}
+
+fn resolve_parameter_entry<'a>(
+    entry: &'a RefOr<Parameter>,
+    components: &'a Components,
+) -> Option<&'a Parameter> {
+    let mut current = entry;
+    for _ in 0..16 {
+        match current {
+            RefOr::Type(param) => return Some(param),
+            RefOr::Ref(reference) => {
+                let raw_name = reference
+                    .ref_location
+                    .strip_prefix("#/components/parameters/")?;
+                let decoded = decode_parameter_pointer_token(raw_name);
+                current = components
+                    .parameters
+                    .get(decoded.as_ref())
+                    .or_else(|| components.parameters.get(raw_name))?;
+            }
+        }
+    }
+    None
+}
+
+fn slot_method_name(slot: &OperationSlot) -> String {
+    match slot {
+        OperationSlot::Standard(method) => format!("{method:?}").to_ascii_uppercase(),
+        OperationSlot::Additional(method) => method.clone(),
+    }
+}
+
+fn path_item_has_slot(path_item: &PathItem, slot: &OperationSlot) -> bool {
+    match slot {
+        OperationSlot::Standard(method) => path_item.operations.contains_key(method),
+        OperationSlot::Additional(method) => path_item.additional_operations.contains_key(method),
+    }
+}
 
 #[inline]
 pub(crate) fn prop_map_remove<V>(map: &mut PropMap<String, V>, key: &str) -> Option<V> {
-    #[cfg(feature = "preserve-prop-order")]
-    {
-        map.shift_remove(key)
-    }
-    #[cfg(not(feature = "preserve-prop-order"))]
-    {
-        map.remove(key)
-    }
+    map.remove(key)
 }
 
 // A present JSON null is a value, distinct from an omitted annotation.
@@ -129,9 +415,12 @@ where
 ///
 /// See more details at <https://spec.openapis.org/oas/latest.html#openapi-object>.
 #[non_exhaustive]
-#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[derive(Deserialize, Default, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenApi {
+    #[serde(skip)]
+    output_order: self::map::DocOutputOrder,
+
     /// OpenAPI document version.
     pub openapi: OpenApiVersion,
 
@@ -214,6 +503,61 @@ pub struct OpenApi {
     /// Optional extensions "x-something".
     #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
     pub extensions: PropMap<String, serde_json::Value>,
+}
+
+impl Serialize for OpenApi {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OpenApiSer<'a> {
+            openapi: &'a OpenApiVersion,
+            #[serde(rename = "$self", skip_serializing_if = "str::is_empty")]
+            self_uri: &'a str,
+            info: &'a Info,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            servers: &'a BTreeSet<Server>,
+            paths: &'a Paths,
+            #[serde(skip_serializing_if = "PathMap::is_empty")]
+            webhooks: &'a PathMap<String, RefOr<PathItem>>,
+            #[serde(skip_serializing_if = "Components::is_empty")]
+            components: &'a Components,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            security: &'a BTreeSet<SecurityRequirement>,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            tags: &'a BTreeSet<Tag>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            external_docs: Option<&'a ExternalDocs>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            json_schema_dialect: &'a str,
+            #[serde(
+                skip_serializing_if = "PropMap::is_empty",
+                serialize_with = "self::map::serialize_json_map",
+                flatten
+            )]
+            extensions: &'a PropMap<String, serde_json::Value>,
+        }
+
+        self::map::with_document_output_order(self.output_order.0, || {
+            OpenApiSer {
+                openapi: &self.openapi,
+                self_uri: &self.self_uri,
+                info: &self.info,
+                servers: &self.servers,
+                paths: &self.paths,
+                webhooks: &self.webhooks,
+                components: &self.components,
+                security: &self.security,
+                tags: &self.tags,
+                external_docs: self.external_docs.as_ref(),
+                json_schema_dialect: &self.json_schema_dialect,
+                extensions: &self.extensions,
+            }
+            .serialize(serializer)
+        })
+    }
 }
 
 impl OpenApi {
@@ -314,35 +658,93 @@ impl OpenApi {
         self
     }
 
-    /// Converts this [`OpenApi`] to JSON String. This method essentially calls
-    /// [`serde_json::to_string`] method.
+    /// Configure the [`OutputOrder`] used when serializing this [`OpenApi`] document.
+    #[must_use]
+    pub const fn output_order(mut self, order: OutputOrder) -> Self {
+        self.output_order.0 = order;
+        self
+    }
+
+    /// Mutably update the [`OutputOrder`] used when serializing this [`OpenApi`] document.
+    pub fn set_output_order(&mut self, order: OutputOrder) {
+        self.output_order.0 = order;
+    }
+
+    /// Return the [`OutputOrder`] currently configured on this [`OpenApi`] document.
+    #[must_use]
+    pub const fn get_output_order(&self) -> OutputOrder {
+        self.output_order.0
+    }
+
+    /// Configure [`MapOrder`] for [`PathMap`]s (`paths` and `webhooks`) when serializing this
+    /// [`OpenApi`] document.
+    #[must_use]
+    pub const fn path_order(mut self, order: MapOrder) -> Self {
+        self.output_order.0.path_order = order;
+        self
+    }
+
+    /// Mutably update [`MapOrder`] for [`PathMap`]s (`paths` and `webhooks`).
+    pub fn set_path_order(&mut self, order: MapOrder) {
+        self.output_order.0.path_order = order;
+    }
+
+    /// Configure [`MapOrder`] for [`PropMap`]s and nested JSON object values when serializing
+    /// this [`OpenApi`] document.
+    #[must_use]
+    pub const fn prop_order(mut self, order: MapOrder) -> Self {
+        self.output_order.0.prop_order = order;
+        self
+    }
+
+    /// Mutably update [`MapOrder`] for [`PropMap`]s and nested JSON object values.
+    pub fn set_prop_order(&mut self, order: MapOrder) {
+        self.output_order.0.prop_order = order;
+    }
+
+    /// Converts this [`OpenApi`] to JSON String using its configured [`OutputOrder`].
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    /// Converts this [`OpenApi`] to pretty JSON String. This method essentially calls
-    /// [`serde_json::to_string_pretty`] method.
+    /// Converts this [`OpenApi`] to JSON String using an explicit [`OutputOrder`].
+    pub fn to_json_with(&self, order: OutputOrder) -> Result<String, serde_json::Error> {
+        with_output_order(order, || serde_json::to_string(self))
+    }
+
+    /// Converts this [`OpenApi`] to pretty JSON String using its configured [`OutputOrder`].
     pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
 
+    /// Converts this [`OpenApi`] to pretty JSON String using an explicit [`OutputOrder`].
+    pub fn to_pretty_json_with(&self, order: OutputOrder) -> Result<String, serde_json::Error> {
+        with_output_order(order, || serde_json::to_string_pretty(self))
+    }
+
     cfg_feature! {
         #![feature ="yaml"]
-        /// Converts this [`OpenApi`] to YAML String. This method essentially calls [`serde_norway::to_string`] method.
+        /// Converts this [`OpenApi`] to YAML String using its configured [`OutputOrder`].
         pub fn to_yaml(&self) -> Result<String, serde_norway::Error> {
             serde_norway::to_string(self)
+        }
+
+        /// Converts this [`OpenApi`] to YAML String using an explicit [`OutputOrder`].
+        pub fn to_yaml_with(&self, order: OutputOrder) -> Result<String, serde_norway::Error> {
+            with_output_order(order, || serde_norway::to_string(self))
         }
     }
 
     /// Merge `other` [`OpenApi`] consuming it and resuming its content.
     ///
     /// Merge function will take all `self` nonexistent _`servers`, `paths`, `webhooks`,
-    /// `schemas`, `responses`, `security_schemes`, `security_requirements` and `tags`_ from
-    /// _`other`_ [`OpenApi`].
+    /// `schemas`, `responses`, `security_schemes`, `security_requirements`, `tags` and
+    /// `extensions`_ from _`other`_ [`OpenApi`].
     ///
     /// This function performs a shallow comparison for `paths`, `webhooks`, `schemas`,
     /// `responses` and `security schemes` which means that only _`name`_ and _`path`_ is used
-    /// for comparison. When a match occurs the existing item will be overwritten.
+    /// for comparison. When a match occurs the existing item will be overwritten (extensions keep
+    /// the existing value on collision).
     ///
     /// For _`servers`_, _`tags`_ and _`security_requirements`_ the whole item will be used for
     /// comparison.
@@ -356,6 +758,7 @@ impl OpenApi {
         if !renames.is_empty() {
             self::components::rewrite_paths_schema_refs(&mut other.paths, &renames);
             self::components::rewrite_webhooks_schema_refs(&mut other.webhooks, &renames);
+            self::components::rewrite_extensions_schema_refs(&mut other.extensions, &renames);
         }
         self.paths.append(&mut other.paths);
         for (name, item) in std::mem::take(&mut other.webhooks) {
@@ -363,6 +766,9 @@ impl OpenApi {
         }
         self.security.append(&mut other.security);
         self.tags.append(&mut other.tags);
+        for (name, value) in std::mem::take(&mut other.extensions) {
+            self.extensions.entry(name).or_insert(value);
+        }
         self.deduplicate_auto_operation_ids();
         self
     }
@@ -725,7 +1131,18 @@ impl OpenApi {
     ) -> (Self, Vec<RouterDiagnostic>) {
         let mut node = NormNode::new(router, Default::default());
         let mut diagnostics = Vec::new();
-        self.merge_norm_node(&mut node, base.as_ref(), &mut diagnostics);
+        let mut canonical_paths: HashMap<String, String> = self
+            .paths
+            .keys()
+            .map(|existing| (canonical_oas_path_signature(existing), existing.clone()))
+            .collect();
+        self.merge_norm_node(
+            &mut node,
+            base.as_ref(),
+            &RouteProvenance::default(),
+            &mut canonical_paths,
+            &mut diagnostics,
+        );
         self.deduplicate_auto_operation_ids();
         (self, diagnostics)
     }
@@ -786,6 +1203,8 @@ impl OpenApi {
         &mut self,
         node: &mut NormNode,
         base_path: &str,
+        parent_provenance: &RouteProvenance,
+        canonical_paths: &mut HashMap<String, String>,
         diagnostics: &mut Vec<RouterDiagnostic>,
     ) {
         fn join_path(a: &str, b: &str) -> String {
@@ -798,24 +1217,37 @@ impl OpenApi {
             }
         }
 
-        let path = join_path(base_path, node.path.as_deref().unwrap_or_default());
-        let path_parameter_names = PATH_PARAMETER_NAME_REGEX
-            .captures_iter(&path)
-            .filter_map(|captures| {
-                captures
-                    .iter()
-                    .skip(1)
-                    .map(|capture| {
-                        capture
-                            .expect("regex captures should not be None")
-                            .as_str()
-                            .to_owned()
-                    })
-                    .next()
-            })
-            .collect::<Vec<_>>();
+        if node.metadata.skip {
+            return;
+        }
+
+        let node_segment = node.path.as_deref().unwrap_or_default();
+        let path = join_path(base_path, node_segment);
+        let mut provenance = parent_provenance.clone();
+        provenance
+            .raw_segments
+            .extend(node.raw_filters.iter().cloned());
+        provenance
+            .invalid_filters
+            .extend(node.invalid_filters.iter().cloned());
+        if parent_provenance.had_tail_wildcard && !node_segment.trim_matches('/').is_empty() {
+            provenance.segment_after_tail_wildcard = true;
+        }
+        if node.segment_after_tail_wildcard {
+            provenance.segment_after_tail_wildcard = true;
+        }
+        if node.has_tail_wildcard {
+            provenance.had_tail_wildcard = true;
+        }
 
         if let Some(creator) = node.handler_creator {
+            let mut skipped_cache: Option<bool> = None;
+            let mut is_endpoint_skipped = || {
+                *skipped_cache.get_or_insert_with(|| {
+                    let mut probe = Components::new();
+                    creator(&mut probe).is_oapi_skipped()
+                })
+            };
             let mut report = |issue| {
                 diagnostics.push(RouterDiagnostic {
                     path: path.clone(),
@@ -823,79 +1255,194 @@ impl OpenApi {
                     issue,
                 })
             };
-            // `query` operations and `additionalOperations` were both added in OpenAPI 3.2.
-            // Emitting either into a document that still declares 3.1 would make it invalid,
-            // so drop the slot and tell the user how to opt in.
-            let slot = node.method.clone().filter(|slot| {
-                let requires_3_2 = match slot {
-                    OperationSlot::Standard(PathItemType::Query) => Some("QUERY"),
-                    OperationSlot::Additional(method) => Some(&**method),
-                    OperationSlot::Standard(_) => None,
-                };
-                match requires_3_2 {
-                    Some(method) if self.openapi == OpenApiVersion::Version3_1 => {
-                        report(RouterIssue::UnsupportedMethod(method.to_owned()));
-                        false
-                    }
-                    _ => true,
-                }
-            });
+            let method_opt = node.method.as_ref().map(slot_method_name);
+            let route_display = provenance.display_route(&path);
 
-            if let Some(slot) = slot {
-                let occupied = self.paths.get(&path).is_some_and(|path_item| match &slot {
-                    OperationSlot::Standard(method) => path_item.operations.contains_key(method),
-                    OperationSlot::Additional(method) => {
-                        path_item.additional_operations.contains_key(method)
+            let template_params = if let Some(bad_filter) = provenance.invalid_filters.first() {
+                if !is_endpoint_skipped() {
+                    report(RouterIssue::InvalidPathTemplate {
+                        reason: format!("invalid Salvo path filter `{bad_filter}`"),
+                        route: route_display,
+                        method: method_opt,
+                    });
+                }
+                None
+            } else if provenance.segment_after_tail_wildcard {
+                if !is_endpoint_skipped() {
+                    report(RouterIssue::InvalidPathTemplate {
+                        reason: "path segment cannot follow a tail wildcard capture".to_owned(),
+                        route: route_display,
+                        method: method_opt,
+                    });
+                }
+                None
+            } else {
+                match parse_oas_path_template(&path) {
+                    Ok(params) => Some(params),
+                    Err(TemplateValidationError::AnonymousWildcard(capture)) => {
+                        if !is_endpoint_skipped() {
+                            report(RouterIssue::AnonymousWildcard {
+                                capture,
+                                route: route_display,
+                                method: method_opt,
+                            });
+                        }
+                        None
+                    }
+                    Err(TemplateValidationError::Invalid(reason)) => {
+                        if !is_endpoint_skipped() {
+                            report(RouterIssue::InvalidPathTemplate {
+                                reason,
+                                route: route_display,
+                                method: method_opt,
+                            });
+                        }
+                        None
+                    }
+                }
+            };
+
+            if let Some(path_parameter_names) = template_params {
+                // `query` operations and `additionalOperations` were both added in OpenAPI 3.2.
+                // Emitting either into a document that still declares 3.1 would make it invalid,
+                // so drop the slot and tell the user how to opt in.
+                let slot = node.method.clone().filter(|slot| {
+                    let requires_3_2 = match slot {
+                        OperationSlot::Standard(PathItemType::Query) => Some("QUERY"),
+                        OperationSlot::Additional(method) => Some(&**method),
+                        OperationSlot::Standard(_) => None,
+                    };
+                    match requires_3_2 {
+                        Some(method) if self.openapi == OpenApiVersion::Version3_1 => {
+                            if !is_endpoint_skipped() {
+                                report(RouterIssue::UnsupportedMethod(method.to_owned()));
+                            }
+                            false
+                        }
+                        _ => true,
                     }
                 });
-                if occupied {
-                    let method = match &slot {
-                        OperationSlot::Standard(method) => {
-                            format!("{method:?}").to_ascii_uppercase()
+
+                if let Some(slot) = slot {
+                    let method_name = slot_method_name(&slot);
+                    let canonical = canonical_oas_path_signature(&path);
+                    let collision = match canonical_paths.get(&canonical) {
+                        Some(existing_path) if existing_path != &path => {
+                            let same_method = self
+                                .paths
+                                .get(existing_path)
+                                .is_some_and(|item| path_item_has_slot(item, &slot));
+                            Some(RouterIssue::PathCollision {
+                                existing_path: existing_path.clone(),
+                                conflicting_path: path.clone(),
+                                method: method_name,
+                                same_method,
+                            })
                         }
-                        OperationSlot::Additional(method) => method.clone(),
+                        _ => {
+                            let occupied = self
+                                .paths
+                                .get(&path)
+                                .is_some_and(|item| path_item_has_slot(item, &slot));
+                            occupied.then_some(RouterIssue::DuplicateOperation(method_name))
+                        }
                     };
-                    report(RouterIssue::DuplicateOperation(method));
-                } else {
-                    let mut operation = creator(&mut self.components);
-                    operation.tags.extend(node.metadata.tags.iter().cloned());
-                    if !node.metadata.securities.is_empty() {
-                        operation
-                            .securities
-                            .get_or_insert_default()
-                            .extend(node.metadata.securities.iter().cloned());
-                    }
-                    for p in operation.parameters.iter_inline().filter(|p| {
-                        p.parameter_in == ParameterIn::Path
-                            && !path_parameter_names.contains(&p.name)
-                    }) {
-                        report(RouterIssue::UnknownParameter(p.name.clone()));
-                    }
-                    let path_item = self.paths.entry(path.clone()).or_default();
-                    for name in path_parameter_names {
-                        if !name.starts_with('*')
-                            && !operation.parameters.contains(&name, ParameterIn::Path)
-                            && !path_item.parameters.contains(&name, ParameterIn::Path)
-                        {
-                            report(RouterIssue::MissingParameter(name));
+
+                    if let Some(issue) = collision {
+                        if !is_endpoint_skipped() {
+                            report(issue);
+                        }
+                    } else {
+                        let mut operation = creator(&mut self.components);
+                        if !operation.is_oapi_skipped() {
+                            canonical_paths
+                                .entry(canonical)
+                                .or_insert_with(|| path.clone());
+                            operation.tags.extend(node.metadata.tags.iter().cloned());
+                            if !node.metadata.securities.is_empty() {
+                                operation
+                                    .securities
+                                    .get_or_insert_default()
+                                    .extend(node.metadata.securities.iter().cloned());
+                            }
+
+                            let existing_path_params: Vec<Parameter> = self
+                                .paths
+                                .get(&path)
+                                .map(|item| {
+                                    item.parameters
+                                        .0
+                                        .iter()
+                                        .filter_map(|entry| {
+                                            resolve_parameter_entry(entry, &self.components)
+                                        })
+                                        .filter(|p| p.parameter_in == ParameterIn::Path)
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            operation.materialize_conditional_path_params(
+                                &path_parameter_names,
+                                &existing_path_params,
+                            );
+                            for (field, reason) in operation.drain_unresolved_extraction_issues() {
+                                report(RouterIssue::UnrepresentableExtraction { field, reason });
+                            }
+
+                            let op_path_params: Vec<Parameter> = operation
+                                .parameters
+                                .0
+                                .iter()
+                                .filter_map(|entry| {
+                                    resolve_parameter_entry(entry, &self.components)
+                                })
+                                .filter(|p| p.parameter_in == ParameterIn::Path)
+                                .cloned()
+                                .collect();
+
+                            for p in &op_path_params {
+                                if !path_parameter_names.contains(&p.name) {
+                                    report(RouterIssue::UnknownParameter(p.name.clone()));
+                                } else if p.required != Required::True {
+                                    report(RouterIssue::OptionalPathParameter(p.name.clone()));
+                                }
+                            }
+                            for p in &existing_path_params {
+                                if !path_parameter_names.contains(&p.name) {
+                                    report(RouterIssue::UnknownParameter(p.name.clone()));
+                                } else if p.required != Required::True {
+                                    report(RouterIssue::OptionalPathParameter(p.name.clone()));
+                                }
+                            }
+                            for name in &path_parameter_names {
+                                let declared_in_op = op_path_params.iter().any(|p| &p.name == name);
+                                let declared_in_item =
+                                    existing_path_params.iter().any(|p| &p.name == name);
+                                if !declared_in_op && !declared_in_item {
+                                    report(RouterIssue::MissingParameter(name.clone()));
+                                }
+                            }
+
+                            let path_item = self.paths.entry(path.clone()).or_default();
+                            match slot {
+                                OperationSlot::Standard(method) => {
+                                    path_item.operations.insert(method, operation);
+                                }
+                                OperationSlot::Additional(method) => {
+                                    path_item.additional_operations.insert(method, operation);
+                                }
+                            }
                         }
                     }
-                    match slot {
-                        OperationSlot::Standard(method) => {
-                            path_item.operations.insert(method, operation);
-                        }
-                        OperationSlot::Additional(method) => {
-                            path_item.additional_operations.insert(method, operation);
-                        }
-                    }
+                } else if node.method.is_none() && !is_endpoint_skipped() {
+                    report(RouterIssue::MissingMethod);
                 }
-            } else if node.method.is_none() {
-                report(RouterIssue::MissingMethod);
             }
         }
 
         for child in &mut node.children {
-            self.merge_norm_node(child, &path, diagnostics);
+            self.merge_norm_node(child, &path, &provenance, canonical_paths, diagnostics);
         }
     }
 }

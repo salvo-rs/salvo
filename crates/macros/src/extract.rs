@@ -4,12 +4,35 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
 use syn::{
-    DeriveInput, Error, Expr, ExprLit, ExprPath, Field, Generics, Lit, Meta, MetaNameValue, Token,
-    Type,
+    DeriveInput, Error, Expr, ExprLit, ExprPath, Field, GenericArgument, Generics, Lit, Meta,
+    MetaNameValue, PathArguments, Token, Type,
 };
 
 use crate::serde_util::{self, RenameRule, SerdeValue};
 use crate::{attribute, omit_type_path_lifetimes, salvo_crate};
+
+fn unwrap_option_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = serde_util::proc_macro_util::unwrapped_type(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(serde_util::proc_macro_util::unwrapped_type(inner)),
+        _ => None,
+    }
+}
 
 struct FieldInfo {
     ident: Option<Ident>,
@@ -20,6 +43,8 @@ struct FieldInfo {
     serde_rename: Option<String>,
     serde_aliases: Vec<String>,
     flatten: bool,
+    has_default: bool,
+    is_optional: bool,
 }
 impl TryFrom<&Field> for FieldInfo {
     type Error = Error;
@@ -31,6 +56,8 @@ impl TryFrom<&Field> for FieldInfo {
         let mut aliases = Vec::with_capacity(field.attrs.len());
         let mut rename = None;
         let mut flatten = None;
+        let mut oapi_required_false = false;
+        let mut oapi_has_source = false;
         for attr in attrs {
             if attr.path().is_ident("salvo")
                 && let Ok(Some(metas)) = attribute::find_nested_list(&attr, "extract")
@@ -41,28 +68,40 @@ impl TryFrom<&Field> for FieldInfo {
                 if info.rename.is_some() {
                     rename = info.rename;
                 }
-                // Only override when this attribute actually specified `flatten`,
-                // so a later `#[salvo(extract)]` without it cannot reset an earlier
-                // `flatten = true` back to `None`.
                 if info.flatten.is_some() {
                     flatten = info.flatten;
+                }
+                if let Some((req_false, has_src)) = info.oapi_meta {
+                    oapi_required_false = req_false;
+                    oapi_has_source = has_src;
                 }
             }
         }
         sources.dedup();
         aliases.dedup();
+        if oapi_required_false
+            && !oapi_has_source
+            && !sources.is_empty()
+            && sources.iter().all(|s| s.from == "param")
+        {
+            return Err(Error::new_spanned(
+                field,
+                "`oapi(required = false)` cannot be used on a `from = \"param\"` path parameter because OpenAPI `in: path` parameters must always be `required: true`",
+            ));
+        }
 
-        let (serde_rename, serde_aliases, serde_flatten) = if let Some(SerdeValue {
+        let (serde_rename, serde_aliases, serde_flatten, has_default) = if let Some(SerdeValue {
             rename,
             aliases,
             flatten,
+            is_default,
             ..
         }) =
             serde_util::parse_value_for_deserialize(&field.attrs)?
         {
-            (rename, aliases, flatten)
+            (rename, aliases, flatten, is_default)
         } else {
-            (None, Vec::new(), false)
+            (None, Vec::new(), false, false)
         };
         // `#[serde(flatten)]` drives serde's own content-buffering flatten, which
         // conflicts with Salvo's metadata-driven flattening (the two disagree on
@@ -92,6 +131,8 @@ impl TryFrom<&Field> for FieldInfo {
             }
         }
 
+        let is_optional = unwrap_option_type(&field.ty).is_some();
+
         Ok(Self {
             ident,
             ty: field.ty.clone(),
@@ -101,6 +142,8 @@ impl TryFrom<&Field> for FieldInfo {
             serde_rename,
             serde_aliases,
             flatten,
+            has_default,
+            is_optional,
         })
     }
 }
@@ -111,6 +154,7 @@ struct ExtractFieldInfo {
     aliases: Vec<String>,
     rename: Option<String>,
     flatten: Option<bool>,
+    oapi_meta: Option<(bool, bool)>,
 }
 impl Parse for ExtractFieldInfo {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -135,6 +179,9 @@ impl Parse for ExtractFieldInfo {
                 }
                 "flatten" => {
                     extract.flatten = Some(true);
+                }
+                "oapi" => {
+                    extract.oapi_meta = Some(parse_oapi_field_override(input)?);
                 }
                 _ => {
                     return Err(input.error("unexpected attribute"));
@@ -196,6 +243,7 @@ struct ExtractibleArgs {
     default_sources: Vec<SourceInfo>,
     rename_all: Option<RenameRule>,
     serde_rename_all: Option<RenameRule>,
+    serde_default: bool,
     deny_unknown_fields: bool,
 }
 
@@ -235,6 +283,27 @@ impl ExtractibleArgs {
                             rename_all =
                                 Some(parse_path_or_lit_str(&meta.value)?.parse::<RenameRule>()?);
                         }
+                        Meta::NameValue(meta) if meta.path.is_ident("oapi") => {
+                            let mode = parse_path_or_lit_str(&meta.value)?;
+                            if mode != "explicit" {
+                                return Err(Error::new_spanned(
+                                    &meta.value,
+                                    "container `oapi` attribute only supports `oapi = \"explicit\"` or `oapi(explicit)`",
+                                ));
+                            }
+                        }
+                        Meta::List(meta) if meta.path.is_ident("oapi") => {
+                            meta.parse_args_with(|input: ParseStream| {
+                                let ident: Ident = input.parse()?;
+                                if ident != "explicit" || !input.is_empty() {
+                                    return Err(Error::new_spanned(
+                                        ident,
+                                        "container `oapi(...)` attribute only supports `oapi(explicit)`",
+                                    ));
+                                }
+                                Ok(())
+                            })?;
+                        }
                         _ => {}
                     }
                 }
@@ -244,6 +313,7 @@ impl ExtractibleArgs {
         let deny_unknown_fields = serde_container
             .as_ref()
             .is_some_and(|c| c.deny_unknown_fields);
+        let serde_default = serde_container.as_ref().is_some_and(|c| c.is_default);
         let serde_rename_all = serde_container.and_then(|c| c.rename_all);
         Ok(Self {
             ident,
@@ -252,6 +322,7 @@ impl ExtractibleArgs {
             default_sources,
             rename_all,
             serde_rename_all,
+            serde_default,
             deny_unknown_fields,
         })
     }
@@ -294,7 +365,8 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
                 Self: #salvo::serde::Deserialize<'__macro_gen_ex>
             });
         for field in args.fields.iter().filter(|field| field.flatten) {
-            let ty = &field.ty;
+            let ty = unwrap_option_type(&field.ty)
+                .unwrap_or_else(|| serde_util::proc_macro_util::unwrapped_type(&field.ty));
             bounded_generics
                 .make_where_clause()
                 .predicates
@@ -351,6 +423,11 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
     } else {
         None
     };
+    let serde_default = args.serde_default.then(|| {
+        quote! {
+            metadata = metadata.serde_default(true);
+        }
+    });
     let deny_unknown_fields = args.deny_unknown_fields.then(|| {
         quote! {
             metadata = metadata.deny_unknown_fields(true);
@@ -367,7 +444,9 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
         let mut nested_metadata = None;
         let mut sources = Vec::with_capacity(field.sources.len());
         if field.flatten {
-            if let Type::Path(ty) = &field.ty {
+            let inner_ty = unwrap_option_type(&field.ty)
+                .unwrap_or_else(|| serde_util::proc_macro_util::unwrapped_type(&field.ty));
+            if let Type::Path(ty) = inner_ty {
                 let ty = omit_type_path_lifetimes(ty);
                 let nested = if generic_metadata {
                     let binding = Ident::new(
@@ -423,6 +502,16 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
                 field = field.add_alias(#alias);
             }
         });
+        let has_default = field.has_default.then(|| {
+            quote! {
+                field = field.has_default(true);
+            }
+        });
+        let is_optional = field.is_optional.then(|| {
+            quote! {
+                field = field.is_optional(true);
+            }
+        });
         fields.push(quote! {
             let mut field = #salvo::extract::metadata::Field::new(#field_ident);
             #nested_metadata
@@ -431,6 +520,8 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
             #rename
             #serde_rename
             #(#serde_aliases)*
+            #has_default
+            #is_optional
             metadata = metadata.add_field(field);
         });
     }
@@ -441,6 +532,7 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
         #(#default_sources)*
         #rename_all
         #serde_rename_all
+        #serde_default
         #deny_unknown_fields
         #(#fields)*
         metadata
@@ -495,6 +587,101 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
     Ok(code)
 }
 
+fn parse_oapi_field_override(input: ParseStream) -> syn::Result<(bool, bool)> {
+    if input.peek(Token![=]) {
+        input.parse::<Token![=]>()?;
+        let expr = input.parse::<Expr>()?;
+        let mode = parse_path_or_lit_str(&expr)?;
+        if !matches!(mode.as_str(), "explicit" | "skip") {
+            return Err(Error::new_spanned(
+                expr,
+                "field `oapi = ...` expects `\"explicit\"` or `\"skip\"`",
+            ));
+        }
+        return Ok((false, false));
+    }
+    let content;
+    syn::parenthesized!(content in input);
+    if content.is_empty() {
+        return Err(Error::new(
+            content.span(),
+            "empty `oapi()` attribute; specify `explicit`, `skip`, `source = \"...\"`, or `required = true|false`",
+        ));
+    }
+    let mut explicit = false;
+    let mut skip = false;
+    let mut source: Option<String> = None;
+    let mut required: Option<bool> = None;
+    while !content.is_empty() {
+        let key: Ident = content.parse()?;
+        match key.to_string().as_str() {
+            "explicit" => {
+                if explicit {
+                    return Err(Error::new_spanned(
+                        key,
+                        "duplicate `explicit` in `oapi(...)`",
+                    ));
+                }
+                explicit = true;
+            }
+            "skip" => {
+                if skip {
+                    return Err(Error::new_spanned(key, "duplicate `skip` in `oapi(...)`"));
+                }
+                skip = true;
+            }
+            "source" => {
+                if source.is_some() {
+                    return Err(Error::new_spanned(key, "duplicate `source` in `oapi(...)`"));
+                }
+                content.parse::<Token![=]>()?;
+                let expr = content.parse::<Expr>()?;
+                let from = parse_path_or_lit_str(&expr)?.to_lowercase();
+                if !["param", "query", "header", "cookie", "body"].contains(&from.as_str()) {
+                    return Err(Error::new_spanned(
+                        expr,
+                        format!("invalid `oapi(source = ...)` location `{from}`"),
+                    ));
+                }
+                source = Some(from);
+            }
+            "required" => {
+                if required.is_some() {
+                    return Err(Error::new_spanned(
+                        key,
+                        "duplicate `required` in `oapi(...)`",
+                    ));
+                }
+                content.parse::<Token![=]>()?;
+                let lit: syn::LitBool = content.parse()?;
+                required = Some(lit.value);
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    key,
+                    "unexpected `oapi(...)` option; expected `explicit`, `skip`, `source = \"...\"`, or `required = true|false`",
+                ));
+            }
+        }
+        if !content.is_empty() {
+            content.parse::<Token![,]>()?;
+        }
+    }
+    if skip && (explicit || source.is_some() || required.is_some()) {
+        return Err(Error::new(
+            content.span(),
+            "`oapi(skip)` cannot be combined with `explicit`, `source`, or `required`",
+        ));
+    }
+    if source.as_deref() == Some("param") && required == Some(false) {
+        return Err(Error::new(
+            content.span(),
+            "`oapi(source = \"param\", required = false)` is invalid because OpenAPI `in: path` parameters must always be `required: true`",
+        ));
+    }
+    Ok((required == Some(false), source.is_some()))
+}
+
 fn parse_path_or_lit_str(expr: &Expr) -> syn::Result<String> {
     match expr {
         Expr::Lit(ExprLit {
@@ -502,5 +689,66 @@ fn parse_path_or_lit_str(expr: &Expr) -> syn::Result<String> {
         }) => Ok(s.value()),
         Expr::Path(ExprPath { path, .. }) => Ok(path.require_ident()?.to_string()),
         _ => Err(Error::new_spanned(expr, "invalid ident or lit str")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::generate;
+
+    #[test]
+    fn rejects_empty_conflicting_or_optional_path_oapi_overrides() {
+        for bad in [
+            parse_quote! {
+                struct EmptyOapi {
+                    #[salvo(extract(source(from = "query"), oapi()))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithSource {
+                    #[salvo(extract(oapi(skip, source = "query")))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithExplicit {
+                    #[salvo(extract(oapi(skip, explicit)))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithRequired {
+                    #[salvo(extract(oapi(skip, required = false)))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct ParamRequiredFalsePinned {
+                    #[salvo(extract(oapi(source = "param", required = false)))]
+                    id: u64,
+                }
+            },
+            parse_quote! {
+                struct ParamRequiredFalseStandalone {
+                    #[salvo(extract(source(from = "param"), oapi(required = false)))]
+                    id: u64,
+                }
+            },
+        ] {
+            assert!(generate(bad).is_err());
+        }
+
+        let valid = parse_quote! {
+            struct ValidStandaloneRequired {
+                #[salvo(extract(source(from = "query"), alias = "q", oapi(required = false)))]
+                query: String,
+                #[salvo(extract(source(from = "query"), alias = "k", oapi(explicit, required = false)))]
+                key: String,
+            }
+        };
+        assert!(generate(valid).is_ok());
     }
 }

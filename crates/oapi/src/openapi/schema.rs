@@ -803,9 +803,12 @@ pub fn compose_schema<T: ?Sized>(
         arguments: generics
             .iter()
             .map(|schema| {
-                schema
-                    .as_ref()
-                    .map(|schema| serde_json::to_value(schema).expect("schema serializes to JSON"))
+                schema.as_ref().map(|schema| {
+                    let json = crate::with_output_order(crate::OutputOrder::sorted(), || {
+                        serde_json::to_string(schema).expect("schema serializes to JSON")
+                    });
+                    serde_json::Value::String(json)
+                })
             })
             .collect(),
     };
@@ -1117,9 +1120,10 @@ pub fn annotate_schema(mut schema: RefOr<Schema>, mut annotations: Object) -> Re
             return AllOf::new().item(schema).item(annotations).into();
         }
     };
-    if let serde_json::Value::Object(values) =
-        serde_json::to_value(annotations).expect("annotations serialize")
-    {
+    let serialized = crate::with_output_order(crate::OutputOrder::preserve(), || {
+        serde_json::to_string(&annotations).expect("annotations serialize")
+    });
+    if let Ok(values) = serde_json::from_str::<PropMap<String, serde_json::Value>>(&serialized) {
         extensions.extend(values);
     }
     schema
@@ -1330,7 +1334,11 @@ pub struct Discriminator {
     pub default_mapping: Option<String>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -1451,7 +1459,12 @@ pub struct Ref {
     /// `minLength` or `properties`. Preserve those fields when reading a schema.
     /// In other locations, OpenAPI Reference Object rules still determine which
     /// fields are meaningful; retaining a field does not apply schema semantics there.
-    #[serde(default, skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -1911,15 +1924,29 @@ mod tests {
             )
             .property("tags", Object::with_type(BasicType::String).to_array());
 
-        #[cfg(not(feature = "preserve-order"))]
         assert_eq!(
             json_value.properties.keys().collect::<Vec<_>>(),
-            vec!["history", "id", "name", "status", "tags"]
+            vec!["id", "name", "status", "history", "tags"]
         );
-
-        #[cfg(feature = "preserve-order")]
+        let sorted_json = crate::with_output_order(crate::OutputOrder::sorted(), || {
+            serde_json::to_string(&json_value).unwrap()
+        });
+        let sorted_props: PropMap<String, serde_json::Value> =
+            serde_json::from_str::<PropMap<String, serde_json::Value>>(&sorted_json).unwrap();
+        let sorted_keys: Vec<String> = serde_json::from_str::<PropMap<String, serde_json::Value>>(
+            &serde_json::to_string(&sorted_props["properties"]).unwrap(),
+        )
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+        assert_eq!(sorted_keys, vec!["history", "id", "name", "status", "tags"]);
+        let preserved_json = crate::with_output_order(crate::OutputOrder::preserve(), || {
+            serde_json::to_string(&json_value).unwrap()
+        });
+        let preserved_doc: Object = serde_json::from_str(&preserved_json).unwrap();
         assert_eq!(
-            json_value.properties.keys().collect::<Vec<_>>(),
+            preserved_doc.properties.keys().collect::<Vec<_>>(),
             vec!["id", "name", "status", "history", "tags"]
         );
     }

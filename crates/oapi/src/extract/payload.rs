@@ -19,7 +19,7 @@ use crate::{
 
 // Resolve only the outer schema: nested references (including recursive types)
 // remain intact. A bounded traversal also handles cyclic reference aliases.
-fn resolve_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr<Schema> {
+pub(crate) fn resolve_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr<Schema> {
     let mut resolved = schema.clone();
     for _ in 0..=components.schemas.len() {
         let RefOr::Ref(reference) = &resolved else {
@@ -84,7 +84,7 @@ fn merge_form_schemas(
 }
 
 #[cfg(feature = "multipart")]
-fn register_form_schema<'a>(
+pub(crate) fn register_form_schema<'a>(
     components: &Components,
     operation: &'a mut Operation,
     schema: impl Into<RefOr<Schema>>,
@@ -127,6 +127,22 @@ impl EndpointArgRegister for FormFile {
         body.description
             .get_or_insert_with(|| "Upload a file.".into());
     }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Object::with_type(BasicType::String)
+                    .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload a file.".into());
+    }
 }
 
 #[cfg(feature = "multipart")]
@@ -148,6 +164,24 @@ impl EndpointArgRegister for FormFiles {
             return;
         };
         body.required = Some(Required::True);
+        body.description
+            .get_or_insert_with(|| "Upload files.".into());
+    }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Array::new().items(Schema::from(
+                    Object::with_type(BasicType::String)
+                        .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+                )),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
         body.description
             .get_or_insert_with(|| "Upload files.".into());
     }
@@ -182,9 +216,11 @@ fn register_form_body(
         body.required.get_or_insert(required);
     }
     body.description = Some("Extract form format data from request.".into());
-    body.contents.insert(
-        "application/x-www-form-urlencoded".into(),
-        Content::new(schema),
+    super::metadata::upsert_request_body_media_content(
+        components,
+        body,
+        "application/x-www-form-urlencoded",
+        schema,
     );
 }
 
@@ -215,6 +251,12 @@ where
         let schema = T::to_schema(components);
         register_form_body(components, operation, schema, Required::True);
     }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let schema = T::to_schema(components);
+        let optional_schema = optional_form_schema(components, schema);
+        register_form_body(components, operation, optional_schema, Required::False);
+    }
 }
 
 impl<'de, T> ToRequestBody for JsonBody<T>
@@ -234,52 +276,47 @@ where
     T: Deserialize<'de> + ToSchema,
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
-        let request_body = Self::to_request_body(components);
-        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
-            operation.request_body = Some(request_body.into());
+        if matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            return;
+        }
+        if let Some(RefOr::Type(existing)) = operation.request_body.as_mut() {
+            let schema = T::to_schema(components);
+            existing.required = Some(Required::True);
+            existing
+                .description
+                .get_or_insert_with(|| "Extract json format data from request.".into());
+            super::metadata::upsert_request_body_media_content(
+                components,
+                existing,
+                "application/json",
+                schema,
+            );
+        } else {
+            operation.request_body = Some(Self::to_request_body(components).into());
         }
     }
-}
 
-#[cfg(feature = "multipart")]
-#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
-impl EndpointArgRegister for Option<FormFile> {
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        let schema = Schema::from(
-            Object::new().property(
-                arg,
-                Object::with_type(BasicType::String)
-                    .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
-            ),
-        );
-        let Some(body) = register_form_schema(components, operation, schema) else {
+    fn register_optional(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        if matches!(operation.request_body, Some(RefOr::Ref(_))) {
             return;
-        };
-        body.required.get_or_insert(Required::False);
-        body.description
-            .get_or_insert_with(|| "Upload a file.".into());
-    }
-}
-
-#[cfg(feature = "multipart")]
-#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
-impl EndpointArgRegister for Option<FormFiles> {
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        let schema = Schema::from(
-            Object::new().property(
-                arg,
-                Array::new().items(Schema::from(
-                    Object::with_type(BasicType::String)
-                        .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
-                )),
-            ),
-        );
-        let Some(body) = register_form_schema(components, operation, schema) else {
-            return;
-        };
-        body.required.get_or_insert(Required::False);
-        body.description
-            .get_or_insert_with(|| "Upload files.".into());
+        }
+        if let Some(RefOr::Type(existing)) = operation.request_body.as_mut() {
+            let raw_schema = T::to_schema(components);
+            let schema = optional_form_schema(components, raw_schema);
+            existing.required.get_or_insert(Required::False);
+            existing
+                .description
+                .get_or_insert_with(|| "Extract json format data from request.".into());
+            super::metadata::upsert_request_body_media_content(
+                components,
+                existing,
+                "application/json",
+                schema,
+            );
+        } else {
+            let request_body = Self::to_request_body(components).required(Required::False);
+            operation.request_body = Some(request_body.into());
+        }
     }
 }
 
@@ -290,29 +327,6 @@ fn optional_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr
             RefOr::Type(Schema::Object(object))
         }
         _ => AnyOf::new().item(schema).item(Object::new()).into(),
-    }
-}
-
-impl<'de, T> EndpointArgRegister for Option<FormBody<T>>
-where
-    T: Deserialize<'de> + ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
-        let schema = T::to_schema(components);
-        let optional_schema = optional_form_schema(components, schema);
-        register_form_body(components, operation, optional_schema, Required::False);
-    }
-}
-
-impl<'de, T> EndpointArgRegister for Option<JsonBody<T>>
-where
-    T: Deserialize<'de> + ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
-        let request_body = JsonBody::<T>::to_request_body(components).required(Required::False);
-        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
-            operation.request_body = Some(request_body.into());
-        }
     }
 }
 

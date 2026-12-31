@@ -227,7 +227,11 @@ pub struct ApiKeyValue {
     pub deprecated: Option<bool>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -307,7 +311,11 @@ pub struct Http {
     pub deprecated: Option<bool>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -431,7 +439,11 @@ pub struct OpenIdConnect {
     pub deprecated: Option<bool>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -513,7 +525,11 @@ pub struct OAuth2 {
     pub deprecated: Option<bool>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -633,30 +649,37 @@ fn deserialize_flows<'de, D>(deserializer: D) -> Result<PropMap<String, Flow>, D
 where
     D: Deserializer<'de>,
 {
-    fn flow<T, E>(name: &str, value: serde_json::Value) -> Result<T, E>
-    where
-        T: serde::de::DeserializeOwned,
-        E: serde::de::Error,
-    {
-        serde_json::from_value(value)
-            .map_err(|e| E::custom(format!("invalid `{name}` oauth2 flow: {e}")))
+    struct FlowsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for FlowsVisitor {
+        type Value = PropMap<String, Flow>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an OAuth2 flows map")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut flows = PropMap::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some(key) = map.next_key::<String>()? {
+                let parsed = match &*key {
+                    "implicit" => Flow::Implicit(map.next_value()?),
+                    "password" => Flow::Password(map.next_value()?),
+                    "clientCredentials" => Flow::ClientCredentials(map.next_value()?),
+                    "authorizationCode" => Flow::AuthorizationCode(map.next_value()?),
+                    "deviceAuthorization" => Flow::DeviceAuthorization(map.next_value()?),
+                    // Unknown flow name: fall back to matching on shape.
+                    _ => map.next_value()?,
+                };
+                flows.insert(key, parsed);
+            }
+            Ok(flows)
+        }
     }
 
-    let raw = PropMap::<String, serde_json::Value>::deserialize(deserializer)?;
-    let mut flows = PropMap::new();
-    for (key, value) in raw {
-        let parsed = match &*key {
-            "implicit" => Flow::Implicit(flow(&key, value)?),
-            "password" => Flow::Password(flow(&key, value)?),
-            "clientCredentials" => Flow::ClientCredentials(flow(&key, value)?),
-            "authorizationCode" => Flow::AuthorizationCode(flow(&key, value)?),
-            "deviceAuthorization" => Flow::DeviceAuthorization(flow(&key, value)?),
-            // Unknown flow name: fall back to matching on shape.
-            _ => flow(&key, value)?,
-        };
-        flows.insert(key, parsed);
-    }
-    Ok(flows)
+    deserializer.deserialize_map(FlowsVisitor)
 }
 
 /// [`OAuth2`] flow configuration object.
@@ -672,7 +695,7 @@ pub enum Flow {
     /// Declared first because this enum is untagged: the other variants ignore the unknown
     /// `deviceAuthorizationUrl` key, so a device flow reached through a bare `Flow`
     /// deserialization would otherwise be misparsed as [`Flow::Password`]. Inside an
-    /// [`OAuth2`] document the flow name decides the variant — see [`deserialize_flows`].
+    /// [`OAuth2`] document the flow name decides the variant — see `deserialize_flows`.
     DeviceAuthorization(DeviceAuthorization),
     /// Define implicit [`Flow`] type. See [`Implicit::new`] for usage details.
     ///
@@ -715,7 +738,11 @@ pub struct Implicit {
     pub scopes: Scopes,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -809,7 +836,11 @@ pub struct AuthorizationCode {
     pub scopes: Scopes,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -914,7 +945,11 @@ pub struct Password {
     pub scopes: Scopes,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -1005,7 +1040,11 @@ pub struct ClientCredentials {
     pub scopes: Scopes,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -1100,7 +1139,11 @@ pub struct DeviceAuthorization {
     pub scopes: Scopes,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 

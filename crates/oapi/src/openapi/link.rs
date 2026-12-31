@@ -52,7 +52,11 @@ pub struct Link {
     /// be any value supported by JSON or an [expression][expression] e.g. `$path.id`
     ///
     /// [expression]: https://spec.openapis.org/oas/latest.html#runtime-expressions
-    #[serde(default, skip_serializing_if = "PropMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map"
+    )]
     pub parameters: PropMap<String, serde_json::Value>,
 
     /// A literal value or an [expression][expression] to be used as request body when operation is
@@ -62,6 +66,7 @@ pub struct Link {
     #[serde(
         default,
         deserialize_with = "crate::openapi::deserialize_json_value",
+        serialize_with = "crate::openapi::map::serialize_opt_json_value",
         skip_serializing_if = "Option::is_none",
         alias = "request_body"
     )]
@@ -78,63 +83,13 @@ pub struct Link {
     pub server: Option<Server>,
 
     /// Optional specification extensions (`x-something`).
-    #[serde(default, skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::Link;
-    use crate::OpenApi;
-
-    #[test]
-    fn link_builders_emit_standard_field_names() {
-        for (link, expected) in [
-            (
-                Link::default()
-                    .operation_id("read")
-                    .request_body(Some("$response.body")),
-                json!({"operationId":"read","requestBody":"$response.body"}),
-            ),
-            (
-                Link::default().operation_ref("#/paths/~1items/get"),
-                json!({"operationRef":"#/paths/~1items/get"}),
-            ),
-        ] {
-            let value = serde_json::to_value(&link).unwrap();
-            assert_eq!(value, expected);
-            assert_eq!(serde_json::from_value::<Link>(value).unwrap(), link);
-        }
-    }
-
-    #[test]
-    fn legacy_link_input_is_accepted_but_normalized_on_output() {
-        for (legacy, standard) in [
-            (
-                json!({"operation_id":"read","request_body":{"value":1}}),
-                json!({"operationId":"read","requestBody":{"value":1}}),
-            ),
-            (
-                json!({"operation_ref":"#/paths/~1items/get"}),
-                json!({"operationRef":"#/paths/~1items/get"}),
-            ),
-        ] {
-            let link: Link = serde_json::from_value(legacy).unwrap();
-            assert_eq!(serde_json::to_value(link).unwrap(), standard);
-        }
-    }
-
-    #[test]
-    fn standard_links_survive_complete_document_round_trip() {
-        let mut value = serde_json::to_value(OpenApi::new("links", "1")).unwrap();
-        value["paths"] = json!({"/items":{"get":{"responses":{"200":{
-            "description":"ok", "links":{"next":{"operationId":"read", "requestBody":"$response.body"}}
-        }}}}});
-        let doc: OpenApi = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(doc).unwrap()["paths"], value["paths"]);
-    }
 }
 
 impl Link {
@@ -201,5 +156,60 @@ impl Link {
         self.server = server.map(|server| server.into());
 
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Link;
+    use crate::OpenApi;
+
+    #[test]
+    fn link_builders_emit_standard_field_names() {
+        for (link, expected) in [
+            (
+                Link::default()
+                    .operation_id("read")
+                    .request_body(Some("$response.body")),
+                json!({"operationId":"read","requestBody":"$response.body"}),
+            ),
+            (
+                Link::default().operation_ref("#/paths/~1items/get"),
+                json!({"operationRef":"#/paths/~1items/get"}),
+            ),
+        ] {
+            let value = serde_json::to_value(&link).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(serde_json::from_value::<Link>(value).unwrap(), link);
+        }
+    }
+
+    #[test]
+    fn legacy_link_input_is_accepted_but_normalized_on_output() {
+        for (legacy, standard) in [
+            (
+                json!({"operation_id":"read","request_body":{"value":1}}),
+                json!({"operationId":"read","requestBody":{"value":1}}),
+            ),
+            (
+                json!({"operation_ref":"#/paths/~1items/get"}),
+                json!({"operationRef":"#/paths/~1items/get"}),
+            ),
+        ] {
+            let link: Link = serde_json::from_value(legacy).unwrap();
+            assert_eq!(serde_json::to_value(link).unwrap(), standard);
+        }
+    }
+
+    #[test]
+    fn standard_links_survive_complete_document_round_trip() {
+        let mut value = serde_json::to_value(OpenApi::new("links", "1")).unwrap();
+        value["paths"] = json!({"/items":{"get":{"responses":{"200":{
+            "description":"ok", "links":{"next":{"operationId":"read", "requestBody":"$response.body"}}
+        }}}}});
+        let doc: OpenApi = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(doc).unwrap()["paths"], value["paths"]);
     }
 }

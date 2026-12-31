@@ -105,7 +105,11 @@ pub struct Components {
     pub media_types: PropMap<String, RefOr<Content>>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -397,17 +401,15 @@ impl Components {
             &incoming_schema_names,
         );
         if !renames.is_empty() {
-            for (old_name, new_name) in &renames {
-                #[cfg(feature = "preserve-prop-order")]
-                let removed = other.schemas.0.shift_remove(old_name);
-                #[cfg(not(feature = "preserve-prop-order"))]
-                let removed = other.schemas.remove(old_name);
-                if let Some(schema) = removed
-                    && !self.schemas.contains_key(new_name)
-                {
-                    other.schemas.insert(new_name.clone(), schema);
+            let old_schemas = std::mem::take(&mut other.schemas.0);
+            let mut rebuilt = PropMap::with_capacity(old_schemas.len());
+            for (old_name, schema) in old_schemas {
+                let target_name = renames.get(&old_name).cloned().unwrap_or(old_name);
+                if !self.schemas.contains_key(&target_name) {
+                    rebuilt.insert(target_name, schema);
                 }
             }
+            other.schemas = Schemas(rebuilt);
             rewrite_components_schema_refs(other, &renames);
         }
 
@@ -512,20 +514,108 @@ fn rewrite_schema_ref_str(ref_location: &mut String, renames: &BTreeMap<String, 
     }
 }
 
+fn rewrite_discriminator_target(target: &mut String, renames: &BTreeMap<String, String>) {
+    if target.starts_with("#/components/schemas/") {
+        rewrite_schema_ref_str(target, renames);
+    } else if let Some(new_name) = renames.get(target.as_str()) {
+        target.clone_from(new_name);
+    }
+}
+
+fn rewrite_json_discriminator_object(
+    disc_map: &mut serde_json::Map<String, serde_json::Value>,
+    renames: &BTreeMap<String, String>,
+) {
+    for (key, val) in disc_map.iter_mut() {
+        if key == "mapping"
+            && let serde_json::Value::Object(mapping) = val
+        {
+            for target in mapping.values_mut() {
+                if let serde_json::Value::String(s) = target {
+                    rewrite_discriminator_target(s, renames);
+                }
+            }
+        } else if key == "defaultMapping"
+            && let serde_json::Value::String(s) = val
+        {
+            rewrite_discriminator_target(s, renames);
+        } else if key != "propertyName" {
+            rewrite_json_value_schema_refs(val, renames);
+        }
+    }
+}
+
+fn rewrite_json_value_schema_refs(
+    value: &mut serde_json::Value,
+    renames: &BTreeMap<String, String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "$ref" {
+                    if let serde_json::Value::String(s) = val {
+                        rewrite_schema_ref_str(s, renames);
+                    }
+                } else if key == "discriminator"
+                    && let serde_json::Value::Object(disc_map) = val
+                    && matches!(
+                        disc_map.get("propertyName"),
+                        Some(serde_json::Value::String(_))
+                    )
+                {
+                    rewrite_json_discriminator_object(disc_map, renames);
+                } else {
+                    rewrite_json_value_schema_refs(val, renames);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_json_value_schema_refs(item, renames);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn rewrite_extensions_schema_refs(
+    extensions: &mut PropMap<String, serde_json::Value>,
+    renames: &BTreeMap<String, String>,
+) {
+    for (key, val) in extensions.iter_mut() {
+        if key == "$ref" {
+            if let serde_json::Value::String(s) = val {
+                rewrite_schema_ref_str(s, renames);
+            }
+        } else {
+            rewrite_json_value_schema_refs(val, renames);
+        }
+    }
+}
+
+fn rewrite_ref(reference: &mut crate::Ref, renames: &BTreeMap<String, String>) {
+    rewrite_schema_ref_str(&mut reference.ref_location, renames);
+    rewrite_extensions_schema_refs(&mut reference.extensions, renames);
+}
+
 fn rewrite_discriminator(
     discriminator: &mut Option<crate::schema::Discriminator>,
     renames: &BTreeMap<String, String>,
 ) {
     if let Some(disc) = discriminator {
         for target in disc.mapping.values_mut() {
-            rewrite_schema_ref_str(target, renames);
+            rewrite_discriminator_target(target, renames);
         }
+        if let Some(default_mapping) = &mut disc.default_mapping {
+            rewrite_discriminator_target(default_mapping, renames);
+        }
+        rewrite_extensions_schema_refs(&mut disc.extensions, renames);
     }
 }
 
 fn rewrite_ref_or_schema(schema: &mut RefOr<Schema>, renames: &BTreeMap<String, String>) {
     match schema {
-        RefOr::Ref(r) => rewrite_schema_ref_str(&mut r.ref_location, renames),
+        RefOr::Ref(r) => rewrite_ref(r, renames),
         RefOr::Type(s) => rewrite_schema(s, renames),
     }
 }
@@ -538,18 +628,21 @@ fn rewrite_schema(schema: &mut Schema, renames: &BTreeMap<String, String>) {
                 rewrite_ref_or_schema(item, renames);
             }
             rewrite_discriminator(&mut one_of.discriminator, renames);
+            rewrite_extensions_schema_refs(&mut one_of.extensions, renames);
         }
         Schema::AllOf(all_of) => {
             for item in &mut all_of.items {
                 rewrite_ref_or_schema(item, renames);
             }
             rewrite_discriminator(&mut all_of.discriminator, renames);
+            rewrite_extensions_schema_refs(&mut all_of.extensions, renames);
         }
         Schema::AnyOf(any_of) => {
             for item in &mut any_of.items {
                 rewrite_ref_or_schema(item, renames);
             }
             rewrite_discriminator(&mut any_of.discriminator, renames);
+            rewrite_extensions_schema_refs(&mut any_of.extensions, renames);
         }
         Schema::Array(array) => {
             if let crate::schema::ArrayItems::RefOrSchema(item) = &mut array.items {
@@ -558,6 +651,7 @@ fn rewrite_schema(schema: &mut Schema, renames: &BTreeMap<String, String>) {
             for item in &mut array.prefix_items {
                 rewrite_ref_or_schema(item, renames);
             }
+            rewrite_extensions_schema_refs(&mut array.extensions, renames);
         }
         Schema::Object(obj) => {
             for prop in obj.properties.values_mut() {
@@ -571,6 +665,7 @@ fn rewrite_schema(schema: &mut Schema, renames: &BTreeMap<String, String>) {
             {
                 rewrite_ref_or_schema(inner, renames);
             }
+            rewrite_extensions_schema_refs(&mut obj.extensions, renames);
         }
     }
 }
@@ -588,6 +683,7 @@ fn rewrite_encoding(encoding: &mut super::Encoding, renames: &BTreeMap<String, S
     if let Some(nested) = &mut encoding.item_encoding {
         rewrite_encoding(nested, renames);
     }
+    rewrite_extensions_schema_refs(&mut encoding.extensions, renames);
 }
 
 fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
@@ -596,6 +692,11 @@ fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
     }
     if let Some(item_schema) = &mut content.item_schema {
         rewrite_ref_or_schema(item_schema, renames);
+    }
+    for example in content.examples.values_mut() {
+        if let RefOr::Ref(r) = example {
+            rewrite_ref(r, renames);
+        }
     }
     for encoding in content.encoding.values_mut() {
         rewrite_encoding(encoding, renames);
@@ -606,30 +707,44 @@ fn rewrite_content(content: &mut Content, renames: &BTreeMap<String, String>) {
     if let Some(encoding) = &mut content.item_encoding {
         rewrite_encoding(encoding, renames);
     }
+    rewrite_extensions_schema_refs(&mut content.extensions, renames);
 }
 
 fn rewrite_header(header: &mut Header, renames: &BTreeMap<String, String>) {
     if let Some(schema) = &mut header.schema {
         rewrite_ref_or_schema(schema, renames);
     }
+    for example in header.examples.values_mut() {
+        if let RefOr::Ref(r) = example {
+            rewrite_ref(r, renames);
+        }
+    }
     for content in header.content.values_mut() {
         rewrite_content(content, renames);
     }
+    rewrite_extensions_schema_refs(&mut header.extensions, renames);
 }
 
 fn rewrite_parameter(param: &mut Parameter, renames: &BTreeMap<String, String>) {
     if let Some(schema) = &mut param.schema {
         rewrite_ref_or_schema(schema, renames);
     }
+    for example in param.examples.values_mut() {
+        if let RefOr::Ref(r) = example {
+            rewrite_ref(r, renames);
+        }
+    }
     for content in param.content.values_mut() {
         rewrite_content(content, renames);
     }
+    rewrite_extensions_schema_refs(&mut param.extensions, renames);
 }
 
 fn rewrite_request_body(body: &mut RequestBody, renames: &BTreeMap<String, String>) {
     for content in body.contents.values_mut() {
         rewrite_content(content, renames);
     }
+    rewrite_extensions_schema_refs(&mut body.extensions, renames);
 }
 
 fn rewrite_response(response: &mut Response, renames: &BTreeMap<String, String>) {
@@ -639,6 +754,13 @@ fn rewrite_response(response: &mut Response, renames: &BTreeMap<String, String>)
     for header in response.headers.values_mut() {
         rewrite_header(header, renames);
     }
+    for link in response.links.values_mut() {
+        match link {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(l) => rewrite_extensions_schema_refs(&mut l.extensions, renames),
+        }
+    }
+    rewrite_extensions_schema_refs(&mut response.extensions, renames);
 }
 
 fn rewrite_callback(callback: &mut Callback, renames: &BTreeMap<String, String>) {
@@ -648,27 +770,39 @@ fn rewrite_callback(callback: &mut Callback, renames: &BTreeMap<String, String>)
 }
 
 fn rewrite_operation(op: &mut super::Operation, renames: &BTreeMap<String, String>) {
-    for param in op.parameters.iter_inline_mut() {
-        rewrite_parameter(param, renames);
+    for param in &mut op.parameters.0 {
+        match param {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(p) => rewrite_parameter(p, renames),
+        }
     }
-    if let Some(RefOr::Type(body)) = &mut op.request_body {
-        rewrite_request_body(body, renames);
+    if let Some(body) = &mut op.request_body {
+        match body {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(b) => rewrite_request_body(b, renames),
+        }
     }
     for resp in op.responses.values_mut() {
-        if let RefOr::Type(r) = resp {
-            rewrite_response(r, renames);
+        match resp {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(r) => rewrite_response(r, renames),
         }
     }
     for cb in op.callbacks.values_mut() {
-        if let RefOr::Type(callback) = cb {
-            rewrite_callback(callback, renames);
+        match cb {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(callback) => rewrite_callback(callback, renames),
         }
     }
+    rewrite_extensions_schema_refs(&mut op.extensions, renames);
 }
 
 fn rewrite_path_item(path_item: &mut PathItem, renames: &BTreeMap<String, String>) {
-    for param in path_item.parameters.iter_inline_mut() {
-        rewrite_parameter(param, renames);
+    for param in &mut path_item.parameters.0 {
+        match param {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(p) => rewrite_parameter(p, renames),
+        }
     }
     for op in path_item.operations.values_mut() {
         rewrite_operation(op, renames);
@@ -676,6 +810,7 @@ fn rewrite_path_item(path_item: &mut PathItem, renames: &BTreeMap<String, String
     for op in path_item.additional_operations.values_mut() {
         rewrite_operation(op, renames);
     }
+    rewrite_extensions_schema_refs(&mut path_item.extensions, renames);
 }
 
 fn rewrite_components_schema_refs(components: &mut Components, renames: &BTreeMap<String, String>) {
@@ -683,40 +818,65 @@ fn rewrite_components_schema_refs(components: &mut Components, renames: &BTreeMa
         rewrite_ref_or_schema(schema, renames);
     }
     for resp in components.responses.values_mut() {
-        if let RefOr::Type(r) = resp {
-            rewrite_response(r, renames);
+        match resp {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(r) => rewrite_response(r, renames),
         }
     }
     for param in components.parameters.values_mut() {
-        if let RefOr::Type(p) = param {
-            rewrite_parameter(p, renames);
+        match param {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(p) => rewrite_parameter(p, renames),
+        }
+    }
+    for example in components.examples.values_mut() {
+        match example {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(e) => rewrite_extensions_schema_refs(&mut e.extensions, renames),
         }
     }
     for body in components.request_bodies.values_mut() {
-        if let RefOr::Type(b) = body {
-            rewrite_request_body(b, renames);
+        match body {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(b) => rewrite_request_body(b, renames),
         }
     }
     for header in components.headers.values_mut() {
-        if let RefOr::Type(h) = header {
-            rewrite_header(h, renames);
+        match header {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(h) => rewrite_header(h, renames),
+        }
+    }
+    for scheme in components.security_schemes.values_mut() {
+        if let RefOr::Ref(r) = scheme {
+            rewrite_ref(r, renames);
+        }
+    }
+    for link in components.links.values_mut() {
+        match link {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(l) => rewrite_extensions_schema_refs(&mut l.extensions, renames),
         }
     }
     for cb in components.callbacks.values_mut() {
-        if let RefOr::Type(callback) = cb {
-            rewrite_callback(callback, renames);
+        match cb {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(callback) => rewrite_callback(callback, renames),
         }
     }
     for path_item in components.path_items.values_mut() {
-        if let RefOr::Type(p) = path_item {
-            rewrite_path_item(p, renames);
+        match path_item {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(p) => rewrite_path_item(p, renames),
         }
     }
     for media_type in components.media_types.values_mut() {
-        if let RefOr::Type(content) = media_type {
-            rewrite_content(content, renames);
+        match media_type {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(content) => rewrite_content(content, renames),
         }
     }
+    rewrite_extensions_schema_refs(&mut components.extensions, renames);
 }
 
 pub(super) fn rewrite_paths_schema_refs(
@@ -726,6 +886,7 @@ pub(super) fn rewrite_paths_schema_refs(
     for path_item in paths.values_mut() {
         rewrite_path_item(path_item, renames);
     }
+    rewrite_extensions_schema_refs(&mut paths.extensions, renames);
 }
 
 pub(super) fn rewrite_webhooks_schema_refs(
@@ -733,8 +894,9 @@ pub(super) fn rewrite_webhooks_schema_refs(
     renames: &BTreeMap<String, String>,
 ) {
     for path_item in webhooks.values_mut() {
-        if let RefOr::Type(p) = path_item {
-            rewrite_path_item(p, renames);
+        match path_item {
+            RefOr::Ref(r) => rewrite_ref(r, renames),
+            RefOr::Type(p) => rewrite_path_item(p, renames),
         }
     }
 }
@@ -1050,5 +1212,89 @@ mod tests {
                 format!("#/components/schemas/{expected}/properties/x~1y")
             );
         }
+    }
+
+    #[test]
+    fn json_extension_ref_rewriting_restricts_mapping_to_discriminator_objects() {
+        use crate::{BasicType, Object, OpenApi};
+
+        struct FirstShared;
+        struct SecondShared;
+
+        let mut doc_a = OpenApi::new("a", "1.0.0");
+        let name_a = doc_a
+            .components
+            .naming
+            .assign_name::<FirstShared>(crate::naming::NameRule::Force("Shared"));
+        doc_a
+            .components
+            .schemas
+            .insert(name_a, Schema::from(Object::with_type(BasicType::String)));
+
+        let mut holder = Object::with_type(BasicType::Object);
+        holder.extensions.insert(
+            "not".to_owned(),
+            json!({
+                "properties": {
+                    "mapping": {
+                        "properties": {
+                            "x": { "$ref": "#/components/schemas/Shared" }
+                        }
+                    }
+                }
+            }),
+        );
+        holder.extensions.insert(
+            "x-custom".to_owned(),
+            json!({
+                "mapping": { "a": "Shared" },
+                "defaultMapping": "Shared"
+            }),
+        );
+        holder.extensions.insert(
+            "if".to_owned(),
+            json!({
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "a": "Shared" },
+                    "defaultMapping": "#/components/schemas/Shared"
+                }
+            }),
+        );
+
+        let mut doc_b = OpenApi::new("b", "1.0.0");
+        let name_b = doc_b
+            .components
+            .naming
+            .assign_name::<SecondShared>(crate::naming::NameRule::Force("Shared"));
+        doc_b
+            .components
+            .schemas
+            .insert(name_b, Schema::from(Object::with_type(BasicType::Integer)));
+        doc_b
+            .components
+            .schemas
+            .insert("Holder", Schema::from(holder));
+
+        let merged = doc_a.merge(doc_b);
+        let value = serde_json::to_value(&merged).unwrap();
+        let holder_val = &value["components"]["schemas"]["Holder"];
+
+        // Non-discriminator property named `mapping` must still recurse and rewrite nested `$ref`.
+        assert_eq!(
+            holder_val["not"]["properties"]["mapping"]["properties"]["x"]["$ref"],
+            "#/components/schemas/Shared2"
+        );
+        // Arbitrary extension maps named `mapping` / `defaultMapping` (without `discriminator` +
+        // `propertyName`) must NOT corrupt plain string values matching schema names.
+        assert_eq!(holder_val["x-custom"]["mapping"]["a"], "Shared");
+        assert_eq!(holder_val["x-custom"]["defaultMapping"], "Shared");
+        // Actual `discriminator` object inside an extension schema DOES rewrite `mapping` and
+        // `defaultMapping`.
+        assert_eq!(holder_val["if"]["discriminator"]["mapping"]["a"], "Shared2");
+        assert_eq!(
+            holder_val["if"]["discriminator"]["defaultMapping"],
+            "#/components/schemas/Shared2"
+        );
     }
 }

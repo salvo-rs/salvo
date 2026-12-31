@@ -199,8 +199,6 @@ impl<T: Display> Display for Json<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
     use crate::prelude::*;
     use crate::test::{ResponseExt, TestClient};

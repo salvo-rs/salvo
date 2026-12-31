@@ -1,6 +1,8 @@
 //! Operation request bodies support inline and reusable representations.
 
-use salvo_oapi::extract::{FormFile, FormFiles, JsonBody};
+use salvo_oapi::extract::JsonBody;
+#[cfg(feature = "multipart")]
+use salvo_oapi::extract::{FormFile, FormFiles};
 use salvo_oapi::{Components, EndpointArgRegister, OpenApi, Operation, Ref, RefOr, RequestBody};
 use serde_json::json;
 
@@ -50,8 +52,11 @@ fn builder_accepts_inline_and_reference_bodies() {
 fn inferred_extractors_do_not_replace_explicit_unresolved_references() {
     let mut operation = Operation::new().request_body(Ref::new("https://example.test/body.json"));
     let mut components = Components::new();
-    FormFile::register(&mut components, &mut operation, "one");
-    FormFiles::register(&mut components, &mut operation, "many");
+    #[cfg(feature = "multipart")]
+    {
+        FormFile::register(&mut components, &mut operation, "one");
+        FormFiles::register(&mut components, &mut operation, "many");
+    }
     JsonBody::<String>::register(&mut components, &mut operation, "json");
     assert_eq!(
         serde_json::to_value(operation).unwrap()["requestBody"],

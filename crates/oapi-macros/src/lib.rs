@@ -24,6 +24,7 @@ mod component;
 mod diagnostic;
 mod doc_comment;
 mod endpoint;
+mod extract;
 pub(crate) mod feature;
 mod operation;
 mod parameter;
@@ -136,6 +137,25 @@ pub fn endpoint(attr: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_derive(ToSchema, attributes(salvo))] //attributes(schema)
 pub fn derive_to_schema(input: TokenStream) -> TokenStream {
     match schema::to_schema(syn::parse_macro_input!(input)) {
+        Ok(stream) => stream.into(),
+        Err(e) => e.emit_as_item_tokens().into(),
+    }
+}
+
+/// Derives `salvo_oapi::EndpointArgRegister` for a `#[derive(Extractible)]` request struct.
+///
+/// The generated implementation reads `<Self as salvo::extract::Extractible>::metadata()` at
+/// registration time so default sources, per-field sources, rename rules, aliases,
+/// `deny_unknown_fields`, defaults, optionality, and flattened sub-extractors stay aligned
+/// between runtime HTTP extraction and OpenAPI documentation.
+///
+/// Multi-source fallbacks emit all HTTP candidate locations as optional without falsely marking
+/// every location required, and report diagnostics in strict mode when OpenAPI cannot express a
+/// fallback rule unless explicitly declared via `#[salvo(extract(..., oapi = "explicit"))]` /
+/// `#[salvo(extract(..., oapi(source = "...", required = ...)))]` or `#[endpoint(...)]`.
+#[proc_macro_derive(EndpointArgRegister, attributes(salvo))]
+pub fn derive_endpoint_arg_register(input: TokenStream) -> TokenStream {
+    match extract::derive_endpoint_arg_register(syn::parse_macro_input!(input)) {
         Ok(stream) => stream.into(),
         Err(e) => e.emit_as_item_tokens().into(),
     }
@@ -294,6 +314,17 @@ pub fn schema(input: TokenStream) -> TokenStream {
 
 pub(crate) trait IntoInner<T> {
     fn into_inner(self) -> T;
+}
+
+/// Internal stateless craft expansion; not a user-facing endpoint attribute.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn __craft_endpoint(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as endpoint::CraftArgs);
+    let input = parse_macro_input!(input as syn::ItemFn);
+    endpoint::craft_helper(args, input)
+        .unwrap_or_else(|error| error.into_compile_error())
+        .into()
 }
 
 #[cfg(test)]
@@ -691,8 +722,8 @@ mod tests {
                                         ::salvo::extract::metadata::SourceParser::MultiMap
                                     )])
                                     .fields(vec![
-                                        ::salvo::extract::metadata::Field::new("name"),
-                                        ::salvo::extract::metadata::Field::new("age"),
+                                        ::salvo::extract::metadata::Field::new("name").is_optional(true),
+                                        ::salvo::extract::metadata::Field::new("age").is_optional(true),
                                         ::salvo::extract::metadata::Field::new("kind")
                                     ])
                             )
@@ -716,15 +747,4 @@ mod tests {
             .to_string()
         );
     }
-}
-
-/// Internal stateless craft expansion; not a user-facing endpoint attribute.
-#[doc(hidden)]
-#[proc_macro_attribute]
-pub fn __craft_endpoint(attr: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(attr as endpoint::CraftArgs);
-    let input = parse_macro_input!(input as syn::ItemFn);
-    endpoint::craft_helper(args, input)
-        .unwrap_or_else(|error| error.into_compile_error())
-        .into()
 }
