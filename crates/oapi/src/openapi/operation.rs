@@ -39,6 +39,16 @@ impl PartialEq for StatusTupleResponse {
     }
 }
 
+/// Nonserialized marker indicating an endpoint opted out of OpenAPI generation via
+/// `#[endpoint(skip)]`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SkippedFlag(pub(crate) bool);
+impl PartialEq for SkippedFlag {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 fn is_plain_any_of(any_of: &AnyOf) -> bool {
     any_of.schema_type.is_any_value()
         && any_of.title.is_none()
@@ -799,6 +809,9 @@ pub struct Operation {
     #[serde(skip)]
     pub(crate) status_tuple_response: StatusTupleResponse,
 
+    #[serde(skip)]
+    pub(crate) oapi_skip: SkippedFlag,
+
     /// Additional external documentation for this operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocs>,
@@ -858,6 +871,21 @@ impl Operation {
     #[must_use]
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Construct a sentinel skipped [`Operation`] used by `#[endpoint(skip)]`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn skipped() -> Self {
+        Self {
+            oapi_skip: SkippedFlag(true),
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_oapi_skipped(&self) -> bool {
+        self.oapi_skip.0
     }
 
     /// Add or change tags of the [`Operation`].

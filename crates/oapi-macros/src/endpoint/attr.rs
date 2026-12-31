@@ -23,11 +23,12 @@ pub(crate) struct EndpointAttr<'p> {
     pub(crate) deprecated: Option<bool>,
     pub(crate) description: Option<parse_utils::LitStrOrExpr>,
     pub(crate) summary: Option<parse_utils::LitStrOrExpr>,
+    pub(crate) skip: bool,
 }
 
 impl Parse for EndpointAttr<'_> {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        const EXPECTED_ATTRIBUTE_MESSAGE: &str = "unexpected identifier, expected any of: operation_id, request_body, response, responses, status_code, status_codes, parameter, parameters, tag, tags, security, description, summary";
+        const EXPECTED_ATTRIBUTE_MESSAGE: &str = "unexpected identifier, expected any of: operation_id, request_body, response, responses, status_code, status_codes, parameter, parameters, tag, tags, security, description, summary, skip";
         let mut attr = EndpointAttr::default();
 
         while !input.is_empty() {
@@ -117,6 +118,15 @@ impl Parse for EndpointAttr<'_> {
                     attr.description = Some(parse_utils::parse_next_lit_str_or_expr(input)?)
                 }
                 "summary" => attr.summary = Some(parse_utils::parse_next_lit_str_or_expr(input)?),
+                "skip" => {
+                    if input.peek(Token![=]) {
+                        attr.skip = parse_utils::parse_next(input, || {
+                            Ok(input.parse::<syn::LitBool>()?.value())
+                        })?;
+                    } else {
+                        attr.skip = true;
+                    }
+                }
                 _ => {
                     return Err(syn::Error::new(ident.span(), EXPECTED_ATTRIBUTE_MESSAGE));
                 }

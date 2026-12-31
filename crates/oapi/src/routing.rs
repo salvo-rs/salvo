@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use salvo_core::Router;
 use salvo_core::http::Method;
 use salvo_core::routing::FilterInfo;
+use salvo_core::routing::filters::{PathFilter, PathSegment};
 
 use crate::SecurityRequirement;
 use crate::path::PathItemType;
@@ -23,6 +24,10 @@ pub(crate) struct NormNode {
     pub(crate) handler_creator: Option<crate::EndpointCreator>,
     pub(crate) method: Option<OperationSlot>,
     pub(crate) path: Option<String>,
+    pub(crate) raw_filters: Vec<String>,
+    pub(crate) invalid_filters: Vec<String>,
+    pub(crate) has_tail_wildcard: bool,
+    pub(crate) segment_after_tail_wildcard: bool,
     pub(crate) children: Vec<Self>,
     pub(crate) metadata: Metadata,
 }
@@ -47,15 +52,46 @@ impl NormNode {
             node.metadata
                 .securities
                 .extend(metadata.securities.iter().cloned());
+            if metadata.skip {
+                node.metadata.skip = true;
+            }
         }
 
         for filter in router.filters() {
             match filter.info() {
-                FilterInfo::Path(path) => {
-                    let path = filter
-                        .path_template()
-                        .map(encode_literal_braces)
-                        .unwrap_or(path);
+                FilterInfo::Path(raw_path) => {
+                    let template = filter.path_template();
+                    if let Some(path_filter) = filter
+                        .as_any()
+                        .and_then(|any| any.downcast_ref::<PathFilter>())
+                    {
+                        if template.is_none() {
+                            node.invalid_filters.push(raw_path.clone());
+                        }
+                        if node.has_tail_wildcard && !raw_path.trim_matches('/').is_empty() {
+                            node.segment_after_tail_wildcard = true;
+                        }
+                        if path_filter.segments().any(|seg| {
+                            matches!(
+                                seg,
+                                PathSegment::Tail
+                                    | PathSegment::NonEmptyTail
+                                    | PathSegment::Optional
+                            )
+                        }) || contains_unescaped_wildcard_brace(&raw_path)
+                        {
+                            node.has_tail_wildcard = true;
+                        }
+                    } else {
+                        if node.has_tail_wildcard && !raw_path.trim_matches('/').is_empty() {
+                            node.segment_after_tail_wildcard = true;
+                        }
+                        if contains_unescaped_wildcard_brace(&raw_path) {
+                            node.has_tail_wildcard = true;
+                        }
+                    }
+                    node.raw_filters.push(raw_path.clone());
+                    let path = template.map(encode_literal_braces).unwrap_or(raw_path);
                     if let Some(current) = &mut node.path {
                         if !path.trim_matches('/').is_empty() {
                             if current.trim_matches('/').is_empty() {
@@ -117,6 +153,24 @@ impl NormNode {
         }
         node
     }
+}
+
+fn contains_unescaped_wildcard_brace(raw_path: &str) -> bool {
+    let mut chars = raw_path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' if chars.next_if_eq(&'{').is_some() => {}
+            '}' if chars.next_if_eq(&'}').is_some() => {}
+            '{' => {
+                while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                if chars.peek() == Some(&'*') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // The router escapes literal braces by doubling them. OpenAPI reserves
@@ -184,6 +238,10 @@ pub trait RouterExt {
     where
         I: IntoIterator<Item = V>,
         V: Into<String>;
+
+    /// Exclude this router and all of its descendants from OpenAPI document generation.
+    #[must_use]
+    fn oapi_skip(self) -> Self;
 }
 
 impl RouterExt for Router {
@@ -212,6 +270,10 @@ impl RouterExt for Router {
             .extend(iter.into_iter().map(Into::into));
         self
     }
+    fn oapi_skip(mut self) -> Self {
+        router_metadata(&mut self).skip = true;
+        self
+    }
 }
 
 #[non_exhaustive]
@@ -219,6 +281,7 @@ impl RouterExt for Router {
 pub(crate) struct Metadata {
     pub(crate) tags: BTreeSet<String>,
     pub(crate) securities: Vec<SecurityRequirement>,
+    pub(crate) skip: bool,
 }
 
 #[cfg(test)]
