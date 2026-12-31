@@ -216,9 +216,11 @@ fn register_form_body(
         body.required.get_or_insert(required);
     }
     body.description = Some("Extract form format data from request.".into());
-    body.contents.insert(
-        "application/x-www-form-urlencoded".into(),
-        Content::new(schema),
+    super::metadata::upsert_request_body_media_content(
+        components,
+        body,
+        "application/x-www-form-urlencoded",
+        schema,
     );
 }
 
@@ -274,15 +276,45 @@ where
     T: Deserialize<'de> + ToSchema,
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
-        let request_body = Self::to_request_body(components);
-        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
-            operation.request_body = Some(request_body.into());
+        if matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            return;
+        }
+        if let Some(RefOr::Type(existing)) = operation.request_body.as_mut() {
+            let schema = T::to_schema(components);
+            existing.required = Some(Required::True);
+            existing
+                .description
+                .get_or_insert_with(|| "Extract json format data from request.".into());
+            super::metadata::upsert_request_body_media_content(
+                components,
+                existing,
+                "application/json",
+                schema,
+            );
+        } else {
+            operation.request_body = Some(Self::to_request_body(components).into());
         }
     }
 
     fn register_optional(components: &mut Components, operation: &mut Operation, _arg: &str) {
-        let request_body = Self::to_request_body(components).required(Required::False);
-        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
+        if matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            return;
+        }
+        if let Some(RefOr::Type(existing)) = operation.request_body.as_mut() {
+            let raw_schema = T::to_schema(components);
+            let schema = optional_form_schema(components, raw_schema);
+            existing.required.get_or_insert(Required::False);
+            existing
+                .description
+                .get_or_insert_with(|| "Extract json format data from request.".into());
+            super::metadata::upsert_request_body_media_content(
+                components,
+                existing,
+                "application/json",
+                schema,
+            );
+        } else {
+            let request_body = Self::to_request_body(components).required(Required::False);
             operation.request_body = Some(request_body.into());
         }
     }

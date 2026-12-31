@@ -487,7 +487,7 @@ async fn renames_aliases_and_deny_unknown_fields_match_between_http_and_openapi(
         ])
     );
 
-    // Check ToParameters with `#[salvo(extract(...))]` alignment.
+    // Check ToParameters with `#[salvo(extract(...))]` alignment (including optional alias `q`).
     let search_params = spec["paths"]["/search"]["get"]["parameters"]
         .as_array()
         .unwrap();
@@ -500,6 +500,11 @@ async fn renames_aliases_and_deny_unknown_fields_match_between_http_and_openapi(
         search_params
             .iter()
             .any(|p| p["name"] == "searchTerm" && p["in"] == "query" && p["required"] == false)
+    );
+    assert!(
+        search_params
+            .iter()
+            .any(|p| p["name"] == "q" && p["in"] == "query" && p["required"] == false)
     );
 
     // HTTP verification on the exact same router!
@@ -977,4 +982,454 @@ async fn adversarial_edge_cases_dual_aliases_param_fallback_orphan_form_and_gene
         .send(&misc_svc)
         .await;
     assert_eq!(r_gen.take_string().await.unwrap(), "404");
+}
+
+// --- Review Regression Tests (Items 1, 2, 3, 4, 5, 7a, 7b) ---
+
+#[derive(
+    Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister, ToSchema,
+)]
+#[salvo(extract(default_source(from = "body", parse = "json")))]
+#[salvo(schema(title = "Rich Schema Input", no_recursion))]
+struct RichSchemaAnnotatedInput {
+    /// User handle.
+    #[salvo(schema(
+        example = "alice",
+        deprecated,
+        min_length = 2,
+        rename = "serialized_handle",
+        required = false
+    ))]
+    handle: String,
+    #[salvo(schema(
+        content_encoding = "base64",
+        content_media_type = "application/octet-stream",
+        examples("YWJj", "ZGVm"),
+        ignore = false
+    ))]
+    avatar_b64: Option<String>,
+    #[salvo(schema(skip))]
+    #[serde(default)]
+    internal_note: String,
+}
+
+#[endpoint]
+async fn rich_schema_ep(input: RichSchemaAnnotatedInput) -> Json<RichSchemaAnnotatedInput> {
+    Json(input)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+enum MemberRole {
+    Admin,
+    Member,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+#[salvo(extract(default_source(from = "body")))]
+struct DocumentedFlatSmartBody {
+    /// Documented role reference (sets `Ref.description`!).
+    role: MemberRole,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    roles: Vec<MemberRole>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+struct NestedOrderLine {
+    sku: String,
+    qty: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+#[salvo(extract(default_source(from = "body")))]
+struct NestedArraySmartBody {
+    items: Vec<NestedOrderLine>,
+}
+
+#[endpoint]
+async fn flat_smart_ep(body: DocumentedFlatSmartBody) -> Json<Value> {
+    Json(serde_json::to_value(body).unwrap())
+}
+
+#[endpoint]
+async fn nested_array_smart_ep(body: NestedArraySmartBody) -> Json<Value> {
+    Json(serde_json::to_value(body).unwrap())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+struct JsonFilterClause {
+    min_tier: u32,
+    active: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, ToParameters)]
+#[salvo(extract(default_source(from = "query"), rename_all = "camelCase"))]
+struct AdvancedToParameters {
+    #[salvo(extract(source(from = "query", parse = "json")))]
+    filter: JsonFilterClause,
+    #[salvo(extract(alias = "q"))]
+    search_term: Option<String>,
+    #[salvo(extract(oapi = "skip"))]
+    internal_hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToParameters)]
+#[salvo(extract(default_source(from = "query")))]
+struct UnannotatedRequiredAliasToParams {
+    #[salvo(extract(alias = "q"))]
+    query: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, ToParameters)]
+#[salvo(extract(default_source(from = "query")))]
+struct ResolvedRequiredAliasToParams {
+    #[salvo(extract(alias = "q", oapi(required = false)))]
+    query: String,
+    #[salvo(extract(alias = "k", oapi(explicit, required = false)))]
+    key: String,
+}
+
+#[endpoint]
+async fn advanced_to_params_ep(params: AdvancedToParameters) -> Json<Value> {
+    Json(serde_json::to_value(params).unwrap())
+}
+
+#[endpoint]
+async fn unannotated_req_alias_to_params_ep(params: UnannotatedRequiredAliasToParams) -> String {
+    params.query
+}
+
+#[endpoint]
+async fn resolved_req_alias_to_params_ep(params: ResolvedRequiredAliasToParams) -> Json<Value> {
+    Json(serde_json::to_value(params).unwrap())
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+#[salvo(extract(default_source(from = "body")))]
+struct DisjointBodyPartA {
+    #[salvo(extract(alias = "alpha_v1"))]
+    alpha: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+#[salvo(extract(default_source(from = "body")))]
+struct DisjointBodyPartB {
+    beta: u32,
+}
+
+#[endpoint]
+async fn split_body_parts_ep(a: DisjointBodyPartA, b: DisjointBodyPartB) -> Json<Value> {
+    Json(json!({ "alpha": a.alpha, "beta": b.beta }))
+}
+
+#[endpoint]
+async fn optional_path_param_ep(id: Option<PathParam<u32>>) -> String {
+    match id {
+        Some(v) => v.into_inner().to_string(),
+        None => "list-all".to_owned(),
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+struct DateRangeChild {
+    start_date: String,
+    end_date: String,
+    tz: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
+#[salvo(extract(default_source(from = "body", parse = "json")))]
+struct ReportWithOptionalFlattenedRange {
+    report_name: String,
+    #[salvo(extract(flatten))]
+    range: Option<DateRangeChild>,
+}
+
+#[endpoint]
+async fn optional_flatten_range_ep(body: ReportWithOptionalFlattenedRange) -> Json<Value> {
+    Json(serde_json::to_value(body).unwrap())
+}
+
+#[tokio::test]
+async fn schema_features_smart_form_detection_and_multi_arg_body_merging_align() {
+    let router = Router::new()
+        .push(Router::with_path("rich-schema").post(rich_schema_ep))
+        .push(Router::with_path("flat-smart").post(flat_smart_ep))
+        .push(Router::with_path("nested-array-smart").post(nested_array_smart_ep))
+        .push(Router::with_path("split-body").post(split_body_parts_ep));
+
+    let doc = OpenApi::new("review-1-2-5", "1.0.0")
+        .try_merge_router(&router)
+        .expect("strict OpenAPI validation must succeed");
+    let spec = serde_json::to_value(&doc).unwrap();
+
+    // Item 1: Rich `#[salvo(schema(...))]` field features on dual-derived `Extractible +
+    // EndpointArgRegister + ToSchema`.
+    let rich_props = &spec["paths"]["/rich-schema"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"]["properties"];
+    assert_eq!(rich_props["handle"]["examples"], json!(["alice"]));
+    assert_eq!(rich_props["handle"]["deprecated"], true);
+    assert_eq!(rich_props["handle"]["minLength"], 2);
+    assert_eq!(rich_props["handle"]["description"], "User handle.");
+    assert_eq!(rich_props["avatar_b64"]["contentEncoding"], "base64");
+    assert_eq!(
+        rich_props["avatar_b64"]["contentMediaType"],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        rich_props["avatar_b64"]["examples"],
+        json!(["YWJj", "ZGVm"])
+    );
+    assert!(
+        rich_props.get("internal_note").is_none(),
+        "`#[salvo(schema(skip))]` field should be omitted from OpenAPI body properties"
+    );
+
+    // Item 2a & 2b:
+    // - Documented `$ref` scalar enum + `Vec<String>` + `Vec<MemberRole>` under `Smart` advertises
+    //   JSON + form (+ multipart).
+    let flat_content = spec["paths"]["/flat-smart"]["post"]["requestBody"]["content"]
+        .as_object()
+        .unwrap();
+    assert!(flat_content.contains_key("application/json"));
+    assert!(flat_content.contains_key("application/x-www-form-urlencoded"));
+    #[cfg(feature = "multipart")]
+    assert!(flat_content.contains_key("multipart/form-data"));
+
+    // - `Vec<NestedOrderLine>` (array of objects) under `Smart` advertises ONLY `application/json`.
+    let nested_content = spec["paths"]["/nested-array-smart"]["post"]["requestBody"]["content"]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        nested_content.keys().collect::<Vec<_>>(),
+        ["application/json"]
+    );
+
+    // Item 5: Multiple body-extracting `EndpointArgRegister` parameters merge schemas in JSON,
+    // form, and multipart.
+    for media_type in [
+        "application/json",
+        "application/x-www-form-urlencoded",
+        #[cfg(feature = "multipart")]
+        "multipart/form-data",
+    ] {
+        let merged_schema =
+            &spec["paths"]["/split-body"]["post"]["requestBody"]["content"][media_type]["schema"];
+        let merged_props = merged_schema["properties"].as_object().unwrap();
+        assert!(merged_props.contains_key("alpha"), "{media_type}");
+        assert!(merged_props.contains_key("alpha_v1"), "{media_type}");
+        assert!(merged_props.contains_key("beta"), "{media_type}");
+        assert_eq!(merged_schema["required"], json!(["beta"]), "{media_type}");
+        assert_eq!(
+            merged_schema["anyOf"],
+            json!([{ "required": ["alpha"] }, { "required": ["alpha_v1"] }]),
+            "{media_type}"
+        );
+    }
+
+    // Side-by-side HTTP verification!
+    let svc = Service::new(router);
+
+    let mut r_flat_form = TestClient::post("http://localhost/flat-smart")
+        .add_header("content-type", "application/x-www-form-urlencoded", true)
+        .body("role=Admin&tags=t1&tags=t2&roles=Admin&roles=Member")
+        .send(&svc)
+        .await;
+    assert_eq!(r_flat_form.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        r_flat_form.take_json::<Value>().await.unwrap(),
+        json!({
+            "role": "Admin",
+            "tags": ["t1", "t2"],
+            "roles": ["Admin", "Member"]
+        })
+    );
+
+    let r_nested_json = TestClient::post("http://localhost/nested-array-smart")
+        .json(&json!({ "items": [{ "sku": "BOOK-1", "qty": 2 }] }))
+        .send(&svc)
+        .await;
+    assert_eq!(r_nested_json.status_code, Some(StatusCode::OK));
+
+    let r_nested_form = TestClient::post("http://localhost/nested-array-smart")
+        .add_header("content-type", "application/x-www-form-urlencoded", true)
+        .body("items=%7B%22sku%22%3A%22BOOK-1%22%2C%22qty%22%3A2%7D")
+        .send(&svc)
+        .await;
+    assert_eq!(r_nested_form.status_code, Some(StatusCode::BAD_REQUEST));
+
+    let mut r_split_json = TestClient::post("http://localhost/split-body")
+        .json(&json!({ "alpha_v1": "from-alias", "beta": 7 }))
+        .send(&svc)
+        .await;
+    assert_eq!(r_split_json.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        r_split_json.take_json::<Value>().await.unwrap(),
+        json!({ "alpha": "from-alias", "beta": 7 })
+    );
+
+    let mut r_split_form = TestClient::post("http://localhost/split-body")
+        .add_header("content-type", "application/x-www-form-urlencoded", true)
+        .body("alpha=from-form&beta=11")
+        .send(&svc)
+        .await;
+    assert_eq!(r_split_form.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        r_split_form.take_json::<Value>().await.unwrap(),
+        json!({ "alpha": "from-form", "beta": 11 })
+    );
+}
+
+#[tokio::test]
+async fn to_parameters_json_parser_aliases_oapi_overrides_optional_path_and_flatten_dependent_required()
+ {
+    // Item 3b: Unannotated required alias on `ToParameters` fails `try_merge_router` with
+    // `UnrepresentableExtraction`.
+    let bad_tp_router = Router::with_path("bad-tp").get(unannotated_req_alias_to_params_ep);
+    let (best_tp, tp_diags) =
+        OpenApi::new("bad-tp", "1.0.0").merge_router_with_diagnostics(&bad_tp_router, "/");
+    assert_eq!(tp_diags.len(), 1, "{tp_diags:?}");
+    assert!(matches!(
+        tp_diags[0].issue,
+        RouterIssue::UnrepresentableExtraction { .. }
+    ));
+    let best_tp_params =
+        serde_json::to_value(&best_tp).unwrap()["paths"]["/bad-tp"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .clone();
+    assert!(best_tp_params.iter().all(|p| p["required"] == false));
+
+    // Items 3a, 3b, 4, 7a, 7b on a unified strict router:
+    let router = Router::new()
+        .push(Router::with_path("adv-tp").get(advanced_to_params_ep))
+        .push(Router::with_path("resolved-tp").get(resolved_req_alias_to_params_ep))
+        .push(Router::with_path("entries").get(optional_path_param_ep))
+        .push(Router::with_path("entries/{id}").get(optional_path_param_ep))
+        .push(Router::with_path("reports").post(optional_flatten_range_ep));
+
+    let doc = OpenApi::new("review-3-4-7", "1.0.0")
+        .try_merge_router(&router)
+        .expect("strict merge must pass for parse=json ToParameters, oapi(required=false), Option<PathParam>, and Option<Child> flatten");
+    let spec = serde_json::to_value(&doc).unwrap();
+
+    // Item 3a & 3b: `parse = "json"` emits `content["application/json"]`, optional alias emits
+    // both, `oapi = "skip"` is omitted.
+    let adv_params = spec["paths"]["/adv-tp"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let filter_param = adv_params.iter().find(|p| p["name"] == "filter").unwrap();
+    assert!(filter_param.get("schema").is_none());
+    assert!(
+        filter_param["content"]["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap()
+            .ends_with("JsonFilterClause")
+    );
+    assert!(
+        adv_params
+            .iter()
+            .any(|p| p["name"] == "searchTerm" && p["required"] == false)
+    );
+    assert!(
+        adv_params
+            .iter()
+            .any(|p| p["name"] == "q" && p["required"] == false)
+    );
+    assert!(!adv_params.iter().any(|p| p["name"] == "internalHint"));
+
+    // Item 4: `oapi(required = false)` and `oapi(explicit, required = false)` resolve
+    // required-alias diagnostics cleanly.
+    let resolved_params = spec["paths"]["/resolved-tp"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(resolved_params.len(), 4);
+    assert!(resolved_params.iter().all(|p| p["required"] == false));
+
+    // Item 7a: `Option<PathParam<u32>>` shared across `/entries` and `/entries/{id}`.
+    assert!(spec["paths"]["/entries"]["get"].get("parameters").is_none());
+    let entry_id_params = spec["paths"]["/entries/{id}"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entry_id_params.len(), 1);
+    assert_eq!(entry_id_params[0]["name"], "id");
+    assert_eq!(entry_id_params[0]["in"], "path");
+    assert_eq!(entry_id_params[0]["required"], true);
+
+    // Item 7b: `#[salvo(extract(flatten))] range: Option<DateRangeChild>` emits
+    // `dependentRequired`.
+    let report_schema =
+        &spec["paths"]["/reports"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(report_schema["required"], json!(["report_name"]));
+    assert_eq!(
+        report_schema["dependentRequired"],
+        json!({
+            "start_date": ["end_date"],
+            "end_date": ["start_date"],
+            "tz": ["start_date", "end_date"]
+        })
+    );
+
+    // Side-by-side HTTP verification!
+    let svc = Service::new(router);
+
+    let mut r_adv = TestClient::get(
+        "http://localhost/adv-tp?filter=%7B%22min_tier%22%3A3%2C%22active%22%3Atrue%7D&q=hello&internalHint=keep-runtime",
+    )
+    .send(&svc)
+    .await;
+    assert_eq!(r_adv.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        r_adv.take_json::<Value>().await.unwrap(),
+        json!({
+            "filter": { "min_tier": 3, "active": true },
+            "search_term": "hello",
+            "internal_hint": "keep-runtime"
+        })
+    );
+
+    let mut r_entries_all = TestClient::get("http://localhost/entries").send(&svc).await;
+    assert_eq!(r_entries_all.take_string().await.unwrap(), "list-all");
+    let mut r_entries_one = TestClient::get("http://localhost/entries/42")
+        .send(&svc)
+        .await;
+    assert_eq!(r_entries_one.take_string().await.unwrap(), "42");
+
+    // `Option<DateRangeChild>`: 0 child fields -> 200 (`range: null`); both required child fields
+    // -> 200; partial child fields (`start_date` alone, or optional `tz` alone) -> 400!
+    let mut r_rep_none = TestClient::post("http://localhost/reports")
+        .json(&json!({ "report_name": "Q1" }))
+        .send(&svc)
+        .await;
+    assert_eq!(r_rep_none.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        r_rep_none.take_json::<Value>().await.unwrap(),
+        json!({ "report_name": "Q1", "range": null })
+    );
+
+    let r_rep_full = TestClient::post("http://localhost/reports")
+        .json(&json!({
+            "report_name": "Q1",
+            "start_date": "2026-01-01",
+            "end_date": "2026-03-31"
+        }))
+        .send(&svc)
+        .await;
+    assert_eq!(r_rep_full.status_code, Some(StatusCode::OK));
+
+    for partial in [
+        json!({ "report_name": "Q1", "start_date": "2026-01-01" }),
+        json!({ "report_name": "Q1", "tz": "UTC" }),
+    ] {
+        let r_partial = TestClient::post("http://localhost/reports")
+            .json(&partial)
+            .send(&svc)
+            .await;
+        assert_eq!(
+            r_partial.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "partial optional flattened child must return 400: {partial}"
+        );
+    }
 }

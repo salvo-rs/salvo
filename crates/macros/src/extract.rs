@@ -56,6 +56,8 @@ impl TryFrom<&Field> for FieldInfo {
         let mut aliases = Vec::with_capacity(field.attrs.len());
         let mut rename = None;
         let mut flatten = None;
+        let mut oapi_required_false = false;
+        let mut oapi_has_source = false;
         for attr in attrs {
             if attr.path().is_ident("salvo")
                 && let Ok(Some(metas)) = attribute::find_nested_list(&attr, "extract")
@@ -66,16 +68,27 @@ impl TryFrom<&Field> for FieldInfo {
                 if info.rename.is_some() {
                     rename = info.rename;
                 }
-                // Only override when this attribute actually specified `flatten`,
-                // so a later `#[salvo(extract)]` without it cannot reset an earlier
-                // `flatten = true` back to `None`.
                 if info.flatten.is_some() {
                     flatten = info.flatten;
+                }
+                if let Some((req_false, has_src)) = info.oapi_meta {
+                    oapi_required_false = req_false;
+                    oapi_has_source = has_src;
                 }
             }
         }
         sources.dedup();
         aliases.dedup();
+        if oapi_required_false
+            && !oapi_has_source
+            && !sources.is_empty()
+            && sources.iter().all(|s| s.from == "param")
+        {
+            return Err(Error::new_spanned(
+                field,
+                "`oapi(required = false)` cannot be used on a `from = \"param\"` path parameter because OpenAPI `in: path` parameters must always be `required: true`",
+            ));
+        }
 
         let (serde_rename, serde_aliases, serde_flatten, has_default) = if let Some(SerdeValue {
             rename,
@@ -141,6 +154,7 @@ struct ExtractFieldInfo {
     aliases: Vec<String>,
     rename: Option<String>,
     flatten: Option<bool>,
+    oapi_meta: Option<(bool, bool)>,
 }
 impl Parse for ExtractFieldInfo {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -167,7 +181,7 @@ impl Parse for ExtractFieldInfo {
                     extract.flatten = Some(true);
                 }
                 "oapi" => {
-                    parse_oapi_field_override(input)?;
+                    extract.oapi_meta = Some(parse_oapi_field_override(input)?);
                 }
                 _ => {
                     return Err(input.error("unexpected attribute"));
@@ -573,7 +587,7 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
     Ok(code)
 }
 
-fn parse_oapi_field_override(input: ParseStream) -> syn::Result<()> {
+fn parse_oapi_field_override(input: ParseStream) -> syn::Result<(bool, bool)> {
     if input.peek(Token![=]) {
         input.parse::<Token![=]>()?;
         let expr = input.parse::<Expr>()?;
@@ -584,15 +598,42 @@ fn parse_oapi_field_override(input: ParseStream) -> syn::Result<()> {
                 "field `oapi = ...` expects `\"explicit\"` or `\"skip\"`",
             ));
         }
-        return Ok(());
+        return Ok((false, false));
     }
     let content;
     syn::parenthesized!(content in input);
+    if content.is_empty() {
+        return Err(Error::new(
+            content.span(),
+            "empty `oapi()` attribute; specify `explicit`, `skip`, `source = \"...\"`, or `required = true|false`",
+        ));
+    }
+    let mut explicit = false;
+    let mut skip = false;
+    let mut source: Option<String> = None;
+    let mut required: Option<bool> = None;
     while !content.is_empty() {
         let key: Ident = content.parse()?;
         match key.to_string().as_str() {
-            "explicit" | "skip" => {}
+            "explicit" => {
+                if explicit {
+                    return Err(Error::new_spanned(
+                        key,
+                        "duplicate `explicit` in `oapi(...)`",
+                    ));
+                }
+                explicit = true;
+            }
+            "skip" => {
+                if skip {
+                    return Err(Error::new_spanned(key, "duplicate `skip` in `oapi(...)`"));
+                }
+                skip = true;
+            }
             "source" => {
+                if source.is_some() {
+                    return Err(Error::new_spanned(key, "duplicate `source` in `oapi(...)`"));
+                }
                 content.parse::<Token![=]>()?;
                 let expr = content.parse::<Expr>()?;
                 let from = parse_path_or_lit_str(&expr)?.to_lowercase();
@@ -602,11 +643,18 @@ fn parse_oapi_field_override(input: ParseStream) -> syn::Result<()> {
                         format!("invalid `oapi(source = ...)` location `{from}`"),
                     ));
                 }
+                source = Some(from);
             }
             "required" => {
+                if required.is_some() {
+                    return Err(Error::new_spanned(
+                        key,
+                        "duplicate `required` in `oapi(...)`",
+                    ));
+                }
                 content.parse::<Token![=]>()?;
                 let lit: syn::LitBool = content.parse()?;
-                let _ = lit.value;
+                required = Some(lit.value);
             }
             _ => {
                 return Err(Error::new_spanned(
@@ -619,7 +667,19 @@ fn parse_oapi_field_override(input: ParseStream) -> syn::Result<()> {
             content.parse::<Token![,]>()?;
         }
     }
-    Ok(())
+    if skip && (explicit || source.is_some() || required.is_some()) {
+        return Err(Error::new(
+            content.span(),
+            "`oapi(skip)` cannot be combined with `explicit`, `source`, or `required`",
+        ));
+    }
+    if source.as_deref() == Some("param") && required == Some(false) {
+        return Err(Error::new(
+            content.span(),
+            "`oapi(source = \"param\", required = false)` is invalid because OpenAPI `in: path` parameters must always be `required: true`",
+        ));
+    }
+    Ok((required == Some(false), source.is_some()))
 }
 
 fn parse_path_or_lit_str(expr: &Expr) -> syn::Result<String> {
@@ -629,5 +689,66 @@ fn parse_path_or_lit_str(expr: &Expr) -> syn::Result<String> {
         }) => Ok(s.value()),
         Expr::Path(ExprPath { path, .. }) => Ok(path.require_ident()?.to_string()),
         _ => Err(Error::new_spanned(expr, "invalid ident or lit str")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::generate;
+
+    #[test]
+    fn rejects_empty_conflicting_or_optional_path_oapi_overrides() {
+        for bad in [
+            parse_quote! {
+                struct EmptyOapi {
+                    #[salvo(extract(source(from = "query"), oapi()))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithSource {
+                    #[salvo(extract(oapi(skip, source = "query")))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithExplicit {
+                    #[salvo(extract(oapi(skip, explicit)))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct SkipWithRequired {
+                    #[salvo(extract(oapi(skip, required = false)))]
+                    q: String,
+                }
+            },
+            parse_quote! {
+                struct ParamRequiredFalsePinned {
+                    #[salvo(extract(oapi(source = "param", required = false)))]
+                    id: u64,
+                }
+            },
+            parse_quote! {
+                struct ParamRequiredFalseStandalone {
+                    #[salvo(extract(source(from = "param"), oapi(required = false)))]
+                    id: u64,
+                }
+            },
+        ] {
+            assert!(generate(bad).is_err());
+        }
+
+        let valid = parse_quote! {
+            struct ValidStandaloneRequired {
+                #[salvo(extract(source(from = "query"), alias = "q", oapi(required = false)))]
+                query: String,
+                #[salvo(extract(source(from = "query"), alias = "k", oapi(explicit, required = false)))]
+                key: String,
+            }
+        };
+        assert!(generate(valid).is_ok());
     }
 }

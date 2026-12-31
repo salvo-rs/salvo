@@ -11,8 +11,8 @@ use syn::{Attribute, Data, Field, GenericParam, Generics, Ident, Lifetime, Lifet
 use crate::component::{self, ComponentSchema};
 use crate::doc_comment::CommentAttributes;
 use crate::extract::{
-    ParsedExtractField, parse_extract_container_attrs, parse_extract_field_attrs,
-    unwrap_option_type,
+    ParsedExtractField, ParsedFieldOapiOverride, parse_extract_container_attrs,
+    parse_extract_field_attrs, quote_source_parser, unwrap_option_type,
 };
 use crate::feature::attributes::{
     self, AdditionalProperties, AllowReserved, DefaultParameterIn, DefaultStyle, Example, Explode,
@@ -71,6 +71,15 @@ fn extract_from_to_parameter_in(from: &str, span: Span) -> DiagResult<ParameterI
     }
 }
 
+fn parameter_in_label(loc: ParameterIn) -> &'static str {
+    match loc {
+        ParameterIn::Path => "param",
+        ParameterIn::Query | ParameterIn::QueryString => "query",
+        ParameterIn::Header => "header",
+        ParameterIn::Cookie => "cookie",
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ToParameters {
     /// Attributes tagged on the whole struct or enum.
@@ -86,6 +95,7 @@ pub(crate) struct ToParameters {
 impl TryToTokens for ToParameters {
     fn try_to_tokens(&self, tokens: &mut TokenStream) -> DiagResult<()> {
         let ident = &self.ident;
+        let struct_name_str = ident.unraw().to_string();
         let salvo = crate::salvo_crate();
         let oapi = crate::oapi_crate();
         let (_, ty_generics, _) = self.generics.split_for_impl();
@@ -123,7 +133,8 @@ impl TryToTokens for ToParameters {
         let default_style = pop_feature!(parameters_features => Feature::DefaultStyle(_));
         let mut default_parameter_in =
             pop_feature!(parameters_features => Feature::DefaultParameterIn(_));
-        if default_parameter_in.is_none() && !extract_container.default_sources.is_empty() {
+        let mut container_default_parser = "multimap";
+        if !extract_container.default_sources.is_empty() {
             if extract_container.default_sources.len() > 1 {
                 return Err(Diagnostic::spanned(
                     ident.span(),
@@ -131,9 +142,12 @@ impl TryToTokens for ToParameters {
                     "`ToParameters` cannot represent multiple `default_source(...)` fallbacks; use `#[derive(Extractible, EndpointArgRegister)]` instead",
                 ));
             }
-            let (from, _) = &extract_container.default_sources[0];
+            let (from, parser) = &extract_container.default_sources[0];
             let p_in = extract_from_to_parameter_in(from, ident.span())?;
-            default_parameter_in = Some(Feature::DefaultParameterIn(DefaultParameterIn(p_in)));
+            container_default_parser = parser.as_str();
+            if default_parameter_in.is_none() {
+                default_parameter_in = Some(Feature::DefaultParameterIn(DefaultParameterIn(p_in)));
+            }
         }
         let rename_all = pop_feature!(parameters_features => Feature::RenameAll(_));
         let effective_container_rename_all: Option<RenameRule> = rename_all
@@ -165,7 +179,10 @@ impl TryToTokens for ToParameters {
             } else {
                 quote! { #salvo::extract::metadata::SourceFrom::Query }
             };
-        let default_source = quote! { #salvo::extract::metadata::Source::new(#default_source_from, #salvo::extract::metadata::SourceParser::MultiMap) };
+        let default_source_parser = quote_source_parser(&salvo, container_default_parser);
+        let default_source = quote! {
+            #salvo::extract::metadata::Source::new(#default_source_from, #default_source_parser)
+        };
         let entries = self
             .get_struct_fields(names.as_ref())?
             .enumerate()
@@ -217,10 +234,15 @@ impl TryToTokens for ToParameters {
                             "flattened ToParameters field must be a struct path type",
                         ));
                     };
+                    let skip_oapi = matches!(
+                        extract_field.oapi_override,
+                        ParsedFieldOapiOverride::Skip
+                    );
                     return Ok(Some(ParameterEntry::Flatten {
                         field,
                         field_name: field_ident.unraw().to_string(),
                         is_optional,
+                        skip_oapi,
                         elided_type_path: serde_util::proc_macro_util::omit_type_path_lifetimes(
                             type_path,
                         ),
@@ -243,6 +265,9 @@ impl TryToTokens for ToParameters {
                         rename_all: effective_container_rename_all,
                         default_style: &default_style,
                         default_parameter_in: &default_parameter_in,
+                        default_parser: container_default_parser,
+                        explicit_oapi: extract_container.explicit_oapi,
+                        struct_name: &struct_name_str,
                         name: names.as_ref().map(|names| names.get(index).ok_or_else(|| Diagnostic::spanned(
                             ident.span(),
                             DiagLevel::Error,
@@ -271,21 +296,25 @@ impl TryToTokens for ToParameters {
                 });
             for entry in &entries {
                 if let ParameterEntry::Flatten {
-                    elided_type_path, ..
+                    elided_type_path,
+                    skip_oapi,
+                    ..
                 } = entry
                 {
-                    reg_generics
-                        .make_where_clause()
-                        .predicates
-                        .push(syn::parse_quote! {
-                            for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p>
-                        });
-                    ex_generics
-                        .make_where_clause()
-                        .predicates
-                        .push(syn::parse_quote! {
-                            for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p>
-                        });
+                    if !skip_oapi {
+                        reg_generics
+                            .make_where_clause()
+                            .predicates
+                            .push(syn::parse_quote! {
+                                for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p> + #oapi::oapi::EndpointArgRegister
+                            });
+                        ex_generics
+                            .make_where_clause()
+                            .predicates
+                            .push(syn::parse_quote! {
+                                for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p> + #oapi::oapi::EndpointArgRegister
+                            });
+                    }
                     ex_generics
                         .make_where_clause()
                         .predicates
@@ -303,28 +332,25 @@ impl TryToTokens for ToParameters {
         let mut nested_bindings = Vec::new();
         let mut nested_keys = Vec::new();
         let mut extract_fields = Vec::with_capacity(entries.len());
-        let has_flatten = entries
+
+        let mut needs_shared_builder = entries
             .iter()
             .any(|entry| matches!(entry, ParameterEntry::Flatten { .. }));
-        let mut param_steps = Vec::with_capacity(entries.len());
-        let mut direct_params = Vec::with_capacity(entries.len());
-
+        let mut field_plans = Vec::with_capacity(entries.len());
         for entry in &entries {
             match entry {
                 ParameterEntry::Field(param) => {
                     extract_fields.push(param.to_extract_field_token_stream(&salvo)?);
-                    let param_tokens = param.try_to_token_stream()?;
-                    if has_flatten {
-                        param_steps.push(quote! {
-                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(#param_tokens));
-                        });
-                    } else {
-                        direct_params.push(param_tokens);
+                    let plan = param.build_oapi_plan(&oapi)?;
+                    if !matches!(plan, FieldOapiPlan::Simple(_)) {
+                        needs_shared_builder = true;
                     }
+                    field_plans.push(EntryPlan::Field(plan));
                 }
                 ParameterEntry::Flatten {
                     field_name,
                     is_optional,
+                    skip_oapi,
                     elided_type_path,
                     ..
                 } => {
@@ -348,24 +374,11 @@ impl TryToTokens for ToParameters {
                             .flatten(true)
                             #opt_flag
                     });
-                    if *is_optional {
-                        param_steps.push(quote! {
-                            for mut __entry in <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components).0 {
-                                if let #oapi::oapi::RefOr::Type(ref mut __param) = __entry
-                                    && __param.parameter_in != #oapi::oapi::parameter::ParameterIn::Path
-                                {
-                                    __param.required = #oapi::oapi::Required::False;
-                                }
-                                __salvo_params.0.push(__entry);
-                            }
-                        });
-                    } else {
-                        param_steps.push(quote! {
-                            __salvo_params.extend(
-                                <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components)
-                            );
-                        });
-                    }
+                    field_plans.push(EntryPlan::Flatten {
+                        is_optional: *is_optional,
+                        skip_oapi: *skip_oapi,
+                        elided_type_path: elided_type_path.clone(),
+                    });
                 }
             }
         }
@@ -413,18 +426,6 @@ impl TryToTokens for ToParameters {
             .then(|| quote! { .deny_unknown_fields(true) });
 
         let name = ident.to_string();
-        let build_parameters_body = if has_flatten {
-            quote! {
-                let mut __salvo_params = #oapi::oapi::Parameters::new();
-                #(#param_steps)*
-                __salvo_params
-            }
-        } else {
-            let params = Array::Owned(direct_params);
-            quote! {
-                #oapi::oapi::Parameters(#params.into_iter().map(#oapi::oapi::RefOr::Type).collect())
-            }
-        };
         let initialize_metadata = quote! {
             #salvo::extract::Metadata::new(#name)
                 .default_sources(vec![#default_source])
@@ -453,13 +454,142 @@ impl TryToTokens for ToParameters {
                 })
             }
         };
+
+        if !needs_shared_builder {
+            let direct_params: Vec<TokenStream> = field_plans
+                .into_iter()
+                .filter_map(|plan| match plan {
+                    EntryPlan::Field(FieldOapiPlan::Simple(ts)) => Some(ts),
+                    _ => None,
+                })
+                .collect();
+            let params = Array::Owned(direct_params);
+            tokens.extend(quote! {
+                const _: () = {
+                    impl #reg_impl_generics #ident #ty_generics #reg_where_clause {
+                        fn __salvo_oapi_to_parameters(
+                            components: &mut #oapi::oapi::Components,
+                        ) -> #oapi::oapi::Parameters {
+                            #oapi::oapi::Parameters(#params.into_iter().map(#oapi::oapi::RefOr::Type).collect())
+                        }
+                    }
+                    impl #ex_impl_generics #oapi::oapi::ToParameters<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
+                        fn to_parameters(components: &mut #oapi::oapi::Components) -> #oapi::oapi::Parameters {
+                            Self::__salvo_oapi_to_parameters(components)
+                        }
+                    }
+                    impl #reg_impl_generics #oapi::oapi::EndpointArgRegister for #ident #ty_generics #reg_where_clause {
+                        fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation, _arg: &str) {
+                            // Registering schemas does not deserialize a request, so it
+                            // must not inherit the extraction impl's serde bounds.
+                            operation.parameters.extend(Self::__salvo_oapi_to_parameters(components));
+                        }
+                    }
+                    impl #ex_impl_generics #salvo::Extractible<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
+                        fn metadata() -> &'static #salvo::extract::Metadata {
+                            #metadata_body
+                        }
+                        async fn extract(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                            #salvo::serde::from_request(req, depot, Self::metadata()).await
+                        }
+                        async fn extract_with_arg(req: &'__macro_gen_ex mut #salvo::Request, depot: &'__macro_gen_ex mut #salvo::Depot, _arg: &str) -> ::std::result::Result<Self, impl #salvo::Writer + ::std::marker::Send + ::std::fmt::Debug + 'static> {
+                            Self::extract(req, depot).await
+                        }
+                    }
+                };
+            });
+            return Ok(());
+        }
+
+        let mut step_tokens = Vec::with_capacity(field_plans.len());
+        for plan in field_plans {
+            match plan {
+                EntryPlan::Field(FieldOapiPlan::Skip) => {}
+                EntryPlan::Field(FieldOapiPlan::Simple(param_expr)) => {
+                    step_tokens.push(quote! {
+                        {
+                            let mut __param = #param_expr;
+                            if __salvo_outer_optional {
+                                if __param.parameter_in == #oapi::oapi::parameter::ParameterIn::Path {
+                                    if let ::std::option::Option::Some(ref mut __op) = __salvo_operation {
+                                        __param.required = #oapi::oapi::Required::True;
+                                        __op.record_conditional_path_parameter(
+                                            ::std::vec![__param.name.clone()],
+                                            __param,
+                                            false,
+                                        );
+                                    } else {
+                                        __salvo_params.0.push(#oapi::oapi::RefOr::Type(__param));
+                                    }
+                                } else {
+                                    __param.required = #oapi::oapi::Required::False;
+                                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__param));
+                                }
+                            } else {
+                                __salvo_params.0.push(#oapi::oapi::RefOr::Type(__param));
+                            }
+                        }
+                    });
+                }
+                EntryPlan::Field(FieldOapiPlan::Custom(custom_step)) => {
+                    step_tokens.push(custom_step);
+                }
+                EntryPlan::Flatten {
+                    is_optional,
+                    skip_oapi,
+                    elided_type_path,
+                } => {
+                    if !skip_oapi {
+                        step_tokens.push(quote! {
+                            if let ::std::option::Option::Some(ref mut __op) = __salvo_operation {
+                                (*__op).parameters.extend(::std::mem::take(&mut __salvo_params));
+                                if __salvo_outer_optional || #is_optional {
+                                    <#elided_type_path as #oapi::oapi::EndpointArgRegister>::register_optional(components, *__op, "");
+                                } else {
+                                    <#elided_type_path as #oapi::oapi::EndpointArgRegister>::register(components, *__op, "");
+                                }
+                            } else if #is_optional {
+                                for mut __entry in <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components).0 {
+                                    if let #oapi::oapi::RefOr::Type(ref mut __param) = __entry
+                                        && __param.parameter_in != #oapi::oapi::parameter::ParameterIn::Path
+                                    {
+                                        __param.required = #oapi::oapi::Required::False;
+                                    }
+                                    __salvo_params.0.push(__entry);
+                                }
+                            } else {
+                                __salvo_params.extend(
+                                    <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components)
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
         tokens.extend(quote! {
             const _: () = {
                 impl #reg_impl_generics #ident #ty_generics #reg_where_clause {
+                    fn __salvo_oapi_build_parameters(
+                        components: &mut #oapi::oapi::Components,
+                        mut __salvo_operation: ::std::option::Option<&mut #oapi::oapi::Operation>,
+                        __salvo_outer_optional: bool,
+                    ) -> #oapi::oapi::Parameters {
+                        let _ = (&mut __salvo_operation, __salvo_outer_optional);
+                        let mut __salvo_params = #oapi::oapi::Parameters::new();
+                        #(#step_tokens)*
+                        __salvo_params
+                    }
+
                     fn __salvo_oapi_to_parameters(
                         components: &mut #oapi::oapi::Components,
                     ) -> #oapi::oapi::Parameters {
-                        #build_parameters_body
+                        Self::__salvo_oapi_build_parameters(
+                            components,
+                            ::std::option::Option::None,
+                            false,
+                        )
                     }
                 }
                 impl #ex_impl_generics #oapi::oapi::ToParameters<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
@@ -469,9 +599,21 @@ impl TryToTokens for ToParameters {
                 }
                 impl #reg_impl_generics #oapi::oapi::EndpointArgRegister for #ident #ty_generics #reg_where_clause {
                     fn register(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation, _arg: &str) {
-                        // Registering schemas does not deserialize a request, so it
-                        // must not inherit the extraction impl's serde bounds.
-                        operation.parameters.extend(Self::__salvo_oapi_to_parameters(components));
+                        let __params = Self::__salvo_oapi_build_parameters(
+                            components,
+                            ::std::option::Option::Some(operation),
+                            false,
+                        );
+                        operation.parameters.extend(__params);
+                    }
+
+                    fn register_optional(components: &mut #oapi::oapi::Components, operation: &mut #oapi::oapi::Operation, _arg: &str) {
+                        let __params = Self::__salvo_oapi_build_parameters(
+                            components,
+                            ::std::option::Option::Some(operation),
+                            true,
+                        );
+                        operation.parameters.extend(__params);
                     }
                 }
                 impl #ex_impl_generics #salvo::Extractible<'__macro_gen_ex> for #ident #ty_generics #ex_where_clause {
@@ -489,6 +631,21 @@ impl TryToTokens for ToParameters {
         });
         Ok(())
     }
+}
+
+enum FieldOapiPlan {
+    Skip,
+    Simple(TokenStream),
+    Custom(TokenStream),
+}
+
+enum EntryPlan {
+    Field(FieldOapiPlan),
+    Flatten {
+        is_optional: bool,
+        skip_oapi: bool,
+        elided_type_path: syn::TypePath,
+    },
 }
 
 impl ToParameters {
@@ -573,6 +730,12 @@ pub(crate) struct FieldParameterContainerAttributes<'a> {
     name: Option<&'a String>,
     /// See [`ToParametersAttr::parameter_in`].
     default_parameter_in: &'a Option<Feature>,
+    /// Container `default_source` parser (`"multimap"`, `"json"`, or `"smart"`).
+    default_parser: &'a str,
+    /// Container `#[salvo(extract(oapi = "explicit" / oapi(explicit)))]`.
+    explicit_oapi: bool,
+    /// Enclosing struct identifier string.
+    struct_name: &'a str,
     /// Custom rename all if serde attribute is not present.
     rename_all: Option<RenameRule>,
 }
@@ -651,6 +814,7 @@ enum ParameterEntry<'a> {
         field: &'a Field,
         field_name: String,
         is_optional: bool,
+        skip_oapi: bool,
         elided_type_path: syn::TypePath,
     },
 }
@@ -670,9 +834,48 @@ struct Parameter<'a> {
 }
 
 impl Parameter<'_> {
-    fn sequence_delimiter(&self, features: &[Feature]) -> DiagResult<Option<char>> {
+    fn effective_parser(&self, has_explicit_param_in: bool) -> &str {
+        if let Some((_, parser)) = self.extract_field.sources.first() {
+            parser.as_str()
+        } else if has_explicit_param_in && self.container_attributes.default_parser == "multimap" {
+            "smart"
+        } else {
+            self.container_attributes.default_parser
+        }
+    }
+
+    fn distinct_aliases(&self, wire_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for alias in self.extract_field.aliases.iter().chain(
+            self.field_serde_params
+                .iter()
+                .flat_map(|rules| &rules.aliases),
+        ) {
+            if alias != wire_name && !out.iter().any(|existing| existing == alias) {
+                out.push(alias.clone());
+            }
+        }
+        out
+    }
+
+    fn sequence_delimiter(&self, features: &[Feature], parser: &str) -> DiagResult<Option<char>> {
         use crate::parameter::ParameterStyle;
         use crate::type_tree::GenericType;
+        let location = features
+            .iter()
+            .find_map(|feature| match feature {
+                Feature::ParameterIn(value) => Some(&value.0),
+                _ => None,
+            })
+            .or(match &self.container_attributes.default_parameter_in {
+                Some(Feature::DefaultParameterIn(value)) => Some(&value.0),
+                _ => None,
+            })
+            .unwrap_or(&ParameterIn::Query);
+        if parser == "json" && !matches!(location, ParameterIn::Path) {
+            return Ok(None);
+        }
+
         let mut ty = TypeTree::from_type(&self.field.ty)?;
         while matches!(
             ty.generic_type,
@@ -694,17 +897,6 @@ impl Parameter<'_> {
             ty.generic_type,
             Some(GenericType::Vec | GenericType::Set | GenericType::LinkedList)
         );
-        let location = features
-            .iter()
-            .find_map(|feature| match feature {
-                Feature::ParameterIn(value) => Some(&value.0),
-                _ => None,
-            })
-            .or(match &self.container_attributes.default_parameter_in {
-                Some(Feature::DefaultParameterIn(value)) => Some(&value.0),
-                _ => None,
-            })
-            .unwrap_or(&ParameterIn::Query);
         let style = features
             .iter()
             .find_map(|feature| match feature {
@@ -761,18 +953,16 @@ impl Parameter<'_> {
             )),
         }
     }
+
     /// Resolve [`Parameter`] features and split features into two [`Vec`]s. Features are split by
     /// whether they should be rendered in [`Parameter`] itself or in [`Parameter`]s schema.
-    ///
-    /// Method returns a tuple containing two [`Vec`]s of [`Feature`].
-    fn resolve_field_features(&self) -> DiagResult<(Vec<Feature>, Vec<Feature>)> {
+    fn resolve_field_features(&self) -> DiagResult<(Vec<Feature>, Vec<Feature>, bool)> {
         let mut field_features = parse_raw_field_features(self.field)?;
-
-        if !field_features
+        let had_raw_param_in = field_features
             .iter()
-            .any(|f| matches!(f, Feature::ParameterIn(_)))
-            && let Some((from, _)) = self.extract_field.sources.first()
-        {
+            .any(|f| matches!(f, Feature::ParameterIn(_)));
+
+        if !had_raw_param_in && let Some((from, _)) = self.extract_field.sources.first() {
             let p_in = extract_from_to_parameter_in(from, self.field.span())?;
             field_features.push(Feature::ParameterIn(attributes::ParameterIn(p_in)));
         }
@@ -797,7 +987,7 @@ impl Parameter<'_> {
             ));
         }
 
-        Ok(field_features.into_iter().fold(
+        let (schema_features, param_features) = field_features.into_iter().fold(
             (Vec::<Feature>::new(), Vec::<Feature>::new()),
             |(mut schema_features, mut param_features), feature| {
                 match feature {
@@ -828,13 +1018,15 @@ impl Parameter<'_> {
 
                 (schema_features, param_features)
             },
-        ))
+        );
+        Ok((schema_features, param_features, had_raw_param_in))
     }
 
     fn to_extract_field_token_stream(&self, salvo: &syn::Path) -> DiagResult<TokenStream> {
-        let (_, mut param_features) = self.resolve_field_features()?;
+        let (_, mut param_features, had_raw_param_in) = self.resolve_field_features()?;
+        let parser = self.effective_parser(had_raw_param_in);
         let delimiter = self
-            .sequence_delimiter(&param_features)?
+            .sequence_delimiter(&param_features, parser)?
             .map(|delimiter| quote! { .value_delimiter(Some(#delimiter)) });
         let name = self
             .field
@@ -888,24 +1080,23 @@ impl Parameter<'_> {
                 .is_some_and(|rules| rules.is_default)
                 || self.serde_container.is_some_and(|rules| rules.is_default)))
         .then(|| quote!(.defaulted(true)));
+        let parser_tokens = quote_source_parser(salvo, parser);
         if let Some(parameter_in) = param_features.pop_parameter_in_feature() {
             let source = match parameter_in {
-                // QueryString is rejected by resolve_field_features before extraction
-                // metadata is generated; named query parameters use this source.
                 attributes::ParameterIn(
                     crate::parameter::ParameterIn::Query
                     | crate::parameter::ParameterIn::QueryString,
                 ) => {
-                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Query, #salvo::extract::metadata::SourceParser::Smart) }
+                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Query, #parser_tokens) }
                 }
                 attributes::ParameterIn(crate::parameter::ParameterIn::Header) => {
-                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Header, #salvo::extract::metadata::SourceParser::Smart) }
+                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Header, #parser_tokens) }
                 }
                 attributes::ParameterIn(crate::parameter::ParameterIn::Path) => {
-                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Param, #salvo::extract::metadata::SourceParser::Smart) }
+                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Param, #parser_tokens) }
                 }
                 attributes::ParameterIn(crate::parameter::ParameterIn::Cookie) => {
-                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Cookie, #salvo::extract::metadata::SourceParser::Smart) }
+                    quote! { #salvo::extract::metadata::Source::new(#salvo::extract::metadata::SourceFrom::Cookie, #parser_tokens) }
                 }
             };
             Ok(quote! {
@@ -932,29 +1123,27 @@ impl Parameter<'_> {
             })
         }
     }
-}
 
-impl TryToTokens for Parameter<'_> {
-    fn try_to_tokens(&self, tokens: &mut TokenStream) -> DiagResult<()> {
-        let oapi = crate::oapi_crate();
+    fn build_oapi_plan(&self, oapi: &syn::Path) -> DiagResult<FieldOapiPlan> {
         let field = self.field;
         let ident = &field.ident;
-        let mut name = &*ident
+        let raw_decl = ident
             .as_ref()
             .map(|ident| ident.to_string())
             .or_else(|| self.container_attributes.name.cloned())
             .ok_or_else(|| {
                 Diagnostic::spanned(
-                    field.span(), DiagLevel::Error, "No name specified for unnamed field.").
-                    help ("Try adding #[salvo(parameters(names(...)))] container attribute to specify the name for this field"
+                    field.span(),
+                    DiagLevel::Error,
+                    "No name specified for unnamed field.",
                 )
+                .help("Try adding #[salvo(parameters(names(...)))] container attribute to specify the name for this field")
             })?;
+        let decl_name = raw_decl.strip_prefix("r#").unwrap_or(raw_decl.as_str());
 
-        if let Some(stripped) = name.strip_prefix("r#") {
-            name = stripped;
-        }
-
-        let (schema_features, mut param_features) = self.resolve_field_features()?;
+        let (schema_features, mut param_features, had_raw_param_in) =
+            self.resolve_field_features()?;
+        let parser = self.effective_parser(had_raw_param_in);
 
         let rename = param_features
             .pop_rename_feature()
@@ -971,32 +1160,71 @@ impl TryToTokens for Parameter<'_> {
                 .as_ref()
                 .and_then(|serde_container| serde_container.rename_all)
         });
-        let name =
-            crate::rename::<FieldRename>(name, rename, rename_all).unwrap_or(Cow::Borrowed(name));
-        let type_tree = TypeTree::from_type(&field.ty)?;
+        let wire_name = crate::rename::<FieldRename>(decl_name, rename, rename_all)
+            .unwrap_or(Cow::Borrowed(decl_name));
+        let wire_name_str = wire_name.as_ref();
 
-        tokens.extend(quote! { #oapi::oapi::parameter::Parameter::new(#name)});
+        let runtime_loc =
+            if let Some(attributes::ParameterIn(loc)) = param_features.pop_parameter_in_feature() {
+                loc
+            } else if let Some(Feature::DefaultParameterIn(DefaultParameterIn(loc))) =
+                &self.container_attributes.default_parameter_in
+            {
+                *loc
+            } else {
+                ParameterIn::Query
+            };
 
-        if let Some(parameter_in) = param_features.pop_parameter_in_feature() {
-            tokens.extend(quote! { .location(#parameter_in) });
-        } else if let Some(parameter_in) = &self.container_attributes.default_parameter_in {
-            tokens.extend(parameter_in.try_to_token_stream()?);
-        } else {
-            // `ToParameters` extracts from the query string by default (see `default_source_from`),
-            // so the OpenAPI parameter location must default to `Query` as well. Without this the
-            // location would fall back to `ParameterIn`'s `Path` default, which both mislabels the
-            // parameter and forces `required: true` regardless of the field type.
-            tokens.extend(quote! { .location(#oapi::oapi::parameter::ParameterIn::Query) });
+        if matches!(
+            self.extract_field.oapi_override,
+            ParsedFieldOapiOverride::Required {
+                required: false,
+                ..
+            }
+        ) && runtime_loc == ParameterIn::Path
+        {
+            return Err(Diagnostic::spanned(
+                field.span(),
+                DiagLevel::Error,
+                "`oapi(required = false)` cannot be used on `in: path` parameters because OpenAPI path parameters must always be `required: true`",
+            ));
         }
 
-        if let Some(style) = param_features.pop_style_feature() {
-            tokens.extend(quote! { .style(#style) });
-        } else if let Some(style) = &self.container_attributes.default_style {
-            tokens.extend(style.try_to_token_stream());
+        if matches!(
+            self.extract_field.oapi_override,
+            ParsedFieldOapiOverride::Skip
+        ) {
+            return Ok(FieldOapiPlan::Skip);
+        }
+
+        let (effective_loc, pinned_req) = match &self.extract_field.oapi_override {
+            ParsedFieldOapiOverride::Pin { source, required } => (
+                extract_from_to_parameter_in(source, field.span())?,
+                Some(*required),
+            ),
+            _ => (runtime_loc, None),
+        };
+        let is_json_content = parser == "json" && effective_loc != ParameterIn::Path;
+
+        let type_tree = TypeTree::from_type(&field.ty)?;
+        let mut builder = quote! {
+            #oapi::oapi::parameter::Parameter::new(#wire_name_str)
+                .location(#effective_loc)
+        };
+
+        if !is_json_content {
+            if let Some(style) = param_features.pop_style_feature() {
+                builder.extend(quote! { .style(#style) });
+            } else if let Some(style) = &self.container_attributes.default_style {
+                builder.extend(style.try_to_token_stream());
+            }
+        } else {
+            let _ = param_features.pop_style_feature();
+            let _ = pop_feature!(param_features => Feature::Explode(_));
         }
 
         if let Some(deprecated) = crate::get_deprecated(&field.attrs) {
-            tokens.extend(quote! { .deprecated(#deprecated) });
+            builder.extend(quote! { .deprecated(#deprecated) });
         }
 
         let schema_with = pop_feature!(param_features => Feature::SchemaWith(_))
@@ -1004,7 +1232,7 @@ impl TryToTokens for Parameter<'_> {
             .transpose()?;
         let description = CommentAttributes::from_attributes(&field.attrs).as_formatted_string();
         if !description.is_empty() {
-            tokens.extend(quote! { .description(#description)})
+            builder.extend(quote! { .description(#description) });
         }
 
         let value_type = param_features.pop_value_type_feature();
@@ -1014,22 +1242,31 @@ impl TryToTokens for Parameter<'_> {
             .transpose()?
             .unwrap_or(type_tree);
 
-        let required: Option<attributes::Required> =
+        let param_attr_req: Option<attributes::Required> =
             pop_feature!(param_features => Feature::Required(_)).into_inner();
         let component_required = !component.is_option()
             && crate::is_required(self.field_serde_params.as_ref(), self.serde_container);
 
-        let required = match (required, component_required) {
-            (Some(required_feature), _) => Into::<Required>::into(required_feature.is_true()),
-            (None, component_required) => Into::<Required>::into(component_required),
+        let base_bool_req = if effective_loc == ParameterIn::Path {
+            true
+        } else if let Some(pinned_opt) = pinned_req {
+            pinned_opt.unwrap_or(component_required)
+        } else if let ParsedFieldOapiOverride::Required { required, .. } =
+            self.extract_field.oapi_override
+        {
+            required
+        } else if let Some(ref req_feat) = param_attr_req {
+            req_feat.is_true()
+        } else {
+            component_required
         };
-        tokens.extend(quote! {
-            .required(#required)
-        });
-        tokens.extend(param_features.try_to_token_stream()?);
 
-        if let Some(schema_with) = schema_with {
-            tokens.extend(quote! { .schema(#schema_with) });
+        let required_enum: Required = base_bool_req.into();
+        builder.extend(quote! { .required(#required_enum) });
+        builder.extend(param_features.try_to_token_stream()?);
+
+        let schema_expr = if let Some(schema_with) = schema_with {
+            schema_with
         } else {
             let schema = ComponentSchema::for_params(
                 component::ComponentSchemaProps {
@@ -1045,10 +1282,156 @@ impl TryToTokens for Parameter<'_> {
                     .map(|value_type| &value_type.0)
                     .unwrap_or(&field.ty),
             )?;
+            quote! { #schema }
+        };
 
-            tokens.extend(quote! { .schema(#schema) });
+        if is_json_content {
+            builder.extend(quote! {
+                .content("application/json", #oapi::oapi::Content::new(#schema_expr))
+            });
+        } else {
+            builder.extend(quote! { .schema(#schema_expr) });
         }
-        Ok(())
+
+        let aliases = self.distinct_aliases(wire_name_str);
+        if aliases.is_empty() || pinned_req.is_some() {
+            return Ok(FieldOapiPlan::Simple(builder));
+        }
+
+        if effective_loc == ParameterIn::Path {
+            let mut candidates = Vec::with_capacity(1 + aliases.len());
+            candidates.push(wire_name_str.to_owned());
+            candidates.extend(aliases);
+            return Ok(FieldOapiPlan::Custom(quote! {
+                {
+                    let mut __param = #builder;
+                    __param.required = #oapi::oapi::Required::True;
+                    if let ::std::option::Option::Some(ref mut __op) = __salvo_operation {
+                        __op.record_conditional_path_parameter(
+                            ::std::vec![#(::std::string::String::from(#candidates)),*],
+                            __param,
+                            !__salvo_outer_optional,
+                        );
+                    } else {
+                        __salvo_params.0.push(#oapi::oapi::RefOr::Type(__param));
+                    }
+                }
+            }));
+        }
+
+        // Non-path parameter with aliases:
+        let explicit_req_true = matches!(
+            self.extract_field.oapi_override,
+            ParsedFieldOapiOverride::Required { required: true, .. }
+        ) || param_attr_req
+            .as_ref()
+            .is_some_and(attributes::Required::is_true);
+        let is_explicit = self.container_attributes.explicit_oapi
+            || matches!(
+                self.extract_field.oapi_override,
+                ParsedFieldOapiOverride::Explicit
+                    | ParsedFieldOapiOverride::Required {
+                        required: false,
+                        ..
+                    }
+                    | ParsedFieldOapiOverride::Required { explicit: true, .. }
+            );
+
+        if !base_bool_req {
+            return Ok(FieldOapiPlan::Custom(quote! {
+                {
+                    let mut __base = #builder;
+                    __base.required = #oapi::oapi::Required::False;
+                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__base.clone()));
+                    #(
+                        {
+                            let mut __alias = __base.clone();
+                            __alias.name = ::std::string::String::from(#aliases);
+                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(__alias));
+                        }
+                    )*
+                }
+            }));
+        }
+
+        if explicit_req_true {
+            return Ok(FieldOapiPlan::Custom(quote! {
+                {
+                    let mut __base = #builder;
+                    if __salvo_outer_optional {
+                        __base.required = #oapi::oapi::Required::False;
+                    }
+                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__base.clone()));
+                    #(
+                        {
+                            let mut __alias = __base.clone();
+                            __alias.name = ::std::string::String::from(#aliases);
+                            __alias.required = #oapi::oapi::Required::False;
+                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(__alias));
+                        }
+                    )*
+                }
+            }));
+        }
+
+        if is_explicit {
+            return Ok(FieldOapiPlan::Custom(quote! {
+                {
+                    let mut __base = #builder;
+                    __base.required = #oapi::oapi::Required::False;
+                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__base.clone()));
+                    #(
+                        {
+                            let mut __alias = __base.clone();
+                            __alias.name = ::std::string::String::from(#aliases);
+                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(__alias));
+                        }
+                    )*
+                }
+            }));
+        }
+
+        // Unannotated required non-path parameter with aliases:
+        // - Standalone `ToParameters::to_parameters` (`__salvo_operation.is_none()`) keeps
+        //   returning the primary required parameter for backward compatibility.
+        // - `EndpointArgRegister` (`__salvo_operation.is_some()`) emits primary + aliases all as
+        //   optional and records `RouterIssue::UnrepresentableExtraction` unless outer_optional!
+        let qualified_field = format!("{}::{decl_name}", self.container_attributes.struct_name);
+        let reason = format!(
+            "required `{}` parameter `{wire_name_str}` defines aliases {:?}, which OpenAPI Parameter Objects cannot express as an `anyOf`/`oneOf` requirement",
+            parameter_in_label(effective_loc),
+            aliases
+        );
+        let mut all_names = Vec::with_capacity(1 + aliases.len());
+        all_names.push(wire_name_str.to_owned());
+        all_names.extend(aliases.iter().cloned());
+
+        Ok(FieldOapiPlan::Custom(quote! {
+            {
+                let mut __base = #builder;
+                if let ::std::option::Option::Some(ref mut __op) = __salvo_operation {
+                    __base.required = #oapi::oapi::Required::False;
+                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__base.clone()));
+                    #(
+                        {
+                            let mut __alias = __base.clone();
+                            __alias.name = ::std::string::String::from(#aliases);
+                            __salvo_params.0.push(#oapi::oapi::RefOr::Type(__alias));
+                        }
+                    )*
+                    if !__salvo_outer_optional {
+                        __op.record_extraction_issue(
+                            #qualified_field,
+                            #reason,
+                            ::std::vec![#(::std::string::String::from(#all_names)),*],
+                            false,
+                        );
+                    }
+                } else {
+                    __salvo_params.0.push(#oapi::oapi::RefOr::Type(__base));
+                }
+            }
+        }))
     }
 }
 
@@ -1163,5 +1546,43 @@ mod tests {
             struct TupleFlatten(#[salvo(parameter(flatten))] PaginationParams);
         };
         assert!(crate::parameter::to_parameters(invalid_tuple_flatten).is_err());
+    }
+
+    #[test]
+    fn to_parameters_rejects_empty_conflicting_or_optional_path_oapi_overrides() {
+        for bad in [
+            parse_quote! {
+                struct BadEmpty {
+                    #[salvo(extract(oapi()))]
+                    x: String,
+                }
+            },
+            parse_quote! {
+                struct BadConflict {
+                    #[salvo(extract(oapi(skip, source = "query")))]
+                    x: String,
+                }
+            },
+            parse_quote! {
+                struct BadSkipExplicit {
+                    #[salvo(extract(oapi(skip, explicit)))]
+                    x: String,
+                }
+            },
+            parse_quote! {
+                struct BadPathNotRequired {
+                    #[salvo(extract(oapi(source = "param", required = false)))]
+                    id: String,
+                }
+            },
+            parse_quote! {
+                struct BadPathSourceNotRequired {
+                    #[salvo(extract(source(from = "param"), oapi(required = false)))]
+                    id: String,
+                }
+            },
+        ] {
+            assert!(crate::parameter::to_parameters(bad).is_err());
+        }
     }
 }

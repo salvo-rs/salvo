@@ -65,8 +65,8 @@ where
             .location(ParameterIn::Path)
             .description(format!("Get parameter `{arg}` from request url path."))
             .schema(T::to_schema(components))
-            .required(false);
-        operation.parameters.insert(parameter);
+            .required(true);
+        operation.record_conditional_path_parameter(vec![arg.to_owned()], parameter, false);
     }
 }
 

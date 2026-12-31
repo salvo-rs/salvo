@@ -522,6 +522,29 @@ fn rewrite_discriminator_target(target: &mut String, renames: &BTreeMap<String, 
     }
 }
 
+fn rewrite_json_discriminator_object(
+    disc_map: &mut serde_json::Map<String, serde_json::Value>,
+    renames: &BTreeMap<String, String>,
+) {
+    for (key, val) in disc_map.iter_mut() {
+        if key == "mapping"
+            && let serde_json::Value::Object(mapping) = val
+        {
+            for target in mapping.values_mut() {
+                if let serde_json::Value::String(s) = target {
+                    rewrite_discriminator_target(s, renames);
+                }
+            }
+        } else if key == "defaultMapping"
+            && let serde_json::Value::String(s) = val
+        {
+            rewrite_discriminator_target(s, renames);
+        } else if key != "propertyName" {
+            rewrite_json_value_schema_refs(val, renames);
+        }
+    }
+}
+
 fn rewrite_json_value_schema_refs(
     value: &mut serde_json::Value,
     renames: &BTreeMap<String, String>,
@@ -533,18 +556,14 @@ fn rewrite_json_value_schema_refs(
                     if let serde_json::Value::String(s) = val {
                         rewrite_schema_ref_str(s, renames);
                     }
-                } else if key == "mapping"
-                    && let serde_json::Value::Object(mapping) = val
+                } else if key == "discriminator"
+                    && let serde_json::Value::Object(disc_map) = val
+                    && matches!(
+                        disc_map.get("propertyName"),
+                        Some(serde_json::Value::String(_))
+                    )
                 {
-                    for target in mapping.values_mut() {
-                        if let serde_json::Value::String(s) = target {
-                            rewrite_discriminator_target(s, renames);
-                        }
-                    }
-                } else if key == "defaultMapping"
-                    && let serde_json::Value::String(s) = val
-                {
-                    rewrite_discriminator_target(s, renames);
+                    rewrite_json_discriminator_object(disc_map, renames);
                 } else {
                     rewrite_json_value_schema_refs(val, renames);
                 }
@@ -1193,5 +1212,89 @@ mod tests {
                 format!("#/components/schemas/{expected}/properties/x~1y")
             );
         }
+    }
+
+    #[test]
+    fn json_extension_ref_rewriting_restricts_mapping_to_discriminator_objects() {
+        use crate::{BasicType, Object, OpenApi};
+
+        struct FirstShared;
+        struct SecondShared;
+
+        let mut doc_a = OpenApi::new("a", "1.0.0");
+        let name_a = doc_a
+            .components
+            .naming
+            .assign_name::<FirstShared>(crate::naming::NameRule::Force("Shared"));
+        doc_a
+            .components
+            .schemas
+            .insert(name_a, Schema::from(Object::with_type(BasicType::String)));
+
+        let mut holder = Object::with_type(BasicType::Object);
+        holder.extensions.insert(
+            "not".to_owned(),
+            json!({
+                "properties": {
+                    "mapping": {
+                        "properties": {
+                            "x": { "$ref": "#/components/schemas/Shared" }
+                        }
+                    }
+                }
+            }),
+        );
+        holder.extensions.insert(
+            "x-custom".to_owned(),
+            json!({
+                "mapping": { "a": "Shared" },
+                "defaultMapping": "Shared"
+            }),
+        );
+        holder.extensions.insert(
+            "if".to_owned(),
+            json!({
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "a": "Shared" },
+                    "defaultMapping": "#/components/schemas/Shared"
+                }
+            }),
+        );
+
+        let mut doc_b = OpenApi::new("b", "1.0.0");
+        let name_b = doc_b
+            .components
+            .naming
+            .assign_name::<SecondShared>(crate::naming::NameRule::Force("Shared"));
+        doc_b
+            .components
+            .schemas
+            .insert(name_b, Schema::from(Object::with_type(BasicType::Integer)));
+        doc_b
+            .components
+            .schemas
+            .insert("Holder", Schema::from(holder));
+
+        let merged = doc_a.merge(doc_b);
+        let value = serde_json::to_value(&merged).unwrap();
+        let holder_val = &value["components"]["schemas"]["Holder"];
+
+        // Non-discriminator property named `mapping` must still recurse and rewrite nested `$ref`.
+        assert_eq!(
+            holder_val["not"]["properties"]["mapping"]["properties"]["x"]["$ref"],
+            "#/components/schemas/Shared2"
+        );
+        // Arbitrary extension maps named `mapping` / `defaultMapping` (without `discriminator` +
+        // `propertyName`) must NOT corrupt plain string values matching schema names.
+        assert_eq!(holder_val["x-custom"]["mapping"]["a"], "Shared");
+        assert_eq!(holder_val["x-custom"]["defaultMapping"], "Shared");
+        // Actual `discriminator` object inside an extension schema DOES rewrite `mapping` and
+        // `defaultMapping`.
+        assert_eq!(holder_val["if"]["discriminator"]["mapping"]["a"], "Shared2");
+        assert_eq!(
+            holder_val["if"]["discriminator"]["defaultMapping"],
+            "#/components/schemas/Shared2"
+        );
     }
 }

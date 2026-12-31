@@ -1,11 +1,13 @@
 //! Runtime `salvo_core::extract::Metadata`-driven OpenAPI argument registration.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use salvo_core::extract::metadata::{
     Field as MetaField, Metadata, Source, SourceFrom, SourceParser,
 };
 
 use crate::endpoint::EndpointArgRegister;
-use crate::schema::AdditionalProperties;
+use crate::schema::{AdditionalProperties, AllOf, ArrayItems};
 use crate::{
     BasicType, Components, Content, Deprecated, Object, Operation, Parameter, ParameterIn,
     ParameterStyle, RefOr, RequestBody, Required, Schema, SchemaType,
@@ -24,6 +26,16 @@ pub fn register_optional_default<T>(
 
     for mut entry in scratch.parameters.0 {
         if let RefOr::Type(param) = &mut entry {
+            if param.parameter_in == ParameterIn::Path {
+                let mut cond_param = param.clone();
+                cond_param.required = Required::True;
+                operation.record_conditional_path_parameter(
+                    vec![cond_param.name.clone()],
+                    cond_param,
+                    false,
+                );
+                continue;
+            }
             param.required = Required::False;
         }
         operation.parameters.insert(entry);
@@ -39,7 +51,13 @@ pub fn register_optional_default<T>(
                             existing.required = Some(Required::False);
                         }
                         for (mt, content) in rb.contents {
-                            existing.contents.insert(mt, content);
+                            if let Some(schema) = content.schema {
+                                upsert_request_body_media_content(
+                                    components, existing, &mt, schema,
+                                );
+                            } else {
+                                existing.contents.entry(mt).or_insert(content);
+                            }
                         }
                         if existing.description.is_none() {
                             existing.description = rb.description;
@@ -78,6 +96,14 @@ pub enum ExtractFieldOapiOverride {
     /// `oapi(explicit)`), emitting candidate locations as optional without raising a strict-mode
     /// diagnostic.
     Explicit,
+    /// Override OpenAPI requiredness without changing the field's extraction location(s)
+    /// (`oapi(required = ...)` or `oapi(explicit, required = ...)`).
+    Required {
+        /// Overridden OpenAPI requiredness for non-path locations.
+        required: bool,
+        /// Whether `explicit` was also specified.
+        explicit: bool,
+    },
     /// Omit this field completely from OpenAPI parameters and request body (`oapi = "skip"` /
     /// `oapi(skip)`).
     Skip,
@@ -100,9 +126,9 @@ pub struct ExtractFieldOapi {
     pub param_schema: Option<RefOr<Schema>>,
     /// Schema used when this field is documented as a request-body property.
     pub body_schema: Option<RefOr<Schema>>,
-    /// Field doc-comment description, if present.
-    pub description: Option<&'static str>,
-    /// Rust `#[deprecated]` marker, if present.
+    /// Field doc-comment or `#[salvo(schema(description = ...))]` description, if present.
+    pub description: Option<String>,
+    /// Rust `#[deprecated]` or `#[salvo(schema(deprecated))]` marker, if present.
     pub deprecated: Option<Deprecated>,
     /// Explicit OpenAPI override configured via `#[salvo(extract(..., oapi ...))]`.
     pub oapi_override: ExtractFieldOapiOverride,
@@ -137,10 +163,10 @@ impl ExtractFieldOapi {
         self
     }
 
-    /// Attach a doc-comment description.
+    /// Attach a doc-comment or explicit schema description.
     #[must_use]
-    pub const fn description(mut self, description: &'static str) -> Self {
-        self.description = Some(description);
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 
@@ -217,12 +243,20 @@ struct BodyFieldEntry {
     aliases: Vec<String>,
     schema: RefOr<Schema>,
     required: bool,
+    inner_required: bool,
     parser: SourceParser,
+}
+
+struct OptionalFlattenBodyGroup {
+    all_names: Vec<String>,
+    required_plain: Vec<String>,
+    required_aliased: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
 struct BodyAccumulator {
     fields: Vec<BodyFieldEntry>,
+    optional_flatten_groups: Vec<OptionalFlattenBodyGroup>,
     deny_unknown_fields: bool,
     empty_strict_body: bool,
 }
@@ -252,7 +286,7 @@ fn source_from_to_parameter_in(from: SourceFrom) -> Option<ParameterIn> {
 
 fn decorate_body_schema(
     mut schema: RefOr<Schema>,
-    description: Option<&'static str>,
+    description: Option<&str>,
     deprecated: Option<Deprecated>,
 ) -> RefOr<Schema> {
     match &mut schema {
@@ -286,19 +320,32 @@ fn build_parameter(
     name: &str,
     location: ParameterIn,
     required: Required,
+    parser: SourceParser,
     meta_field: &MetaField,
     oapi_field: &ExtractFieldOapi,
 ) -> Parameter {
     let mut param = Parameter::new(name.to_owned())
         .location(location)
         .required(required);
-    if let Some(desc) = oapi_field.description
+    if let Some(desc) = oapi_field.description.as_deref()
         && !desc.is_empty()
     {
         param = param.description(desc);
     }
     if let Some(dep) = oapi_field.deprecated.clone() {
         param = param.deprecated(dep);
+    }
+    let schema = oapi_field
+        .param_schema
+        .clone()
+        .unwrap_or_else(|| Object::new().into());
+    if parser == SourceParser::Json
+        && matches!(
+            location,
+            ParameterIn::Query | ParameterIn::Header | ParameterIn::Cookie
+        )
+    {
+        return param.content("application/json", Content::new(schema));
     }
     if let Some(delim) = meta_field.value_delimiter {
         match (location, delim) {
@@ -314,10 +361,6 @@ fn build_parameter(
             _ => {}
         }
     }
-    let schema = oapi_field
-        .param_schema
-        .clone()
-        .unwrap_or_else(|| Object::new().into());
     param.schema(schema)
 }
 
@@ -341,8 +384,9 @@ fn insert_or_merge_parameter(operation: &mut Operation, parameter: Parameter) {
         if existing.description.is_none() {
             existing.description = parameter.description;
         }
-        if existing.schema.is_none() {
+        if existing.schema.is_none() && existing.content.is_empty() {
             existing.schema = parameter.schema;
+            existing.content = parameter.content;
         }
     } else {
         operation.parameters.insert(parameter);
@@ -359,40 +403,274 @@ fn distinct_aliases(wire_name: &str, aliases: &[&'static str]) -> Vec<String> {
     out
 }
 
-fn is_flat_form_compatible_schema(components: &Components, schema: &RefOr<Schema>) -> bool {
-    let resolved = super::payload::resolve_form_schema(components, schema.clone());
-    match resolved {
-        RefOr::Type(Schema::Object(obj)) => {
-            if !obj.properties.is_empty() || obj.additional_properties.is_some() {
+/// Look up a `#/components/schemas/<name>` reference in `components.schemas` regardless of
+/// documentation annotations (`description` / `summary`) attached to the [`crate::Ref`].
+fn lookup_component_schema<'a>(
+    components: &'a Components,
+    reference: &crate::Ref,
+) -> Option<(String, &'a RefOr<Schema>)> {
+    let raw_name = reference
+        .ref_location
+        .strip_prefix("#/components/schemas/")?;
+    let decoded = raw_name.replace("~1", "/").replace("~0", "~");
+    components
+        .schemas
+        .get(&decoded)
+        .map(|schema| (decoded, schema))
+        .or_else(|| {
+            components
+                .schemas
+                .get(raw_name)
+                .map(|schema| (raw_name.to_owned(), schema))
+        })
+}
+
+fn is_scalar_form_compatible_schema(
+    components: &Components,
+    schema: &RefOr<Schema>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    match schema {
+        RefOr::Ref(reference) => {
+            let Some((name, target)) = lookup_component_schema(components, reference) else {
+                return false;
+            };
+            if !visited.insert(name.clone()) {
                 return false;
             }
-            !matches!(&obj.schema_type, SchemaType::Basic(BasicType::Object))
-                && !matches!(
-                    &obj.schema_type,
-                    SchemaType::Array(types) if types.contains(&BasicType::Object)
-                )
+            let ok = is_scalar_form_compatible_schema(components, target, visited);
+            visited.remove(&name);
+            ok
         }
-        RefOr::Type(Schema::Array(_)) => true,
-        RefOr::Type(Schema::AnyOf(any_of)) => any_of
-            .items
-            .iter()
-            .all(|item| is_flat_form_compatible_schema(components, item)),
-        RefOr::Type(Schema::OneOf(one_of)) => one_of
-            .items
-            .iter()
-            .all(|item| is_flat_form_compatible_schema(components, item)),
-        RefOr::Type(Schema::AllOf(all_of)) => all_of
-            .items
-            .iter()
-            .all(|item| is_flat_form_compatible_schema(components, item)),
-        RefOr::Type(Schema::Boolean(b)) => b,
-        RefOr::Ref(_) => false,
+        RefOr::Type(Schema::Object(obj)) => {
+            if !obj.properties.is_empty()
+                || obj.additional_properties.is_some()
+                || obj.property_names.is_some()
+            {
+                return false;
+            }
+            !matches!(
+                &obj.schema_type,
+                SchemaType::Basic(BasicType::Object | BasicType::Array)
+            ) && !matches!(
+                &obj.schema_type,
+                SchemaType::Array(types)
+                    if types.contains(&BasicType::Object) || types.contains(&BasicType::Array)
+            )
+        }
+        RefOr::Type(Schema::Array(_)) => false,
+        RefOr::Type(Schema::AnyOf(any_of)) => {
+            !any_of.items.is_empty()
+                && any_of
+                    .items
+                    .iter()
+                    .all(|item| is_scalar_form_compatible_schema(components, item, visited))
+        }
+        RefOr::Type(Schema::OneOf(one_of)) => {
+            !one_of.items.is_empty()
+                && one_of
+                    .items
+                    .iter()
+                    .all(|item| is_scalar_form_compatible_schema(components, item, visited))
+        }
+        RefOr::Type(Schema::AllOf(all_of)) => {
+            !all_of.items.is_empty()
+                && all_of
+                    .items
+                    .iter()
+                    .all(|item| is_scalar_form_compatible_schema(components, item, visited))
+        }
+        RefOr::Type(Schema::Boolean(b)) => *b,
     }
+}
+
+fn is_flat_form_compatible_schema_inner(
+    components: &Components,
+    schema: &RefOr<Schema>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    match schema {
+        RefOr::Ref(reference) => {
+            let Some((name, target)) = lookup_component_schema(components, reference) else {
+                return false;
+            };
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            let ok = is_flat_form_compatible_schema_inner(components, target, visited);
+            visited.remove(&name);
+            ok
+        }
+        RefOr::Type(Schema::Array(array)) => {
+            let prefix_ok = array
+                .prefix_items
+                .iter()
+                .all(|item| is_scalar_form_compatible_schema(components, item, visited));
+            let items_ok = match &array.items {
+                ArrayItems::RefOrSchema(item) => {
+                    is_scalar_form_compatible_schema(components, item, visited)
+                }
+                ArrayItems::False => !array.prefix_items.is_empty(),
+            };
+            prefix_ok && items_ok
+        }
+        RefOr::Type(Schema::AnyOf(any_of)) => {
+            !any_of.items.is_empty()
+                && any_of
+                    .items
+                    .iter()
+                    .all(|item| is_flat_form_compatible_schema_inner(components, item, visited))
+        }
+        RefOr::Type(Schema::OneOf(one_of)) => {
+            !one_of.items.is_empty()
+                && one_of
+                    .items
+                    .iter()
+                    .all(|item| is_flat_form_compatible_schema_inner(components, item, visited))
+        }
+        RefOr::Type(Schema::AllOf(all_of)) => {
+            !all_of.items.is_empty()
+                && all_of
+                    .items
+                    .iter()
+                    .all(|item| is_flat_form_compatible_schema_inner(components, item, visited))
+        }
+        other => is_scalar_form_compatible_schema(components, other, visited),
+    }
+}
+
+fn is_flat_form_compatible_schema(components: &Components, schema: &RefOr<Schema>) -> bool {
+    let mut visited = BTreeSet::new();
+    is_flat_form_compatible_schema_inner(components, schema, &mut visited)
+}
+
+fn is_mergeable_body_object(obj: &Object) -> bool {
+    matches!(
+        &obj.schema_type,
+        SchemaType::Basic(BasicType::Object) | SchemaType::AnyValue
+    ) && obj.enum_values.is_none()
+}
+
+fn merge_dependent_required_ext(
+    target_extensions: &mut crate::PropMap<String, serde_json::Value>,
+    incoming_dep_req: &serde_json::Value,
+) {
+    let Some(incoming_map) = incoming_dep_req.as_object() else {
+        return;
+    };
+    let entry = target_extensions
+        .entry("dependentRequired".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(target_map) = entry.as_object_mut() else {
+        return;
+    };
+    for (trigger, deps_val) in incoming_map {
+        let Some(deps_arr) = deps_val.as_array() else {
+            continue;
+        };
+        let target_arr_val = target_map
+            .entry(trigger.clone())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let Some(target_arr) = target_arr_val.as_array_mut() {
+            for dep in deps_arr {
+                if !target_arr.contains(dep) {
+                    target_arr.push(dep.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_object_constraint_clauses(
+    extensions: &mut crate::PropMap<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut clauses = Vec::new();
+    if let Some(all_of) = extensions.remove("allOf")
+        && let Some(items) = all_of.as_array()
+    {
+        clauses.extend(items.iter().cloned());
+    }
+    if let Some(any_of) = extensions.remove("anyOf") {
+        clauses.push(serde_json::json!({ "anyOf": any_of }));
+    }
+    clauses
+}
+
+/// Merge two request-body schemas registered for the same media type across multiple endpoint
+/// arguments without clobbering earlier body fields or constraints.
+pub(crate) fn merge_body_media_schemas(
+    components: &Components,
+    left: RefOr<Schema>,
+    right: RefOr<Schema>,
+) -> RefOr<Schema> {
+    let left_resolved = super::payload::resolve_form_schema(components, left.clone());
+    let right_resolved = super::payload::resolve_form_schema(components, right.clone());
+    if let (RefOr::Type(Schema::Object(left_box)), RefOr::Type(Schema::Object(right_box))) =
+        (&left_resolved, &right_resolved)
+        && is_mergeable_body_object(left_box)
+        && is_mergeable_body_object(right_box)
+    {
+        let mut merged = (**left_box).clone();
+        let mut incoming = (**right_box).clone();
+        if matches!(merged.schema_type, SchemaType::AnyValue) {
+            merged.schema_type = incoming.schema_type.clone();
+        }
+        for (name, prop_schema) in incoming.properties {
+            let combined = match merged.properties.get(&name).cloned() {
+                Some(existing) if existing != prop_schema => {
+                    AllOf::new().item(existing).item(prop_schema).into()
+                }
+                _ => prop_schema,
+            };
+            merged.properties.insert(name, combined);
+        }
+        merged.required.extend(incoming.required);
+        if merged.additional_properties.is_none() {
+            merged.additional_properties = incoming.additional_properties;
+        }
+        if merged.description.is_none() {
+            merged.description = incoming.description;
+        }
+
+        if let Some(dep_req) = incoming.extensions.remove("dependentRequired") {
+            merge_dependent_required_ext(&mut merged.extensions, &dep_req);
+        }
+        let mut clauses = collect_object_constraint_clauses(&mut merged.extensions);
+        clauses.extend(collect_object_constraint_clauses(&mut incoming.extensions));
+        if clauses.len() == 1
+            && let Some(any_of) = clauses[0].get("anyOf")
+        {
+            merged.extensions.insert("anyOf".to_owned(), any_of.clone());
+        } else if !clauses.is_empty() {
+            merged
+                .extensions
+                .insert("allOf".to_owned(), serde_json::Value::Array(clauses));
+        }
+        for (ext_k, ext_v) in incoming.extensions {
+            merged.extensions.entry(ext_k).or_insert(ext_v);
+        }
+        return RefOr::Type(Schema::Object(Box::new(merged)));
+    }
+    AllOf::new().item(left).item(right).into()
+}
+
+pub(crate) fn upsert_request_body_media_content(
+    components: &Components,
+    rb: &mut RequestBody,
+    media_type: &str,
+    schema: RefOr<Schema>,
+) {
+    let content = rb.contents.entry(media_type.to_owned()).or_default();
+    content.schema = Some(match content.schema.take() {
+        Some(existing) => merge_body_media_schemas(components, existing, schema),
+        None => schema,
+    });
 }
 
 #[derive(Copy, Clone, Default)]
 struct WalkFlags {
     optional: bool,
+    inner_optional: bool,
     explicit: bool,
     deny_unknown: bool,
 }
@@ -408,6 +686,7 @@ fn walk_container(
     let metadata = container.metadata;
     let defaults = metadata.effective_default_sources(inherited_defaults);
     let active_optional = inherited.optional || metadata.serde_default;
+    let active_inner_optional = inherited.inner_optional || metadata.serde_default;
     let active_explicit = inherited.explicit || container.explicit_oapi;
     let active_deny = inherited.deny_unknown || metadata.deny_unknown_fields;
 
@@ -441,10 +720,28 @@ fn walk_container(
                 continue;
             }
             if let Some(child_container) = &oapi_field.flattened {
+                let is_newly_optional_flatten = !active_optional
+                    && meta_field.is_optional
+                    && !meta_field.has_default
+                    && !child_container.metadata.serde_default;
                 let child_optional =
                     active_optional || meta_field.is_optional || meta_field.has_default;
+                let child_inner_optional = if is_newly_optional_flatten {
+                    false
+                } else {
+                    active_inner_optional || meta_field.has_default
+                };
                 let child_explicit = active_explicit
-                    || matches!(oapi_field.oapi_override, ExtractFieldOapiOverride::Explicit);
+                    || matches!(
+                        oapi_field.oapi_override,
+                        ExtractFieldOapiOverride::Explicit
+                            | ExtractFieldOapiOverride::Required {
+                                required: false,
+                                ..
+                            }
+                            | ExtractFieldOapiOverride::Required { explicit: true, .. }
+                    );
+                let start_idx = body_acc.fields.len();
                 walk_container(
                     operation,
                     child_container,
@@ -452,15 +749,57 @@ fn walk_container(
                     defaults,
                     WalkFlags {
                         optional: child_optional,
+                        inner_optional: child_inner_optional,
                         explicit: child_explicit,
                         deny_unknown: active_deny,
                     },
                     body_acc,
                 );
+                if is_newly_optional_flatten && body_acc.fields.len() > start_idx {
+                    let slice = &body_acc.fields[start_idx..];
+                    let mut all_names = Vec::new();
+                    let mut required_plain = Vec::new();
+                    let mut required_aliased = Vec::new();
+                    for entry in slice {
+                        if !all_names.contains(&entry.wire_name) {
+                            all_names.push(entry.wire_name.clone());
+                        }
+                        for alias in &entry.aliases {
+                            if !all_names.contains(alias) {
+                                all_names.push(alias.clone());
+                            }
+                        }
+                        if entry.inner_required {
+                            if entry.aliases.is_empty() {
+                                if !required_plain.contains(&entry.wire_name) {
+                                    required_plain.push(entry.wire_name.clone());
+                                }
+                            } else {
+                                let mut grp = Vec::with_capacity(1 + entry.aliases.len());
+                                grp.push(entry.wire_name.clone());
+                                grp.extend(entry.aliases.iter().cloned());
+                                required_aliased.push(grp);
+                            }
+                        }
+                    }
+                    if (!required_plain.is_empty() || !required_aliased.is_empty())
+                        && all_names.len() >= 2
+                    {
+                        body_acc
+                            .optional_flatten_groups
+                            .push(OptionalFlattenBodyGroup {
+                                all_names,
+                                required_plain,
+                                required_aliased,
+                            });
+                    }
+                }
             }
             continue;
         }
 
+        let mut required_override: Option<bool> = None;
+        let mut field_explicit = false;
         match oapi_field.oapi_override {
             ExtractFieldOapiOverride::Skip => continue,
             ExtractFieldOapiOverride::Pin {
@@ -475,21 +814,27 @@ fn walk_container(
                         metadata.is_field_required(meta_field) && !active_optional
                     }),
                 };
+                let inner_req = match pinned_from {
+                    SourceFrom::Param => true,
+                    _ => pinned_req.unwrap_or_else(|| {
+                        metadata.is_field_required(meta_field) && !active_inner_optional
+                    }),
+                };
+                let pinned_parser = metadata
+                    .effective_sources(meta_field, inherited_defaults)
+                    .iter()
+                    .find(|s| s.from == pinned_from)
+                    .map_or(SourceParser::Smart, |s| s.parser);
                 if pinned_from == SourceFrom::Body {
                     if active_deny {
                         body_acc.deny_unknown_fields = true;
                     }
-                    let parser = metadata
-                        .effective_sources(meta_field, inherited_defaults)
-                        .iter()
-                        .find(|s| s.from == SourceFrom::Body)
-                        .map_or(SourceParser::Smart, |s| s.parser);
                     let schema = decorate_body_schema(
                         oapi_field
                             .body_schema
                             .clone()
                             .unwrap_or_else(|| Object::new().into()),
-                        oapi_field.description,
+                        oapi_field.description.as_deref(),
                         oapi_field.deprecated.clone(),
                     );
                     body_acc.fields.push(BodyFieldEntry {
@@ -497,13 +842,15 @@ fn walk_container(
                         aliases,
                         schema,
                         required: eff_required,
-                        parser,
+                        inner_required: inner_req,
+                        parser: pinned_parser,
                     });
                 } else if pinned_from == SourceFrom::Param {
                     let param = build_parameter(
                         &wire_name,
                         ParameterIn::Path,
                         Required::True,
+                        pinned_parser,
                         meta_field,
                         oapi_field,
                     );
@@ -519,6 +866,7 @@ fn walk_container(
                         &wire_name,
                         loc,
                         eff_required.into(),
+                        pinned_parser,
                         meta_field,
                         oapi_field,
                     );
@@ -526,15 +874,31 @@ fn walk_container(
                 }
                 continue;
             }
-            ExtractFieldOapiOverride::Explicit | ExtractFieldOapiOverride::None => {}
+            ExtractFieldOapiOverride::Explicit => {
+                field_explicit = true;
+            }
+            ExtractFieldOapiOverride::Required { required, explicit } => {
+                required_override = Some(required);
+                field_explicit = explicit || !required;
+            }
+            ExtractFieldOapiOverride::None => {}
         }
 
-        let is_explicit = active_explicit
-            || matches!(oapi_field.oapi_override, ExtractFieldOapiOverride::Explicit);
+        let is_explicit = active_explicit || field_explicit;
         let raw_sources = metadata.effective_sources(meta_field, inherited_defaults);
         let wire_name = metadata.effective_field_name(meta_field).into_owned();
         let aliases = distinct_aliases(&wire_name, &meta_field.aliases);
-        let logically_required = metadata.is_field_required(meta_field) && !active_optional;
+        let base_required = metadata.is_field_required(meta_field) && !active_optional;
+        let logically_required = match required_override {
+            Some(req) if !active_optional => req,
+            Some(false) => false,
+            _ => base_required,
+        };
+        let inner_logically_required = match required_override {
+            Some(req) if !active_inner_optional => req,
+            Some(false) => false,
+            _ => metadata.is_field_required(meta_field) && !active_inner_optional,
+        };
 
         let mut unique_sources: Vec<Source> = Vec::with_capacity(raw_sources.len());
         for src in raw_sources {
@@ -569,6 +933,7 @@ fn walk_container(
                         &wire_name,
                         ParameterIn::Path,
                         Required::True,
+                        src.parser,
                         meta_field,
                         oapi_field,
                     );
@@ -589,7 +954,7 @@ fn walk_container(
                             .body_schema
                             .clone()
                             .unwrap_or_else(|| Object::new().into()),
-                        oapi_field.description,
+                        oapi_field.description.as_deref(),
                         oapi_field.deprecated.clone(),
                     );
                     body_acc.fields.push(BodyFieldEntry {
@@ -597,6 +962,7 @@ fn walk_container(
                         aliases,
                         schema,
                         required: logically_required,
+                        inner_required: inner_logically_required,
                         parser: src.parser,
                     });
                 }
@@ -607,10 +973,39 @@ fn walk_container(
                                 &wire_name,
                                 loc,
                                 logically_required.into(),
+                                src.parser,
                                 meta_field,
                                 oapi_field,
                             );
                             insert_or_merge_parameter(operation, param);
+                        } else if required_override == Some(true) && !active_optional {
+                            // Explicit `oapi(required = true)` on a single-source aliased parameter
+                            // pins the primary wire name as required while documenting aliases as
+                            // optional.
+                            insert_or_merge_parameter(
+                                operation,
+                                build_parameter(
+                                    &wire_name,
+                                    loc,
+                                    Required::True,
+                                    src.parser,
+                                    meta_field,
+                                    oapi_field,
+                                ),
+                            );
+                            for alias in &aliases {
+                                insert_or_merge_parameter(
+                                    operation,
+                                    build_parameter(
+                                        alias,
+                                        loc,
+                                        Required::False,
+                                        src.parser,
+                                        meta_field,
+                                        oapi_field,
+                                    ),
+                                );
+                            }
                         } else {
                             // Never mark both primary name and aliases as required.
                             let mut param_names = Vec::with_capacity(1 + aliases.len());
@@ -621,6 +1016,7 @@ fn walk_container(
                                     &wire_name,
                                     loc,
                                     Required::False,
+                                    src.parser,
                                     meta_field,
                                     oapi_field,
                                 ),
@@ -633,6 +1029,7 @@ fn walk_container(
                                         alias,
                                         loc,
                                         Required::False,
+                                        src.parser,
                                         meta_field,
                                         oapi_field,
                                     ),
@@ -678,6 +1075,7 @@ fn walk_container(
                         &wire_name,
                         ParameterIn::Path,
                         Required::True,
+                        src.parser,
                         meta_field,
                         oapi_field,
                     );
@@ -700,7 +1098,7 @@ fn walk_container(
                             .body_schema
                             .clone()
                             .unwrap_or_else(|| Object::new().into()),
-                        oapi_field.description,
+                        oapi_field.description.as_deref(),
                         oapi_field.deprecated.clone(),
                     );
                     body_acc.fields.push(BodyFieldEntry {
@@ -708,6 +1106,7 @@ fn walk_container(
                         aliases: aliases.clone(),
                         schema,
                         required: false,
+                        inner_required: false,
                         parser: src.parser,
                     });
                 }
@@ -722,6 +1121,7 @@ fn walk_container(
                                 &wire_name,
                                 loc,
                                 Required::False,
+                                src.parser,
                                 meta_field,
                                 oapi_field,
                             ),
@@ -736,6 +1136,7 @@ fn walk_container(
                                     alias,
                                     loc,
                                     Required::False,
+                                    src.parser,
                                     meta_field,
                                     oapi_field,
                                 ),
@@ -800,6 +1201,7 @@ pub fn register_extractible_metadata(
         &[],
         WalkFlags {
             optional: outer_optional,
+            inner_optional: outer_optional,
             explicit: false,
             deny_unknown: false,
         },
@@ -851,26 +1253,77 @@ pub fn register_extractible_metadata(
         obj = obj.additional_properties(AdditionalProperties::FreeForm(false));
     }
 
-    if aliased_required_groups.len() == 1 {
-        let branches: Vec<serde_json::Value> = aliased_required_groups[0]
+    let mut dependent_required: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut extra_clauses: Vec<serde_json::Value> = Vec::new();
+    for group in &body_acc.optional_flatten_groups {
+        for trigger in &group.all_names {
+            let deps: Vec<String> = group
+                .required_plain
+                .iter()
+                .filter(|req| *req != trigger)
+                .cloned()
+                .collect();
+            if !deps.is_empty() {
+                let list = dependent_required.entry(trigger.clone()).or_default();
+                for dep in deps {
+                    if !list.contains(&dep) {
+                        list.push(dep);
+                    }
+                }
+            }
+        }
+        for alias_group in &group.required_aliased {
+            let other_triggers: Vec<&String> = group
+                .all_names
+                .iter()
+                .filter(|name| !alias_group.contains(name))
+                .collect();
+            if !other_triggers.is_empty() {
+                let mut branches: Vec<serde_json::Value> =
+                    Vec::with_capacity(1 + alias_group.len());
+                let trigger_reqs: Vec<serde_json::Value> = other_triggers
+                    .into_iter()
+                    .map(|t| serde_json::json!({ "required": [t] }))
+                    .collect();
+                branches.push(serde_json::json!({
+                    "not": { "anyOf": trigger_reqs }
+                }));
+                for cand in alias_group {
+                    branches.push(serde_json::json!({ "required": [cand] }));
+                }
+                extra_clauses.push(serde_json::json!({ "anyOf": branches }));
+            }
+        }
+    }
+
+    if !dependent_required.is_empty() {
+        let mut map = serde_json::Map::with_capacity(dependent_required.len());
+        for (k, v) in dependent_required {
+            map.insert(
+                k,
+                serde_json::Value::Array(v.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+        obj.extensions.insert(
+            "dependentRequired".to_owned(),
+            serde_json::Value::Object(map),
+        );
+    }
+
+    for group in &aliased_required_groups {
+        let branches: Vec<serde_json::Value> = group
             .iter()
             .map(|name| serde_json::json!({ "required": [name] }))
             .collect();
+        extra_clauses.push(serde_json::json!({ "anyOf": branches }));
+    }
+    if extra_clauses.len() == 1
+        && let Some(any_of) = extra_clauses[0].get("anyOf")
+    {
+        obj.extensions.insert("anyOf".to_owned(), any_of.clone());
+    } else if !extra_clauses.is_empty() {
         obj.extensions
-            .insert("anyOf".to_owned(), serde_json::Value::Array(branches));
-    } else if aliased_required_groups.len() > 1 {
-        let clauses: Vec<serde_json::Value> = aliased_required_groups
-            .iter()
-            .map(|group| {
-                let branches: Vec<serde_json::Value> = group
-                    .iter()
-                    .map(|name| serde_json::json!({ "required": [name] }))
-                    .collect();
-                serde_json::json!({ "anyOf": branches })
-            })
-            .collect();
-        obj.extensions
-            .insert("allOf".to_owned(), serde_json::Value::Array(clauses));
+            .insert("allOf".to_owned(), serde_json::Value::Array(extra_clauses));
     }
 
     let body_schema = RefOr::Type(Schema::Object(Box::new(obj)));
@@ -910,15 +1363,14 @@ pub fn register_extractible_metadata(
     }
 
     if emit_json {
-        rb.contents.insert(
-            "application/json".to_owned(),
-            Content::new(body_schema.clone()),
-        );
+        upsert_request_body_media_content(components, rb, "application/json", body_schema.clone());
     }
     if emit_form {
-        rb.contents.insert(
-            "application/x-www-form-urlencoded".to_owned(),
-            Content::new(body_schema),
+        upsert_request_body_media_content(
+            components,
+            rb,
+            "application/x-www-form-urlencoded",
+            body_schema,
         );
     }
 }
