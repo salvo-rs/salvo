@@ -129,19 +129,18 @@ impl Payload<'_> {
     }
 }
 
-fn body_field_count(metadata: &Metadata) -> usize {
+fn body_field_count(metadata: &Metadata, inherited_defaults: &[Source]) -> usize {
+    let defaults = metadata.effective_default_sources(inherited_defaults);
     metadata
         .fields
         .iter()
         .map(|field| {
             if field.flatten {
-                field.metadata.map_or(0, body_field_count)
+                field
+                    .metadata
+                    .map_or(0, |child| body_field_count(child, defaults))
             } else {
-                let sources = if !field.sources.is_empty() {
-                    &field.sources
-                } else {
-                    &metadata.default_sources
-                };
+                let sources = metadata.effective_sources(field, inherited_defaults);
                 usize::from(sources.iter().any(|source| source.from == SourceFrom::Body))
             }
         })
@@ -204,6 +203,7 @@ pub(crate) struct RequestDeserializer<'de> {
     request: &'de Request,
     payload: Option<Payload<'de>>,
     metadata: &'de Metadata,
+    inherited_defaults: &'de [Source],
     depot: &'de Depot,
     field_index: isize,
     field_flatten: bool,
@@ -245,6 +245,7 @@ impl<'de> RequestDeserializer<'de> {
             request,
             payload,
             metadata,
+            inherited_defaults: &[],
             depot,
             field_index: -1,
             field_flatten: false,
@@ -277,10 +278,17 @@ impl<'de> RequestDeserializer<'de> {
     }
 
     fn with_metadata(&self, metadata: &'de Metadata) -> Self {
+        let inherited_defaults = if std::ptr::eq(self.metadata, metadata) {
+            self.inherited_defaults
+        } else {
+            self.metadata
+                .effective_default_sources(self.inherited_defaults)
+        };
         Self {
             request: self.request,
             payload: self.payload.clone(),
             metadata,
+            inherited_defaults,
             depot: self.depot,
             field_index: -1,
             field_flatten: false,
@@ -293,7 +301,13 @@ impl<'de> RequestDeserializer<'de> {
     fn check_unknown_fields(&self) -> Result<(), ParseError> {
         let mut deny_body = false;
         let mut deny_query = false;
-        collect_denied_sources(self.metadata, false, &mut deny_body, &mut deny_query);
+        collect_denied_sources(
+            self.metadata,
+            false,
+            self.inherited_defaults,
+            &mut deny_body,
+            &mut deny_query,
+        );
         if !deny_body && !deny_query {
             return Ok(());
         }
@@ -302,7 +316,7 @@ impl<'de> RequestDeserializer<'de> {
         let mut allowed_query = Vec::new();
         collect_allowed_field_names(
             self.metadata,
-            &self.metadata.default_sources,
+            self.inherited_defaults,
             &mut allowed_body,
             &mut allowed_query,
         );
@@ -444,26 +458,16 @@ impl<'de> RequestDeserializer<'de> {
             self.field_flatten = true;
             return Ok(true);
         }
-        let sources = if !field.sources.is_empty() {
-            &field.sources
-        } else if !self.metadata.default_sources.is_empty() {
-            &self.metadata.default_sources
-        } else {
+        let sources = self
+            .metadata
+            .effective_sources(field, self.inherited_defaults);
+        if sources.is_empty() {
             tracing::error!("no sources for field {}", field.decl_name);
             return Ok(false);
-        };
+        }
 
-        let field_name = if let Some(rename) = field.rename {
-            rename
-        } else if let Some(serde_rename) = field.serde_rename {
-            serde_rename
-        } else if let Some(rename_all) = self.metadata.rename_all {
-            &*rename_all.apply_to_field(field.decl_name)
-        } else if let Some(serde_rename_all) = self.metadata.serde_rename_all {
-            &*serde_rename_all.apply_to_field(field.decl_name)
-        } else {
-            field.decl_name
-        };
+        let field_name = self.metadata.effective_field_name(field);
+        let field_name = field_name.as_ref();
 
         for source in sources.iter().cloned() {
             match source.from {
@@ -553,7 +557,7 @@ impl<'de> RequestDeserializer<'de> {
                 SourceFrom::Cookie => {
                     let cookies = self.request.cookies();
                     let mut value = None;
-                    if let Some(cookie) = cookies.get(field_name.as_ref()) {
+                    if let Some(cookie) = cookies.get(field_name) {
                         value = Some(cookie.value());
                     } else {
                         for alias in &field.aliases {
@@ -624,7 +628,9 @@ impl<'de> RequestDeserializer<'de> {
                                         }
                                     }
                                     Payload::JsonStr(value) => {
-                                        if body_field_count(self.metadata) > 1 {
+                                        if body_field_count(self.metadata, self.inherited_defaults)
+                                            > 1
+                                        {
                                             return Err(ValError::custom(
                                                 "non-object JSON payload cannot populate multiple body fields",
                                             ));
@@ -834,42 +840,26 @@ impl<'de> de::MapAccess<'de> for RequestDeserializer<'de> {
     }
 }
 
-fn effective_field_name<'a>(metadata: &'a Metadata, field: &'a Field) -> Cow<'a, str> {
-    if let Some(rename) = field.rename {
-        Cow::Borrowed(rename)
-    } else if let Some(serde_rename) = field.serde_rename {
-        Cow::Borrowed(serde_rename)
-    } else if let Some(rename_all) = metadata.rename_all {
-        rename_all.apply_to_field(field.decl_name)
-    } else if let Some(serde_rename_all) = metadata.serde_rename_all {
-        serde_rename_all.apply_to_field(field.decl_name)
-    } else {
-        Cow::Borrowed(field.decl_name)
-    }
-}
-
 fn collect_denied_sources(
     metadata: &Metadata,
     inherited_deny: bool,
+    inherited_defaults: &[Source],
     deny_body: &mut bool,
     deny_query: &mut bool,
 ) {
     let active_deny = inherited_deny || metadata.deny_unknown_fields;
+    let defaults = metadata.effective_default_sources(inherited_defaults);
     for field in &metadata.fields {
         if field.flatten {
             if let Some(child) = field.metadata {
-                collect_denied_sources(child, active_deny, deny_body, deny_query);
+                collect_denied_sources(child, active_deny, defaults, deny_body, deny_query);
             }
             continue;
         }
         if !active_deny {
             continue;
         }
-        let sources = if !field.sources.is_empty() {
-            &field.sources
-        } else {
-            &metadata.default_sources
-        };
+        let sources = metadata.effective_sources(field, inherited_defaults);
         for source in sources {
             match source.from {
                 SourceFrom::Body => *deny_body = true,
@@ -879,7 +869,7 @@ fn collect_denied_sources(
         }
     }
     if active_deny && !metadata.has_leaf_fields() {
-        for source in &metadata.default_sources {
+        for source in defaults {
             match source.from {
                 SourceFrom::Body => *deny_body = true,
                 SourceFrom::Query => *deny_query = true,
@@ -895,11 +885,7 @@ fn collect_allowed_field_names<'a>(
     allowed_body: &mut Vec<Cow<'a, str>>,
     allowed_query: &mut Vec<Cow<'a, str>>,
 ) {
-    let defaults = if !metadata.default_sources.is_empty() {
-        metadata.default_sources.as_slice()
-    } else {
-        inherited_defaults
-    };
+    let defaults = metadata.effective_default_sources(inherited_defaults);
     for field in &metadata.fields {
         if field.flatten {
             if let Some(child) = field.metadata {
@@ -907,12 +893,8 @@ fn collect_allowed_field_names<'a>(
             }
             continue;
         }
-        let sources = if !field.sources.is_empty() {
-            field.sources.as_slice()
-        } else {
-            defaults
-        };
-        let wire_name = effective_field_name(metadata, field);
+        let sources = metadata.effective_sources(field, inherited_defaults);
+        let wire_name = metadata.effective_field_name(field);
         if sources.iter().any(|s| s.from == SourceFrom::Body) {
             allowed_body.push(wire_name.clone());
             for alias in &field.aliases {
@@ -1954,6 +1936,117 @@ mod tests {
         assert!(
             err.to_string().contains("field `items[1].qty`:"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flattened_child_inherits_parent_default_sources_and_optional_flatten() {
+        use crate::extract::Extractible as _;
+        use crate::extract::metadata::{Source, SourceFrom, SourceParser};
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        struct InheritedChild {
+            page: u32,
+            #[serde(default)]
+            tag: String,
+            cursor: Option<String>,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "query")))]
+        #[serde(deny_unknown_fields)]
+        struct ParentQuery {
+            #[salvo(extract(flatten))]
+            child: InheritedChild,
+            #[salvo(extract(flatten))]
+            extra: Option<OptionalExtra>,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        struct OptionalExtra {
+            filter: String,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(
+            default_source(from = "body", parse = "json"),
+            rename_all = "camelCase"
+        ))]
+        #[serde(deny_unknown_fields)]
+        struct ParentBody {
+            #[salvo(extract(flatten))]
+            child: InheritedChild,
+        }
+
+        let child_meta = InheritedChild::metadata();
+        assert!(child_meta.default_sources.is_empty());
+        assert!(child_meta.is_field_required(&child_meta.fields[0]));
+        assert!(!child_meta.is_field_required(&child_meta.fields[1]));
+        assert!(!child_meta.is_field_required(&child_meta.fields[2]));
+        let parent_meta = ParentQuery::metadata();
+        assert_eq!(
+            child_meta.effective_sources(&child_meta.fields[0], &parent_meta.default_sources),
+            &[Source::new(SourceFrom::Query, SourceParser::Smart)]
+        );
+
+        let mut q_req = TestClient::get("http://127.0.0.1:8698/items?page=3").build();
+        let extracted: ParentQuery = q_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(
+            extracted,
+            ParentQuery {
+                child: InheritedChild {
+                    page: 3,
+                    tag: String::new(),
+                    cursor: None,
+                },
+                extra: None,
+            }
+        );
+
+        let mut q_req_with_opt =
+            TestClient::get("http://127.0.0.1:8698/items?page=4&filter=active").build();
+        let extracted: ParentQuery = q_req_with_opt.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(
+            extracted.extra,
+            Some(OptionalExtra {
+                filter: "active".to_owned()
+            })
+        );
+
+        let mut q_unknown =
+            TestClient::get("http://127.0.0.1:8698/items?page=3&unexpected=1").build();
+        assert!(
+            q_unknown
+                .extract::<ParentQuery>(&mut Depot::new())
+                .await
+                .is_err()
+        );
+
+        let mut b_req = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"page":7,"tag":"featured"}"#)
+            .build();
+        let extracted_body: ParentBody = b_req.extract(&mut Depot::new()).await.unwrap();
+        assert_eq!(
+            extracted_body,
+            ParentBody {
+                child: InheritedChild {
+                    page: 7,
+                    tag: "featured".to_owned(),
+                    cursor: None,
+                }
+            }
+        );
+
+        let mut b_unknown = TestClient::post("http://127.0.0.1:8698/items")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"page":7,"unknownField":1}"#)
+            .build();
+        assert!(
+            b_unknown
+                .extract::<ParentBody>(&mut Depot::new())
+                .await
+                .is_err()
         );
     }
 }

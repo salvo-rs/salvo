@@ -695,7 +695,7 @@ pub enum Flow {
     /// Declared first because this enum is untagged: the other variants ignore the unknown
     /// `deviceAuthorizationUrl` key, so a device flow reached through a bare `Flow`
     /// deserialization would otherwise be misparsed as [`Flow::Password`]. Inside an
-    /// [`OAuth2`] document the flow name decides the variant — see [`deserialize_flows`].
+    /// [`OAuth2`] document the flow name decides the variant — see `deserialize_flows`.
     DeviceAuthorization(DeviceAuthorization),
     /// Define implicit [`Flow`] type. See [`Implicit::new`] for usage details.
     ///

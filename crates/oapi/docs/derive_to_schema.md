@@ -1,5 +1,5 @@
 
-This is `#[derive]` implementation for [`ToSchema`][to_schema] trait. 
+This is `#[derive]` implementation for [`ToSchema`] trait. 
 
 The macro accepts one
 `schema`
@@ -33,7 +33,7 @@ struct Pet {
   resolved from doc comments of the type.
 * `example = ...` Can be _`json!(...)`_. _`json!(...)`_ should be something that
   _`serde_json::json!`_ can parse as a _`serde_json::Value`_.
-* `xml(...)` Can be used to define [`Xml`][xml] object properties applicable to Structs.
+* `xml(...)` Can be used to define [`Xml`] object properties applicable to Structs.
 * `rename_all = ...` Supports same syntax as _serde_ _`rename_all`_ attribute. Will rename all fields
   of the structs accordingly. If both _serde_ `rename_all` and _schema_ _`rename_all`_ are defined
   __serde__ will take precedence.
@@ -41,7 +41,7 @@ struct Pet {
   the OpenAPI. E.g _`name = "path::to::Pet"`_. This would make the schema appear in the generated
   OpenAPI spec as _`path.to.Pet`_.
 * `default` Can be used to populate default values on all fields using the struct's
-  [`Default`](std::default::Default) implementation.
+  [`Default`] implementation.
 * `deprecated` Can be used to mark all fields as deprecated in the generated OpenAPI spec but
    not in the code. If you'd like to mark the fields as deprecated in the code as well use
    Rust's own `#[deprecated]` attribute instead.
@@ -75,7 +75,7 @@ _`rename`_ and _schema_ _`rename`_ are defined __serde__ will take precedence.
 
 ## Enum Unnamed Variant Field Configuration Options
 
-* `inline` If the type of this field implements [`ToSchema`][to_schema], then the schema definition
+* `inline` If the type of this field implements [`ToSchema`], then the schema definition
 will be inlined. **warning:** Don't use this for recursive data types!
 
 _**Inline unnamed field variant schemas.**_
@@ -105,13 +105,13 @@ enum Card {
 * `example = ...` Can be method reference or _`json!(...)`_.
 * `default = ...` Can be method reference or _`json!(...)`_. If no value is specified, and the struct has
   only one field, the field's default value in the schema will be set from the struct's
-  [`Default`](std::default::Default) implementation.
-* `format = ...` May either be variant of the [`KnownFormat`][known_format] enum, or otherwise
+  [`Default`] implementation.
+* `format = ...` May either be variant of the [`KnownFormat`] enum, or otherwise
   an open value as a string. By default the format is derived from the type of the property
   according OpenApi spec.
 * `value_type = ...` Can be used to override default type derived from type of the field used in OpenAPI spec.
   This is useful in cases where the default type does not correspond to the actual type e.g. when
-  any third-party types are used which are not [`ToSchema`][to_schema]s nor [`primitive` types][primitive].
+  any third-party types are used which are not [`ToSchema`]s nor [`primitive` types][primitive].
    Value can be any Rust type that normally could be used to serialize to JSON or a custom type such as _`Object`_.
    _`Object`_ will be rendered as generic OpenAPI object _(`type: object`)_.
 * `name = ...` Literal string value. Can be used to define alternative path and name for the schema what will be used in
@@ -138,17 +138,17 @@ enum Card {
 # Named Fields Optional Configuration Options for `#[salvo(schema(...))]`
 * `example = ...` Can be method reference or _`json!(...)`_.
 * `default = ...` Can be method reference or _`json!(...)`_.
-* `format = ...` May either be variant of the [`KnownFormat`][known_format] enum, or otherwise
+* `format = ...` May either be variant of the [`KnownFormat`] enum, or otherwise
   an open value as a string. By default the format is derived from the type of the property
   according OpenApi spec.
 * `write_only` Defines property is only used in **write** operations *POST,PUT,PATCH* but not in *GET*
 * `read_only` Defines property is only used in **read** operations *GET* but not in *POST,PUT,PATCH*
 * `value_type = ...` Can be used to override default type derived from type of the field used in OpenAPI spec.
   This is useful in cases where the default type does not correspond to the actual type e.g. when
-  any third-party types are used which are not [`ToSchema`][to_schema]s nor [`primitive` types][primitive].
+  any third-party types are used which are not [`ToSchema`]s nor [`primitive` types][primitive].
    Value can be any Rust type that normally could be used to serialize to JSON or a custom type such as _`Object`_.
    _`Object`_ will be rendered as generic OpenAPI object _(`type: object`)_.
-* `inline` If the type of this field implements [`ToSchema`][to_schema], then the schema definition
+* `inline` If the type of this field implements [`ToSchema`], then the schema definition
   will be inlined. **warning:** Don't use this for recursive data types!
 * `required = ...` Can be used to enforce required status for the field. [See
   rules][derive@ToSchema#field-nullability-and-required-rules]
@@ -200,7 +200,7 @@ Field is considered _`nullable`_ when field type is _`Option`_.
 * `xml(wrapped)` Will make wrapped xml element.
 * `xml(wrapped(name = "wrap_name"))` Will override the wrapper elements name.
 
-See [`Xml`][xml] for more details.
+See [`Xml`] for more details.
 
 # Partial `#[serde(...)]` attributes support
 
@@ -537,10 +537,7 @@ spec.**_
 
 More examples for _`value_type`_ in [`ToParameters` derive docs][to_parameters].
 
-[to_schema]: trait.ToSchema.html
-[known_format]: openapi/schema/enum.KnownFormat.html
 [binary]: openapi/schema/enum.KnownFormat.html#variant.Binary
-[xml]: openapi/xml/struct.Xml.html
 [to_parameters]: derive.ToParameters.html
 [primitive]: https://doc.rust-lang.org/std/primitive/index.html
 [serde attributes]: https://serde.rs/attributes.html

@@ -7,6 +7,8 @@ use crate::{Components, Operation, Parameter, ParameterIn, ToSchema};
 
 impl<T> EndpointArgRegister for DepotParam<T> {
     fn register(_components: &mut Components, _operation: &mut Operation, _arg: &str) {}
+
+    fn register_optional(_components: &mut Components, _operation: &mut Operation, _arg: &str) {}
 }
 
 impl<T, const REQUIRED: bool> EndpointArgRegister for CookieParam<T, REQUIRED>
@@ -20,6 +22,10 @@ where
             .schema(T::to_schema(components))
             .required(REQUIRED);
         operation.parameters.insert(parameter);
+    }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        CookieParam::<T, false>::register(components, operation, arg);
     }
 }
 
@@ -35,6 +41,10 @@ where
             .required(REQUIRED);
         operation.parameters.insert(parameter);
     }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        HeaderParam::<T, false>::register(components, operation, arg);
+    }
 }
 
 impl<T> EndpointArgRegister for PathParam<T>
@@ -47,6 +57,15 @@ where
             .description(format!("Get parameter `{arg}` from request url path."))
             .schema(T::to_schema(components))
             .required(true);
+        operation.parameters.insert(parameter);
+    }
+
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let parameter = Parameter::new(arg)
+            .location(ParameterIn::Path)
+            .description(format!("Get parameter `{arg}` from request url path."))
+            .schema(T::to_schema(components))
+            .required(false);
         operation.parameters.insert(parameter);
     }
 }
@@ -63,51 +82,10 @@ where
             .required(REQUIRED);
         operation.parameters.insert(parameter);
     }
-}
 
-impl<T, const REQUIRED: bool> EndpointArgRegister for Option<CookieParam<T, REQUIRED>>
-where
-    T: ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        CookieParam::<T, false>::register(components, operation, arg);
-    }
-}
-
-impl<T, const REQUIRED: bool> EndpointArgRegister for Option<HeaderParam<T, REQUIRED>>
-where
-    T: ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        HeaderParam::<T, false>::register(components, operation, arg);
-    }
-}
-
-impl<T> EndpointArgRegister for Option<PathParam<T>>
-where
-    T: ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        let parameter = Parameter::new(arg)
-            .location(ParameterIn::Path)
-            .description(format!("Get parameter `{arg}` from request url path."))
-            .schema(T::to_schema(components))
-            .required(false);
-        operation.parameters.insert(parameter);
-    }
-}
-
-impl<T, const REQUIRED: bool> EndpointArgRegister for Option<QueryParam<T, REQUIRED>>
-where
-    T: ToSchema,
-{
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
         QueryParam::<T, false>::register(components, operation, arg);
     }
-}
-
-impl<T> EndpointArgRegister for Option<DepotParam<T>> {
-    fn register(_components: &mut Components, _operation: &mut Operation, _arg: &str) {}
 }
 
 #[cfg(test)]

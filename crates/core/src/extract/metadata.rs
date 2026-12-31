@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::vec;
 
@@ -86,6 +87,8 @@ pub struct Metadata {
     pub rename_all: Option<RenameRule>,
     /// Rename rule for all fields of this type defined by serde.
     pub serde_rename_all: Option<RenameRule>,
+    /// Whether serde supplies defaults for omitted fields (`#[serde(default)]` on the struct).
+    pub serde_default: bool,
     /// Reject unconsumed keys in map-like request sources (`#[serde(deny_unknown_fields)]`).
     pub deny_unknown_fields: bool,
 }
@@ -100,6 +103,7 @@ impl Metadata {
             fields: vec![],
             rename_all: None,
             serde_rename_all: None,
+            serde_default: false,
             deny_unknown_fields: false,
         }
     }
@@ -146,11 +150,80 @@ impl Metadata {
         self
     }
 
+    /// Configure whether container-level `#[serde(default)]` supplies omitted fields.
+    #[must_use]
+    pub const fn serde_default(mut self, serde_default: bool) -> Self {
+        self.serde_default = serde_default;
+        self
+    }
+
     /// Configure whether unconsumed keys in map-like request sources should be rejected.
     #[must_use]
     pub const fn deny_unknown_fields(mut self, deny_unknown_fields: bool) -> Self {
         self.deny_unknown_fields = deny_unknown_fields;
         self
+    }
+
+    /// Return the effective default sources for this container, falling back to
+    /// `inherited_defaults` when `self.default_sources` is empty (e.g. on flattened child
+    /// extractors).
+    #[must_use]
+    pub fn effective_default_sources<'a>(
+        &'a self,
+        inherited_defaults: &'a [Source],
+    ) -> &'a [Source] {
+        if !self.default_sources.is_empty() {
+            self.default_sources.as_slice()
+        } else {
+            inherited_defaults
+        }
+    }
+
+    /// Return the effective extraction sources for `field`, using `field.sources` when explicitly
+    /// specified and falling back to [`Self::effective_default_sources`].
+    #[must_use]
+    pub fn effective_sources<'a>(
+        &'a self,
+        field: &'a Field,
+        inherited_defaults: &'a [Source],
+    ) -> &'a [Source] {
+        if !field.sources.is_empty() {
+            field.sources.as_slice()
+        } else {
+            self.effective_default_sources(inherited_defaults)
+        }
+    }
+
+    /// Return the effective extraction sources for `field` without outer container inheritance.
+    #[must_use]
+    pub fn field_sources<'a>(&'a self, field: &'a Field) -> &'a [Source] {
+        self.effective_sources(field, &[])
+    }
+
+    /// Return the effective wire name for `field`, applying Salvo and Serde rename rules in
+    /// runtime precedence order:
+    /// `field.rename` > `field.serde_rename` > `self.rename_all` > `self.serde_rename_all` >
+    /// `field.decl_name`.
+    #[must_use]
+    pub fn effective_field_name<'a>(&'a self, field: &'a Field) -> Cow<'a, str> {
+        if let Some(rename) = field.rename {
+            Cow::Borrowed(rename)
+        } else if let Some(serde_rename) = field.serde_rename {
+            Cow::Borrowed(serde_rename)
+        } else if let Some(rename_all) = self.rename_all {
+            rename_all.apply_to_field(field.decl_name)
+        } else if let Some(serde_rename_all) = self.serde_rename_all {
+            serde_rename_all.apply_to_field(field.decl_name)
+        } else {
+            Cow::Borrowed(field.decl_name)
+        }
+    }
+
+    /// Return `true` when `field` is logically required at deserialization time (not `Option<T>`,
+    /// not field-level `#[serde(default)]`, and not container-level `#[serde(default)]`).
+    #[must_use]
+    pub const fn is_field_required(&self, field: &Field) -> bool {
+        !field.is_optional && !field.has_default && !field.defaulted && !self.serde_default
     }
 
     /// Check whether every field in this metadata comes solely from a JSON body without
@@ -188,7 +261,9 @@ impl Metadata {
             })
     }
 
-    pub(crate) fn has_leaf_fields(&self) -> bool {
+    /// Return `true` when this metadata (or any flattened child) defines at least one leaf field.
+    #[must_use]
+    pub fn has_leaf_fields(&self) -> bool {
         self.fields.iter().any(|field| {
             if field.flatten {
                 field.metadata.is_some_and(Self::has_leaf_fields)
@@ -200,28 +275,34 @@ impl Metadata {
 
     /// Check is this type has body required.
     pub(crate) fn has_body_required(&self) -> bool {
-        self.has_body_required_with_deny(false)
+        self.has_body_required_with_deny(false, &[])
     }
 
-    fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
+    fn has_body_required_with_deny(
+        &self,
+        inherited_deny: bool,
+        inherited_defaults: &[Source],
+    ) -> bool {
         let active_deny = inherited_deny || self.deny_unknown_fields;
+        let defaults = self.effective_default_sources(inherited_defaults);
         if active_deny
             && !self.has_leaf_fields()
-            && self
-                .default_sources
+            && defaults
                 .iter()
                 .any(|source| source.from == SourceFrom::Body)
         {
             return true;
         }
         self.fields.iter().any(|field| {
-            field.has_body_required_with_deny(active_deny)
-                || (field.sources.is_empty()
-                    && !field.flatten
-                    && self
-                        .default_sources
-                        .iter()
-                        .any(|source| source.from == SourceFrom::Body))
+            if field.flatten {
+                field
+                    .metadata
+                    .is_some_and(|child| child.has_body_required_with_deny(active_deny, defaults))
+            } else {
+                self.effective_sources(field, inherited_defaults)
+                    .iter()
+                    .any(|source| source.from == SourceFrom::Body)
+            }
         })
     }
 }
@@ -238,6 +319,10 @@ pub struct Field {
     pub flatten: bool,
     /// Whether serde supplies a default when this tuple field is absent.
     pub defaulted: bool,
+    /// Whether `#[serde(default)]` supplies a default when this field is omitted.
+    pub has_default: bool,
+    /// Whether the field's Rust type is `Option<T>`.
+    pub is_optional: bool,
     /// Field sources.
     pub sources: Vec<Source>,
     /// Field aliases.
@@ -264,6 +349,8 @@ impl Field {
             decl_name,
             flatten: false,
             defaulted: false,
+            has_default: false,
+            is_optional: false,
             sources,
             aliases: vec![],
             rename: None,
@@ -290,6 +377,20 @@ impl Field {
     #[must_use]
     pub fn defaulted(mut self, defaulted: bool) -> Self {
         self.defaulted = defaulted;
+        self
+    }
+
+    /// Set whether `#[serde(default)]` supplies a value when this field is omitted.
+    #[must_use]
+    pub const fn has_default(mut self, has_default: bool) -> Self {
+        self.has_default = has_default;
+        self
+    }
+
+    /// Set whether this field's Rust type is `Option<T>`.
+    #[must_use]
+    pub const fn is_optional(mut self, is_optional: bool) -> Self {
+        self.is_optional = is_optional;
         self
     }
 
@@ -334,21 +435,10 @@ impl Field {
         self.serde_rename = Some(serde_rename);
         self
     }
-
-    /// Check is this field has body required.
-    pub(crate) fn has_body_required_with_deny(&self, inherited_deny: bool) -> bool {
-        self.sources.iter().any(|s| s.from == SourceFrom::Body)
-            // Flattened fields deserialize from the same request payload, so their
-            // descendants must participate in deciding whether to read the body.
-            || (self.flatten
-                && self
-                    .metadata
-                    .is_some_and(|metadata| metadata.has_body_required_with_deny(inherited_deny)))
-    }
 }
 
 /// Request source for extract data.
-#[derive(Copy, Clone, Debug)]
+#[derive(Eq, PartialEq, Copy, Clone, Debug)]
 #[non_exhaustive]
 pub struct Source {
     /// The source from.

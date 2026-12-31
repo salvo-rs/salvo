@@ -10,6 +10,10 @@ use syn::{Attribute, Data, Field, GenericParam, Generics, Ident, Lifetime, Lifet
 
 use crate::component::{self, ComponentSchema};
 use crate::doc_comment::CommentAttributes;
+use crate::extract::{
+    ParsedExtractField, parse_extract_container_attrs, parse_extract_field_attrs,
+    unwrap_option_type,
+};
 use crate::feature::attributes::{
     self, AdditionalProperties, AllowReserved, DefaultParameterIn, DefaultStyle, Example, Explode,
     Flatten, Format, Inline, Nullable, ReadOnly, Rename, RenameAll, SchemaWith, Style,
@@ -50,6 +54,22 @@ impl Parse for ToParametersFeatures {
 }
 
 impl_into_inner!(ToParametersFeatures);
+
+fn extract_from_to_parameter_in(from: &str, span: Span) -> DiagResult<ParameterIn> {
+    match from {
+        "query" => Ok(ParameterIn::Query),
+        "header" => Ok(ParameterIn::Header),
+        "param" => Ok(ParameterIn::Path),
+        "cookie" => Ok(ParameterIn::Cookie),
+        _ => Err(Diagnostic::spanned(
+            span,
+            DiagLevel::Error,
+            format!(
+                "`ToParameters` only represents single-location parameter sources (`param`, `query`, `header`, `cookie`), not `{from}`; use `#[derive(Extractible, EndpointArgRegister)]` for body, depot, or multi-source extractors"
+            ),
+        )),
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ToParameters {
@@ -92,6 +112,7 @@ impl TryToTokens for ToParameters {
             .reduce(|acc, item| acc.merge(item));
         let serde_container =
             serde_util::parse_container_for_deserialize(&self.attrs).map_err(Diagnostic::from)?;
+        let extract_container = parse_extract_container_attrs(&self.attrs)?;
 
         let names = parameters_features.as_mut().and_then(|features| {
             let to_parameters_names = pop_feature!(features => Feature::ToParametersNames(_));
@@ -100,9 +121,28 @@ impl TryToTokens for ToParameters {
         });
 
         let default_style = pop_feature!(parameters_features => Feature::DefaultStyle(_));
-        let default_parameter_in =
+        let mut default_parameter_in =
             pop_feature!(parameters_features => Feature::DefaultParameterIn(_));
+        if default_parameter_in.is_none() && !extract_container.default_sources.is_empty() {
+            if extract_container.default_sources.len() > 1 {
+                return Err(Diagnostic::spanned(
+                    ident.span(),
+                    DiagLevel::Error,
+                    "`ToParameters` cannot represent multiple `default_source(...)` fallbacks; use `#[derive(Extractible, EndpointArgRegister)]` instead",
+                ));
+            }
+            let (from, _) = &extract_container.default_sources[0];
+            let p_in = extract_from_to_parameter_in(from, ident.span())?;
+            default_parameter_in = Some(Feature::DefaultParameterIn(DefaultParameterIn(p_in)));
+        }
         let rename_all = pop_feature!(parameters_features => Feature::RenameAll(_));
+        let effective_container_rename_all: Option<RenameRule> = rename_all
+            .as_ref()
+            .and_then(|feature| match feature {
+                Feature::RenameAll(ra) => Some(ra.to_rename_rule()),
+                _ => None,
+            })
+            .or(extract_container.rename_all);
         let default_source_from =
             if let Some(Feature::DefaultParameterIn(DefaultParameterIn(default_parameter_in))) =
                 default_parameter_in
@@ -142,7 +182,8 @@ impl TryToTokens for ToParameters {
                     return Ok(None);
                 }
                 let raw_features = parse_raw_field_features(field)?;
-                let mut is_flatten = false;
+                let extract_field = parse_extract_field_attrs(&field.attrs)?;
+                let mut is_flatten = extract_field.flatten;
                 let mut other_features = false;
                 for feature in &raw_features {
                     if let Feature::Flatten(Flatten(flag)) = feature {
@@ -159,16 +200,17 @@ impl TryToTokens for ToParameters {
                             "`#[salvo(parameter(flatten))]` is only supported on named struct fields",
                         ));
                     };
-                    if other_features {
+                    if other_features || !extract_field.sources.is_empty() || !extract_field.aliases.is_empty() {
                         return Err(Diagnostic::spanned(
                             field.span(),
                             DiagLevel::Error,
-                            "flattened ToParameters field cannot specify additional `#[salvo(parameter(...))]` attributes",
+                            "flattened ToParameters field cannot specify additional parameter or source attributes",
                         ));
                     }
-                    let syn::Type::Path(type_path) =
-                        serde_util::proc_macro_util::unwrapped_type(&field.ty)
-                    else {
+                    let is_optional = unwrap_option_type(&field.ty).is_some();
+                    let inner_ty = unwrap_option_type(&field.ty)
+                        .unwrap_or_else(|| serde_util::proc_macro_util::unwrapped_type(&field.ty));
+                    let syn::Type::Path(type_path) = inner_ty else {
                         return Err(Diagnostic::spanned(
                             field.ty.span(),
                             DiagLevel::Error,
@@ -178,22 +220,27 @@ impl TryToTokens for ToParameters {
                     return Ok(Some(ParameterEntry::Flatten {
                         field,
                         field_name: field_ident.unraw().to_string(),
+                        is_optional,
                         elided_type_path: serde_util::proc_macro_util::omit_type_path_lifetimes(
                             type_path,
                         ),
                     }));
                 }
 
+                if extract_field.sources.len() > 1 {
+                    return Err(Diagnostic::spanned(
+                        field.span(),
+                        DiagLevel::Error,
+                        "`ToParameters` cannot represent multi-source fallbacks on a single field; use `#[derive(Extractible, EndpointArgRegister)]` instead",
+                    ));
+                }
+
                 Ok(Some(ParameterEntry::Field(Parameter {
                     field,
                     field_serde_params,
+                    extract_field,
                     container_attributes: FieldParameterContainerAttributes {
-                        rename_all: rename_all.as_ref().and_then(|feature| {
-                            match feature {
-                                Feature::RenameAll(rename_all) => Some(*rename_all),
-                                _ => None
-                            }
-                        }),
+                        rename_all: effective_container_rename_all,
                         default_style: &default_style,
                         default_parameter_in: &default_parameter_in,
                         name: names.as_ref().map(|names| names.get(index).ok_or_else(|| Diagnostic::spanned(
@@ -223,25 +270,27 @@ impl TryToTokens for ToParameters {
                     Self: #salvo::serde::Deserialize<'__macro_gen_ex>
                 });
             for entry in &entries {
-                if let ParameterEntry::Flatten { field, .. } = entry {
-                    let ty = &field.ty;
+                if let ParameterEntry::Flatten {
+                    elided_type_path, ..
+                } = entry
+                {
                     reg_generics
                         .make_where_clause()
                         .predicates
                         .push(syn::parse_quote! {
-                            for<'__macro_gen_p> #ty: #oapi::oapi::ToParameters<'__macro_gen_p>
+                            for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p>
                         });
                     ex_generics
                         .make_where_clause()
                         .predicates
                         .push(syn::parse_quote! {
-                            for<'__macro_gen_p> #ty: #oapi::oapi::ToParameters<'__macro_gen_p>
+                            for<'__macro_gen_p> #elided_type_path: #oapi::oapi::ToParameters<'__macro_gen_p>
                         });
                     ex_generics
                         .make_where_clause()
                         .predicates
                         .push(syn::parse_quote! {
-                            #ty: #salvo::extract::Extractible<'__macro_gen_ex>
+                            #elided_type_path: #salvo::extract::Extractible<'__macro_gen_ex>
                         });
                 }
             }
@@ -275,6 +324,7 @@ impl TryToTokens for ToParameters {
                 }
                 ParameterEntry::Flatten {
                     field_name,
+                    is_optional,
                     elided_type_path,
                     ..
                 } => {
@@ -291,16 +341,31 @@ impl TryToTokens for ToParameters {
                     } else {
                         quote! { <#elided_type_path as #salvo::extract::Extractible>::metadata() }
                     };
+                    let opt_flag = is_optional.then(|| quote! { .is_optional(true) });
                     extract_fields.push(quote! {
                         #salvo::extract::metadata::Field::new(#field_name)
                             .metadata(#nested)
                             .flatten(true)
+                            #opt_flag
                     });
-                    param_steps.push(quote! {
-                        __salvo_params.extend(
-                            <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components)
-                        );
-                    });
+                    if *is_optional {
+                        param_steps.push(quote! {
+                            for mut __entry in <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components).0 {
+                                if let #oapi::oapi::RefOr::Type(ref mut __param) = __entry
+                                    && __param.parameter_in != #oapi::oapi::parameter::ParameterIn::Path
+                                {
+                                    __param.required = #oapi::oapi::Required::False;
+                                }
+                                __salvo_params.0.push(__entry);
+                            }
+                        });
+                    } else {
+                        param_steps.push(quote! {
+                            __salvo_params.extend(
+                                <#elided_type_path as #oapi::oapi::ToParameters>::to_parameters(components)
+                            );
+                        });
+                    }
                 }
             }
         }
@@ -321,18 +386,12 @@ impl TryToTokens for ToParameters {
                 #salvo::extract::RenameRule::#rule
             }
         }
-        let rename_all = rename_all
-            .as_ref()
-            .map(|feature| match feature {
-                Feature::RenameAll(RenameAll(rename_rule)) => {
-                    let rule = quote_rename_rule(&salvo, *rename_rule);
-                    Some(quote! {
-                        .rename_all(#rule)
-                    })
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| None);
+        let rename_all = effective_container_rename_all.map(|rename_rule| {
+            let rule = quote_rename_rule(&salvo, rename_rule);
+            quote! {
+                .rename_all(#rule)
+            }
+        });
         let serde_rename_all = if let Some(serde_rename_all) = serde_container
             .as_ref()
             .and_then(|container| container.rename_all)
@@ -344,6 +403,10 @@ impl TryToTokens for ToParameters {
         } else {
             None
         };
+        let serde_default = serde_container
+            .as_ref()
+            .is_some_and(|container| container.is_default)
+            .then(|| quote! { .serde_default(true) });
         let deny_unknown_fields = serde_container
             .as_ref()
             .is_some_and(|container| container.deny_unknown_fields)
@@ -368,6 +431,7 @@ impl TryToTokens for ToParameters {
                 .fields(vec![#(#extract_fields),*])
                 #rename_all
                 #serde_rename_all
+                #serde_default
                 #deny_unknown_fields
         };
         let metadata_body = if nested_bindings.is_empty() {
@@ -510,7 +574,7 @@ pub(crate) struct FieldParameterContainerAttributes<'a> {
     /// See [`ToParametersAttr::parameter_in`].
     default_parameter_in: &'a Option<Feature>,
     /// Custom rename all if serde attribute is not present.
-    rename_all: Option<RenameAll>,
+    rename_all: Option<RenameRule>,
 }
 
 struct FieldFeatures(Vec<Feature>);
@@ -583,8 +647,10 @@ fn parse_raw_field_features(field: &Field) -> DiagResult<Vec<Feature>> {
 enum ParameterEntry<'a> {
     Field(Parameter<'a>),
     Flatten {
+        #[allow(dead_code)]
         field: &'a Field,
         field_name: String,
+        is_optional: bool,
         elided_type_path: syn::TypePath,
     },
 }
@@ -595,6 +661,8 @@ struct Parameter<'a> {
     field: &'a Field,
     //// Field serde params parsed from field attributes.
     field_serde_params: Option<SerdeValue>,
+    /// Parsed `#[salvo(extract(...))]` field attributes, if any.
+    extract_field: ParsedExtractField,
     /// Attributes on the container which are relevant for this macro.
     container_attributes: FieldParameterContainerAttributes<'a>,
     /// Either serde rename all rule or to_parameters rename all rule if provided.
@@ -698,7 +766,23 @@ impl Parameter<'_> {
     ///
     /// Method returns a tuple containing two [`Vec`]s of [`Feature`].
     fn resolve_field_features(&self) -> DiagResult<(Vec<Feature>, Vec<Feature>)> {
-        let field_features = parse_raw_field_features(self.field)?;
+        let mut field_features = parse_raw_field_features(self.field)?;
+
+        if !field_features
+            .iter()
+            .any(|f| matches!(f, Feature::ParameterIn(_)))
+            && let Some((from, _)) = self.extract_field.sources.first()
+        {
+            let p_in = extract_from_to_parameter_in(from, self.field.span())?;
+            field_features.push(Feature::ParameterIn(attributes::ParameterIn(p_in)));
+        }
+        if !field_features
+            .iter()
+            .any(|f| matches!(f, Feature::Rename(_)))
+            && let Some(ref ex_rename) = self.extract_field.rename
+        {
+            field_features.push(Feature::Rename(Rename(ex_rename.clone())));
+        }
 
         if field_features.iter().any(|feature| {
             matches!(
@@ -776,12 +860,27 @@ impl Parameter<'_> {
                 .as_ref()
                 .map(|rename| quote!(.serde_rename(#rename)))
         });
+        let mut seen_aliases = std::collections::HashSet::new();
         let aliases: Vec<_> = self
-            .field_serde_params
+            .extract_field
+            .aliases
             .iter()
-            .flat_map(|rules| &rules.aliases)
+            .chain(
+                self.field_serde_params
+                    .iter()
+                    .flat_map(|rules| &rules.aliases),
+            )
+            .filter(|alias| seen_aliases.insert(alias.as_str()))
             .map(|alias| quote!(.add_alias(#alias)))
             .collect();
+        let has_default = self
+            .field_serde_params
+            .as_ref()
+            .is_some_and(|rules| rules.is_default)
+            .then(|| quote!(.has_default(true)));
+        let is_optional = TypeTree::from_type(&self.field.ty)?
+            .is_option()
+            .then(|| quote!(.is_optional(true)));
         let defaulted = (self.field.ident.is_none()
             && (self
                 .field_serde_params
@@ -816,6 +915,8 @@ impl Parameter<'_> {
                     #serde_rename
                     #(#aliases)*
                     #defaulted
+                    #has_default
+                    #is_optional
                     #delimiter
             })
         } else {
@@ -825,6 +926,8 @@ impl Parameter<'_> {
                 #serde_rename
                 #(#aliases)*
                 #defaulted
+                #has_default
+                #is_optional
                 #delimiter
             })
         }
@@ -863,15 +966,11 @@ impl TryToTokens for Parameter<'_> {
                         field_param_serde.rename.as_deref().map(Cow::Borrowed)
                     })
             });
-        let rename_all = self
-            .container_attributes
-            .rename_all
-            .map(|rename_all| rename_all.to_rename_rule())
-            .or_else(|| {
-                self.serde_container
-                    .as_ref()
-                    .and_then(|serde_container| serde_container.rename_all)
-            });
+        let rename_all = self.container_attributes.rename_all.or_else(|| {
+            self.serde_container
+                .as_ref()
+                .and_then(|serde_container| serde_container.rename_all)
+        });
         let name =
             crate::rename::<FieldRename>(name, rename, rename_all).unwrap_or(Cow::Borrowed(name));
         let type_tree = TypeTree::from_type(&field.ty)?;

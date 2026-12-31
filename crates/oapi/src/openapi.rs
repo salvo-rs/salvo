@@ -124,6 +124,14 @@ pub enum RouterIssue {
         /// Whether the existing path also defines an operation for this same HTTP method.
         same_method: bool,
     },
+    /// An extractor uses a multi-source fallback or alias rule that OpenAPI cannot accurately
+    /// express without losing constraints, and no explicit OpenAPI override was declared.
+    UnrepresentableExtraction {
+        /// Qualified field path on the extractor struct.
+        field: String,
+        /// Human-readable explanation of why the rule cannot be accurately represented.
+        reason: String,
+    },
 }
 
 impl Display for RouterIssue {
@@ -205,6 +213,14 @@ impl Display for RouterIssue {
                          OpenAPI template hierarchy `{existing_path}`"
                     )
                 }
+            }
+            Self::UnrepresentableExtraction { field, reason } => {
+                write!(
+                    f,
+                    "unrepresentable extraction rule on `{field}`: {reason}; \
+                     declare explicit OpenAPI behavior via `#[salvo(extract(..., oapi = \"explicit\"))]` / \
+                     `#[salvo(extract(..., oapi(source = \"...\", required = ...)))]` or explicit `#[endpoint(...)]` attributes"
+                )
             }
         }
     }
@@ -1365,6 +1381,14 @@ impl OpenApi {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+
+                            operation.materialize_conditional_path_params(
+                                &path_parameter_names,
+                                &existing_path_params,
+                            );
+                            for (field, reason) in operation.drain_unresolved_extraction_issues() {
+                                report(RouterIssue::UnrepresentableExtraction { field, reason });
+                            }
 
                             let op_path_params: Vec<Parameter> = operation
                                 .parameters

@@ -37,6 +37,30 @@ pub trait EndpointArgRegister {
     /// Modify the OpenApi components section or current operation information with given argument.
     /// This function is called by macros internal.
     fn register(components: &mut Components, operation: &mut Operation, arg: &str);
+
+    /// Register an optional wrapper (`Option<Self>`) around this endpoint argument.
+    ///
+    /// The default implementation delegates to [`Self::register`] on a scratch [`Operation`] and
+    /// relaxes parameter and request-body requiredness to
+    /// [`Required::False`](crate::Required::False).
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        crate::extract::register_optional_default::<Self>(components, operation, arg);
+    }
+}
+
+impl<T> EndpointArgRegister for Option<T>
+where
+    T: EndpointArgRegister,
+{
+    #[inline]
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        T::register_optional(components, operation, arg);
+    }
+
+    #[inline]
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        T::register_optional(components, operation, arg);
+    }
 }
 /// A trait for endpoint return type register.
 pub trait EndpointOutRegister {

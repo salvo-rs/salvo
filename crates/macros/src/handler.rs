@@ -111,23 +111,6 @@ fn handle_fn(
     generate_handle_fn(salvo, sig, reserved, |_, _| {})
 }
 
-#[cfg(test)]
-mod conditional_diagnostic_tests {
-    #[test]
-    fn invalid_conditional_handle_emits_a_conditional_diagnostic() {
-        let input = syn::parse_quote! {
-            impl Service {
-                #[cfg(all())]
-                fn handle(&self, _invalid: &[u32]) {}
-            }
-        };
-        let generated = super::generate(input).unwrap().to_string();
-        assert!(generated.contains("compile_error"));
-        assert!(generated.contains("the inputs parameters must be Request"));
-        assert!(generated.contains("cfg (all ())"));
-    }
-}
-
 pub(crate) struct CraftArgs {
     pub(crate) dispatch: Ident,
     pub(crate) request_lifetime: syn::Lifetime,
@@ -181,4 +164,21 @@ pub(crate) fn craft_helper(args: CraftArgs, mut helper: syn::ItemFn) -> syn::Res
         .attrs
         .retain(|attr| !attr.path().is_ident("deprecated"));
     Ok(quote! { #helper #dispatch })
+}
+
+#[cfg(test)]
+mod conditional_diagnostic_tests {
+    #[test]
+    fn invalid_conditional_handle_emits_a_conditional_diagnostic() {
+        let input = syn::parse_quote! {
+            impl Service {
+                #[cfg(all())]
+                fn handle(&self, _invalid: &[u32]) {}
+            }
+        };
+        let generated = super::generate(input).unwrap().to_string();
+        assert!(generated.contains("compile_error"));
+        assert!(generated.contains("the inputs parameters must be Request"));
+        assert!(generated.contains("cfg (all ())"));
+    }
 }

@@ -341,6 +341,115 @@ fn handle_fn(
     Ok((hfn, modifiers))
 }
 
+pub(crate) struct CraftArgs<'a> {
+    dispatch: Ident,
+    creator: Ident,
+    request_lifetime: syn::Lifetime,
+    method: Ident,
+    reserved: TokenStream,
+    attr: EndpointAttr<'a>,
+}
+
+impl syn::parse::Parse for CraftArgs<'_> {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let dispatch = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let creator = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let request_lifetime = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let method = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let reserved;
+        syn::parenthesized!(reserved in input);
+        let reserved = reserved.parse()?;
+        input.parse::<syn::Token![;]>()?;
+        Ok(Self {
+            dispatch,
+            creator,
+            request_lifetime,
+            method,
+            reserved,
+            attr: input.parse()?,
+        })
+    }
+}
+
+pub(crate) fn craft_helper(
+    mut args: CraftArgs,
+    mut helper: syn::ItemFn,
+) -> syn::Result<TokenStream> {
+    let salvo = crate::salvo_crate();
+    let oapi = crate::oapi_crate();
+    let reserved_tokens = &args.reserved;
+    let mut reserved = reserved_identifiers(quote!(#helper #reserved_tokens));
+    let endpoint_type_id = fresh_binding("__salvo_endpoint_type_id", &mut reserved);
+    let (hfn, modifiers) = handle_fn(&salvo, &oapi, &helper.sig, &reserved, args.attr.skip)?;
+    args.attr.doc_comments = Some(CommentAttributes::from_attributes(&helper.attrs).0);
+    args.attr.deprecated = args.attr.deprecated.or_else(|| {
+        helper
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("deprecated"))
+            .then_some(true)
+    });
+    let allow_deprecated = args
+        .attr
+        .deprecated
+        .unwrap_or_default()
+        .then(|| quote!(#[allow(deprecated)]));
+    let method = &args.method;
+    let creator_ident = &args.creator;
+    let auto_operation_id = quote! {
+        components.assign_name_for_type_id(
+            #endpoint_type_id,
+            ::std::any::type_name_of_val(&Self::#method),
+            #oapi::oapi::naming::NameRule::Auto,
+        )
+    };
+    let creator_body = build_creator_body(&salvo, &oapi, &args.attr, modifiers, auto_operation_id)?;
+    let creator = quote! {
+        #allow_deprecated
+        fn #creator_ident(
+            #endpoint_type_id: ::std::any::TypeId,
+            components: &mut #oapi::oapi::Components,
+        ) -> #oapi::oapi::Operation {
+            #creator_body
+        }
+    };
+    let mut creator: syn::ImplItemFn = syn::parse2(creator)?;
+    creator.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
+    creator
+        .attrs
+        .push(syn::parse_quote!(#[allow(non_snake_case)]));
+    let mut dispatch: syn::ImplItemFn = syn::parse2(hfn)?;
+    let lifetime = &args.request_lifetime;
+    dispatch.sig.ident = args.dispatch;
+    dispatch
+        .attrs
+        .push(syn::parse_quote!(#[allow(non_snake_case)]));
+    dispatch.sig.asyncness = None;
+    dispatch.sig.inputs = dispatch.sig.inputs.into_iter().skip(1).collect();
+    for input in &mut dispatch.sig.inputs {
+        if let syn::FnArg::Typed(input) = input
+            && let Type::Reference(reference) = input.ty.as_mut()
+        {
+            reference.lifetime = Some(lifetime.clone());
+        }
+    }
+    dispatch.sig.generics = syn::parse_quote!(<#lifetime>);
+    dispatch.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
+    dispatch.sig.output = syn::parse_quote!(-> ::std::pin::Pin<::std::boxed::Box<
+        dyn ::std::future::Future<Output = ()> + ::std::marker::Send + #lifetime
+    >>);
+    let body = dispatch.block;
+    dispatch.block = syn::parse_quote!({ ::std::boxed::Box::pin(async move #body) });
+    helper
+        .attrs
+        .retain(|attr| !attr.path().is_ident("deprecated"));
+    Ok(quote! { #helper #dispatch #creator })
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
@@ -465,113 +574,4 @@ mod conditional_diagnostic_tests {
         assert!(generated.contains("the inputs parameters must be Request"));
         assert!(generated.contains("cfg (all ())"));
     }
-}
-
-pub(crate) struct CraftArgs<'a> {
-    dispatch: Ident,
-    creator: Ident,
-    request_lifetime: syn::Lifetime,
-    method: Ident,
-    reserved: TokenStream,
-    attr: EndpointAttr<'a>,
-}
-
-impl syn::parse::Parse for CraftArgs<'_> {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let dispatch = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let creator = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let request_lifetime = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let method = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let reserved;
-        syn::parenthesized!(reserved in input);
-        let reserved = reserved.parse()?;
-        input.parse::<syn::Token![;]>()?;
-        Ok(Self {
-            dispatch,
-            creator,
-            request_lifetime,
-            method,
-            reserved,
-            attr: input.parse()?,
-        })
-    }
-}
-
-pub(crate) fn craft_helper(
-    mut args: CraftArgs,
-    mut helper: syn::ItemFn,
-) -> syn::Result<TokenStream> {
-    let salvo = crate::salvo_crate();
-    let oapi = crate::oapi_crate();
-    let reserved_tokens = &args.reserved;
-    let mut reserved = reserved_identifiers(quote!(#helper #reserved_tokens));
-    let endpoint_type_id = fresh_binding("__salvo_endpoint_type_id", &mut reserved);
-    let (hfn, modifiers) = handle_fn(&salvo, &oapi, &helper.sig, &reserved, args.attr.skip)?;
-    args.attr.doc_comments = Some(CommentAttributes::from_attributes(&helper.attrs).0);
-    args.attr.deprecated = args.attr.deprecated.or_else(|| {
-        helper
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("deprecated"))
-            .then_some(true)
-    });
-    let allow_deprecated = args
-        .attr
-        .deprecated
-        .unwrap_or_default()
-        .then(|| quote!(#[allow(deprecated)]));
-    let method = &args.method;
-    let creator_ident = &args.creator;
-    let auto_operation_id = quote! {
-        components.assign_name_for_type_id(
-            #endpoint_type_id,
-            ::std::any::type_name_of_val(&Self::#method),
-            #oapi::oapi::naming::NameRule::Auto,
-        )
-    };
-    let creator_body = build_creator_body(&salvo, &oapi, &args.attr, modifiers, auto_operation_id)?;
-    let creator = quote! {
-        #allow_deprecated
-        fn #creator_ident(
-            #endpoint_type_id: ::std::any::TypeId,
-            components: &mut #oapi::oapi::Components,
-        ) -> #oapi::oapi::Operation {
-            #creator_body
-        }
-    };
-    let mut creator: syn::ImplItemFn = syn::parse2(creator)?;
-    creator.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
-    creator
-        .attrs
-        .push(syn::parse_quote!(#[allow(non_snake_case)]));
-    let mut dispatch: syn::ImplItemFn = syn::parse2(hfn)?;
-    let lifetime = &args.request_lifetime;
-    dispatch.sig.ident = args.dispatch;
-    dispatch
-        .attrs
-        .push(syn::parse_quote!(#[allow(non_snake_case)]));
-    dispatch.sig.asyncness = None;
-    dispatch.sig.inputs = dispatch.sig.inputs.into_iter().skip(1).collect();
-    for input in &mut dispatch.sig.inputs {
-        if let syn::FnArg::Typed(input) = input
-            && let Type::Reference(reference) = input.ty.as_mut()
-        {
-            reference.lifetime = Some(lifetime.clone());
-        }
-    }
-    dispatch.sig.generics = syn::parse_quote!(<#lifetime>);
-    dispatch.sig.generics.where_clause = helper.sig.generics.where_clause.clone();
-    dispatch.sig.output = syn::parse_quote!(-> ::std::pin::Pin<::std::boxed::Box<
-        dyn ::std::future::Future<Output = ()> + ::std::marker::Send + #lifetime
-    >>);
-    let body = dispatch.block;
-    dispatch.block = syn::parse_quote!({ ::std::boxed::Box::pin(async move #body) });
-    helper
-        .attrs
-        .retain(|attr| !attr.path().is_ident("deprecated"));
-    Ok(quote! { #helper #dispatch #creator })
 }

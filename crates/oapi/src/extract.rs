@@ -1,4 +1,7 @@
 //! Request extractors for the API operation.
+mod metadata;
+pub use metadata::*;
+
 mod parameter;
 pub use parameter::*;
 
@@ -16,14 +19,9 @@ where
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         E::register(components, operation, arg);
     }
-}
 
-impl<E> EndpointArgRegister for Option<Validated<E>>
-where
-    Option<E>: EndpointArgRegister,
-{
-    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
-        <Option<E> as EndpointArgRegister>::register(components, operation, arg);
+    fn register_optional(components: &mut Components, operation: &mut Operation, arg: &str) {
+        E::register_optional(components, operation, arg);
     }
 }
 

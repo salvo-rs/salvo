@@ -49,6 +49,37 @@ impl PartialEq for SkippedFlag {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingExtractionIssue {
+    pub(crate) field: String,
+    pub(crate) reason: String,
+    pub(crate) parameter_names: Vec<String>,
+    pub(crate) touches_body: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConditionalPathParam {
+    pub(crate) candidates: Vec<String>,
+    pub(crate) parameter: Parameter,
+    pub(crate) must_materialize: bool,
+}
+
+/// Nonserialized extraction diagnostics and conditional path parameters recorded during
+/// `EndpointArgRegister::register` and finalized against explicit `#[endpoint(...)]` overrides
+/// and the matched route template.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExtractionTracker {
+    pub(crate) issues: Vec<PendingExtractionIssue>,
+    pub(crate) conditional_path_params: Vec<ConditionalPathParam>,
+    pub(crate) explicit_parameters: std::collections::HashSet<String>,
+    pub(crate) explicit_request_body: bool,
+}
+impl PartialEq for ExtractionTracker {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 fn is_plain_any_of(any_of: &AnyOf) -> bool {
     any_of.schema_type.is_any_value()
         && any_of.title.is_none()
@@ -812,6 +843,9 @@ pub struct Operation {
     #[serde(skip)]
     pub(crate) oapi_skip: SkippedFlag,
 
+    #[serde(skip)]
+    pub(crate) extraction_tracker: ExtractionTracker,
+
     /// Additional external documentation for this operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocs>,
@@ -886,6 +920,123 @@ impl Operation {
     #[inline]
     pub(crate) const fn is_oapi_skipped(&self) -> bool {
         self.oapi_skip.0
+    }
+
+    #[doc(hidden)]
+    pub fn record_extraction_issue(
+        &mut self,
+        field: impl Into<String>,
+        reason: impl Into<String>,
+        parameter_names: Vec<String>,
+        touches_body: bool,
+    ) {
+        self.extraction_tracker.issues.push(PendingExtractionIssue {
+            field: field.into(),
+            reason: reason.into(),
+            parameter_names,
+            touches_body,
+        });
+    }
+
+    #[doc(hidden)]
+    pub fn record_conditional_path_parameter(
+        &mut self,
+        candidates: Vec<String>,
+        parameter: Parameter,
+        must_materialize: bool,
+    ) {
+        self.extraction_tracker
+            .conditional_path_params
+            .push(ConditionalPathParam {
+                candidates,
+                parameter,
+                must_materialize,
+            });
+    }
+
+    #[doc(hidden)]
+    pub fn mark_explicit_parameter(&mut self, name: impl Into<String>) {
+        self.extraction_tracker
+            .explicit_parameters
+            .insert(name.into());
+    }
+
+    #[doc(hidden)]
+    pub fn mark_explicit_parameters_from(&mut self, parameters: &Parameters) {
+        for entry in &parameters.0 {
+            if let RefOr::Type(param) = entry {
+                self.extraction_tracker
+                    .explicit_parameters
+                    .insert(param.name.clone());
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mark_explicit_request_body(&mut self) {
+        self.extraction_tracker.explicit_request_body = true;
+    }
+
+    pub(crate) fn materialize_conditional_path_params(
+        &mut self,
+        path_parameter_names: &[String],
+        existing_path_params: &[Parameter],
+    ) {
+        let pending = std::mem::take(&mut self.extraction_tracker.conditional_path_params);
+        for item in pending {
+            let matched = item
+                .candidates
+                .iter()
+                .find(|cand| path_parameter_names.contains(*cand))
+                .cloned();
+            let target_name = match matched {
+                Some(name) => Some(name),
+                None if item.must_materialize => item.candidates.into_iter().next(),
+                None => None,
+            };
+            let Some(target_name) = target_name else {
+                continue;
+            };
+            let already_in_op = self.parameters.0.iter().any(|entry| {
+                matches!(
+                    entry,
+                    RefOr::Type(p)
+                        if p.parameter_in == crate::ParameterIn::Path && p.name == target_name
+                )
+            });
+            let already_in_item = existing_path_params
+                .iter()
+                .any(|p| p.parameter_in == crate::ParameterIn::Path && p.name == target_name);
+            if !already_in_op && !already_in_item {
+                let mut param = item.parameter;
+                param.name = target_name;
+                param.parameter_in = crate::ParameterIn::Path;
+                param.required = crate::Required::True;
+                self.parameters.insert(param);
+            }
+        }
+    }
+
+    pub(crate) fn drain_unresolved_extraction_issues(&mut self) -> Vec<(String, String)> {
+        let explicit_params = &self.extraction_tracker.explicit_parameters;
+        let explicit_body = self.extraction_tracker.explicit_request_body;
+        std::mem::take(&mut self.extraction_tracker.issues)
+            .into_iter()
+            .filter_map(|issue| {
+                let has_target = !issue.parameter_names.is_empty() || issue.touches_body;
+                let params_resolved = issue.parameter_names.is_empty()
+                    || issue
+                        .parameter_names
+                        .iter()
+                        .any(|name| explicit_params.contains(name));
+                let body_resolved = !issue.touches_body || explicit_body;
+                if has_target && params_resolved && body_resolved {
+                    None
+                } else {
+                    Some((issue.field, issue.reason))
+                }
+            })
+            .collect()
     }
 
     /// Add or change tags of the [`Operation`].

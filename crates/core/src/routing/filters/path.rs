@@ -608,14 +608,12 @@ impl PathWisp for CombWisp {
         ) {
             // The cursor already points past the matched prefix.
             let name = format!("{wild_start}{wild_name}");
-            if !state.capture_tail(&name, |tail| matches_tail(wild_regex, tail)) {
-                return false;
-            }
+            let matched = state.capture_tail(&name, |tail| matches_tail(wild_regex, tail));
             #[cfg(feature = "matched-path")]
-            if state.record_matched_parts {
+            if matched && state.record_matched_parts {
                 push_named_part(&mut state.matched_parts, wild_name);
             }
-            true
+            matched
         } else {
             true
         }
