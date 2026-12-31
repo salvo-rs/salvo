@@ -147,13 +147,18 @@ pub struct Array {
     pub deprecated: Option<Deprecated>,
 
     /// Examples shown in UI of the value for richer documentation.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::openapi::map::serialize_vec_json_value",
+        default
+    )]
     pub examples: Vec<Value>,
 
     /// Default value which is provided when user has not provided the input in Swagger UI.
     #[serde(
         default,
         deserialize_with = "crate::openapi::deserialize_json_value",
+        serialize_with = "crate::openapi::map::serialize_opt_json_value",
         rename = "default",
         skip_serializing_if = "Option::is_none"
     )]
@@ -191,7 +196,11 @@ pub struct Array {
     pub content_media_type: Option<String>,
 
     /// Optional extensions `x-something`.
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 

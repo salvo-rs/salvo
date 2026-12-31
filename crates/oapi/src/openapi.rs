@@ -11,6 +11,7 @@ mod external_docs;
 mod header;
 pub mod info;
 mod link;
+pub(crate) mod map;
 pub mod operation;
 pub mod parameter;
 pub mod path;
@@ -41,6 +42,7 @@ pub use self::external_docs::ExternalDocs;
 pub use self::header::Header;
 pub use self::info::{Contact, Info, License};
 pub use self::link::Link;
+pub use self::map::{MapOrder, OutputOrder, PathMap, PropMap, with_output_order};
 pub use self::operation::{Operation, Operations};
 pub use self::parameter::{Parameter, ParameterIn, ParameterStyle, Parameters};
 pub use self::path::{PathItem, PathItemType, Paths};
@@ -86,30 +88,9 @@ pub enum RouterIssue {
 static PATH_PARAMETER_NAME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{([^}:]+)").expect("invalid regex"));
 
-/// The structure of the internal storage object paths.
-#[cfg(not(feature = "preserve-path-order"))]
-pub type PathMap<K, V> = std::collections::BTreeMap<K, V>;
-/// The structure of the internal storage object paths.
-#[cfg(feature = "preserve-path-order")]
-pub type PathMap<K, V> = indexmap::IndexMap<K, V>;
-
-/// The structure of the internal storage object properties.
-#[cfg(not(feature = "preserve-prop-order"))]
-pub type PropMap<K, V> = std::collections::BTreeMap<K, V>;
-/// The structure of the internal storage object properties.
-#[cfg(feature = "preserve-prop-order")]
-pub type PropMap<K, V> = indexmap::IndexMap<K, V>;
-
 #[inline]
 pub(crate) fn prop_map_remove<V>(map: &mut PropMap<String, V>, key: &str) -> Option<V> {
-    #[cfg(feature = "preserve-prop-order")]
-    {
-        map.shift_remove(key)
-    }
-    #[cfg(not(feature = "preserve-prop-order"))]
-    {
-        map.remove(key)
-    }
+    map.remove(key)
 }
 
 // A present JSON null is a value, distinct from an omitted annotation.
@@ -129,9 +110,12 @@ where
 ///
 /// See more details at <https://spec.openapis.org/oas/latest.html#openapi-object>.
 #[non_exhaustive]
-#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[derive(Deserialize, Default, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenApi {
+    #[serde(skip)]
+    output_order: self::map::DocOutputOrder,
+
     /// OpenAPI document version.
     pub openapi: OpenApiVersion,
 
@@ -214,6 +198,61 @@ pub struct OpenApi {
     /// Optional extensions "x-something".
     #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
     pub extensions: PropMap<String, serde_json::Value>,
+}
+
+impl Serialize for OpenApi {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OpenApiSer<'a> {
+            openapi: &'a OpenApiVersion,
+            #[serde(rename = "$self", skip_serializing_if = "str::is_empty")]
+            self_uri: &'a str,
+            info: &'a Info,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            servers: &'a BTreeSet<Server>,
+            paths: &'a Paths,
+            #[serde(skip_serializing_if = "PathMap::is_empty")]
+            webhooks: &'a PathMap<String, RefOr<PathItem>>,
+            #[serde(skip_serializing_if = "Components::is_empty")]
+            components: &'a Components,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            security: &'a BTreeSet<SecurityRequirement>,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            tags: &'a BTreeSet<Tag>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            external_docs: Option<&'a ExternalDocs>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            json_schema_dialect: &'a str,
+            #[serde(
+                skip_serializing_if = "PropMap::is_empty",
+                serialize_with = "self::map::serialize_json_map",
+                flatten
+            )]
+            extensions: &'a PropMap<String, serde_json::Value>,
+        }
+
+        self::map::with_document_output_order(self.output_order.0, || {
+            OpenApiSer {
+                openapi: &self.openapi,
+                self_uri: &self.self_uri,
+                info: &self.info,
+                servers: &self.servers,
+                paths: &self.paths,
+                webhooks: &self.webhooks,
+                components: &self.components,
+                security: &self.security,
+                tags: &self.tags,
+                external_docs: self.external_docs.as_ref(),
+                json_schema_dialect: &self.json_schema_dialect,
+                extensions: &self.extensions,
+            }
+            .serialize(serializer)
+        })
+    }
 }
 
 impl OpenApi {
@@ -314,35 +353,93 @@ impl OpenApi {
         self
     }
 
-    /// Converts this [`OpenApi`] to JSON String. This method essentially calls
-    /// [`serde_json::to_string`] method.
+    /// Configure the [`OutputOrder`] used when serializing this [`OpenApi`] document.
+    #[must_use]
+    pub const fn output_order(mut self, order: OutputOrder) -> Self {
+        self.output_order.0 = order;
+        self
+    }
+
+    /// Mutably update the [`OutputOrder`] used when serializing this [`OpenApi`] document.
+    pub fn set_output_order(&mut self, order: OutputOrder) {
+        self.output_order.0 = order;
+    }
+
+    /// Return the [`OutputOrder`] currently configured on this [`OpenApi`] document.
+    #[must_use]
+    pub const fn get_output_order(&self) -> OutputOrder {
+        self.output_order.0
+    }
+
+    /// Configure [`MapOrder`] for [`PathMap`]s (`paths` and `webhooks`) when serializing this
+    /// [`OpenApi`] document.
+    #[must_use]
+    pub const fn path_order(mut self, order: MapOrder) -> Self {
+        self.output_order.0.path_order = order;
+        self
+    }
+
+    /// Mutably update [`MapOrder`] for [`PathMap`]s (`paths` and `webhooks`).
+    pub fn set_path_order(&mut self, order: MapOrder) {
+        self.output_order.0.path_order = order;
+    }
+
+    /// Configure [`MapOrder`] for [`PropMap`]s and nested JSON object values when serializing
+    /// this [`OpenApi`] document.
+    #[must_use]
+    pub const fn prop_order(mut self, order: MapOrder) -> Self {
+        self.output_order.0.prop_order = order;
+        self
+    }
+
+    /// Mutably update [`MapOrder`] for [`PropMap`]s and nested JSON object values.
+    pub fn set_prop_order(&mut self, order: MapOrder) {
+        self.output_order.0.prop_order = order;
+    }
+
+    /// Converts this [`OpenApi`] to JSON String using its configured [`OutputOrder`].
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    /// Converts this [`OpenApi`] to pretty JSON String. This method essentially calls
-    /// [`serde_json::to_string_pretty`] method.
+    /// Converts this [`OpenApi`] to JSON String using an explicit [`OutputOrder`].
+    pub fn to_json_with(&self, order: OutputOrder) -> Result<String, serde_json::Error> {
+        with_output_order(order, || serde_json::to_string(self))
+    }
+
+    /// Converts this [`OpenApi`] to pretty JSON String using its configured [`OutputOrder`].
     pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
 
+    /// Converts this [`OpenApi`] to pretty JSON String using an explicit [`OutputOrder`].
+    pub fn to_pretty_json_with(&self, order: OutputOrder) -> Result<String, serde_json::Error> {
+        with_output_order(order, || serde_json::to_string_pretty(self))
+    }
+
     cfg_feature! {
         #![feature ="yaml"]
-        /// Converts this [`OpenApi`] to YAML String. This method essentially calls [`serde_norway::to_string`] method.
+        /// Converts this [`OpenApi`] to YAML String using its configured [`OutputOrder`].
         pub fn to_yaml(&self) -> Result<String, serde_norway::Error> {
             serde_norway::to_string(self)
+        }
+
+        /// Converts this [`OpenApi`] to YAML String using an explicit [`OutputOrder`].
+        pub fn to_yaml_with(&self, order: OutputOrder) -> Result<String, serde_norway::Error> {
+            with_output_order(order, || serde_norway::to_string(self))
         }
     }
 
     /// Merge `other` [`OpenApi`] consuming it and resuming its content.
     ///
     /// Merge function will take all `self` nonexistent _`servers`, `paths`, `webhooks`,
-    /// `schemas`, `responses`, `security_schemes`, `security_requirements` and `tags`_ from
-    /// _`other`_ [`OpenApi`].
+    /// `schemas`, `responses`, `security_schemes`, `security_requirements`, `tags` and
+    /// `extensions`_ from _`other`_ [`OpenApi`].
     ///
     /// This function performs a shallow comparison for `paths`, `webhooks`, `schemas`,
     /// `responses` and `security schemes` which means that only _`name`_ and _`path`_ is used
-    /// for comparison. When a match occurs the existing item will be overwritten.
+    /// for comparison. When a match occurs the existing item will be overwritten (extensions keep
+    /// the existing value on collision).
     ///
     /// For _`servers`_, _`tags`_ and _`security_requirements`_ the whole item will be used for
     /// comparison.
@@ -356,6 +453,7 @@ impl OpenApi {
         if !renames.is_empty() {
             self::components::rewrite_paths_schema_refs(&mut other.paths, &renames);
             self::components::rewrite_webhooks_schema_refs(&mut other.webhooks, &renames);
+            self::components::rewrite_extensions_schema_refs(&mut other.extensions, &renames);
         }
         self.paths.append(&mut other.paths);
         for (name, item) in std::mem::take(&mut other.webhooks) {
@@ -363,6 +461,9 @@ impl OpenApi {
         }
         self.security.append(&mut other.security);
         self.tags.append(&mut other.tags);
+        for (name, value) in std::mem::take(&mut other.extensions) {
+            self.extensions.entry(name).or_insert(value);
+        }
         self.deduplicate_auto_operation_ids();
         self
     }

@@ -39,13 +39,18 @@ pub struct OneOf {
     #[serde(
         default,
         deserialize_with = "crate::openapi::deserialize_json_value",
+        serialize_with = "crate::openapi::map::serialize_opt_json_value",
         rename = "default",
         skip_serializing_if = "Option::is_none"
     )]
     pub default_value: Option<Value>,
 
     /// Examples shown in UI of the value for richer documentation.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::openapi::map::serialize_vec_json_value",
+        default
+    )]
     pub examples: Vec<Value>,
 
     /// Optional discriminator field can be used to aid deserialization, serialization and
@@ -54,7 +59,11 @@ pub struct OneOf {
     pub discriminator: Option<Discriminator>,
 
     /// Optional extensions `x-something`.
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 

@@ -46,13 +46,19 @@ pub struct Object {
     #[serde(
         default,
         deserialize_with = "crate::openapi::deserialize_json_value",
+        serialize_with = "crate::openapi::map::serialize_opt_json_value",
         rename = "default",
         skip_serializing_if = "Option::is_none"
     )]
     pub default_value: Option<Value>,
 
     /// Enum variants of fields that can be represented as `unit` type `enums`
-    #[serde(default, rename = "enum", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "enum",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::openapi::map::serialize_opt_vec_json_value"
+    )]
     pub enum_values: Option<Vec<Value>>,
 
     /// Vector of required field names.
@@ -61,11 +67,8 @@ pub struct Object {
 
     /// Map of fields with their [`Schema`] types.
     ///
-    /// With **preserve-order** feature flag [`indexmap::IndexMap`] will be used as
-    /// properties map backing implementation to retain property order of [`ToSchema`][to_schema].
-    /// By default [`PropMap`] will be used.
-    ///
-    /// [to_schema]: crate::ToSchema
+    /// [`PropMap`] preserves insertion order in memory while allowing sorted or insertion-order
+    /// output via [`OutputOrder`](crate::OutputOrder).
     #[serde(default, skip_serializing_if = "PropMap::is_empty")]
     pub properties: PropMap<String, RefOr<Schema>>,
 
@@ -83,7 +86,11 @@ pub struct Object {
     pub deprecated: Option<Deprecated>,
 
     /// Examples shown in UI of the value for richer documentation.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::openapi::map::serialize_vec_json_value",
+        default
+    )]
     pub examples: Vec<Value>,
 
     /// Write only property will be only sent in _write_ requests like _POST, PUT_.
@@ -150,7 +157,12 @@ pub struct Object {
     pub min_properties: Option<usize>,
 
     /// Optional extensions `x-something`.
-    #[serde(default, skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        default,
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 
     /// The `content_encoding` keyword specifies the encoding used to store the contents, as
@@ -255,6 +267,13 @@ impl Object {
     pub fn required(mut self, required_field: impl Into<String>) -> Self {
         self.required.insert(required_field.into());
         self
+    }
+
+    /// Remove a property by `name` from [`Object::properties`] and [`Object::required`],
+    /// preserving the relative order of remaining properties and required entries.
+    pub fn remove_property(&mut self, name: &str) -> Option<RefOr<Schema>> {
+        self.required.shift_remove(name);
+        self.properties.remove(name)
     }
 
     /// Add or change the name of the [`Object`].

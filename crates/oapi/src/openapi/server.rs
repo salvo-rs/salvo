@@ -171,7 +171,11 @@ pub struct Server {
     pub variables: ServerVariables,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
@@ -357,7 +361,11 @@ pub struct ServerVariable {
     enum_values: BTreeSet<String>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 

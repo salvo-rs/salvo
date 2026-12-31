@@ -50,6 +50,7 @@ pub struct Header {
     #[serde(
         default,
         deserialize_with = "crate::openapi::deserialize_json_value",
+        serialize_with = "crate::openapi::map::serialize_opt_json_value",
         skip_serializing_if = "Option::is_none"
     )]
     pub example: Option<Value>,
@@ -65,7 +66,11 @@ pub struct Header {
     pub content: PropMap<String, Content>,
 
     /// Optional extensions "x-something"
-    #[serde(skip_serializing_if = "PropMap::is_empty", flatten)]
+    #[serde(
+        skip_serializing_if = "PropMap::is_empty",
+        serialize_with = "crate::openapi::map::serialize_json_map",
+        flatten
+    )]
     pub extensions: PropMap<String, serde_json::Value>,
 }
 
