@@ -36,11 +36,17 @@ use crate::http::ParseError;
 use crate::http::header::{CONTENT_TYPE, HeaderMap};
 use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 
-/// Limits on the number of multipart parts and files parsed by [`Request::form_data`].
+const DEFAULT_MAX_PART_HEADERS: usize = 32;
+
+/// Limits on the number of multipart parts, files, and per-part headers parsed by
+/// [`Request::form_data`].
 ///
-/// Defaults to 128 parts in total, including unnamed parts, and 32 file parts.
-/// A zero limit rejects every part of that kind. These counts supplement the
-/// request's byte limit; URL-encoded forms are governed by the byte limit only.
+/// Defaults to 128 parts in total (including unnamed parts), 32 file parts, and
+/// 32 raw header lines per part. Setting `max_parts` or `max_files` to zero rejects
+/// every part of that kind; setting `max_part_headers` to zero rejects any part
+/// carrying one or more header lines (allowing headerless anonymous parts only).
+/// These counts supplement the request's byte limit; URL-encoded forms are governed
+/// by the byte limit only.
 ///
 /// This type also implements [`Handler`]. Install it before the first form read
 /// to customize a route, or use [`Request::set_form_limits`] inside a handler.
@@ -51,7 +57,12 @@ use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 /// use salvo_core::Router;
 /// use salvo_core::http::form::FormLimits;
 ///
-/// let uploads = Router::with_path("uploads").hoop(FormLimits::new().max_parts(256).max_files(64));
+/// let uploads = Router::with_path("uploads").hoop(
+///     FormLimits::new()
+///         .max_parts(256)
+///         .max_files(64)
+///         .max_part_headers(16),
+/// );
 /// # let _ = uploads;
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +72,8 @@ pub struct FormLimits {
     pub max_parts: usize,
     /// Maximum number of multipart parts with a filename, including empty files.
     pub max_files: usize,
+    /// Maximum number of raw HTTP header lines permitted on any individual multipart part.
+    pub max_part_headers: usize,
 }
 
 impl Default for FormLimits {
@@ -70,12 +83,13 @@ impl Default for FormLimits {
 }
 
 impl FormLimits {
-    /// Creates the default limits: 128 parts and 32 files.
+    /// Creates the default limits: 128 parts, 32 files, and 32 headers per part.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             max_parts: 128,
             max_files: 32,
+            max_part_headers: DEFAULT_MAX_PART_HEADERS,
         }
     }
 
@@ -90,6 +104,19 @@ impl FormLimits {
     #[must_use]
     pub const fn max_files(mut self, max_files: usize) -> Self {
         self.max_files = max_files;
+        self
+    }
+
+    /// Sets the maximum number of raw HTTP header lines permitted on any individual
+    /// multipart part, counting duplicate header names separately and including
+    /// unnamed parts.
+    ///
+    /// Passing `usize::MAX` removes the configured per-part header bound (subject to
+    /// header byte limits and `HeaderMap` capacity), while `0` rejects any part
+    /// carrying one or more header lines (allowing headerless anonymous parts only).
+    #[must_use]
+    pub const fn max_part_headers(mut self, max_part_headers: usize) -> Self {
+        self.max_part_headers = max_part_headers;
         self
     }
 }
@@ -115,6 +142,7 @@ pub struct FormData {
     pub(crate) input_bytes: usize,
     pub(crate) parts: usize,
     pub(crate) file_parts: usize,
+    pub(crate) max_part_headers: usize,
     /// Name-value pairs for plain text fields. Technically, these are form data parts with no
     /// filename specified in the part's `Content-Disposition`.
     pub fields: MultiMap<String, String>,
@@ -140,6 +168,7 @@ impl FormData {
             input_bytes: 0,
             parts: 0,
             file_parts: 0,
+            max_part_headers: 0,
             fields: MultiMap::new(),
             #[cfg(feature = "multipart")]
             files: MultiMap::new(),
@@ -197,6 +226,11 @@ impl FormData {
         } else {
             constraints.max_fields(limits.max_parts)
         };
+        let constraints = if limits.max_part_headers == usize::MAX {
+            constraints.unlimited_headers()
+        } else {
+            constraints.max_headers(limits.max_part_headers)
+        };
         let body = body.map_ok(|chunk| {
             let bytes: Bytes = chunk.into();
             form_data.input_bytes = form_data.input_bytes.saturating_add(bytes.len());
@@ -205,6 +239,11 @@ impl FormData {
         let mut multipart = Multipart::with_constraints(body, boundary, constraints)
             .map_err(|_| ParseError::InvalidContentType)?;
         while let Some(mut field) = multipart.next_field().await? {
+            let part_headers = field.raw_header_count();
+            if part_headers > limits.max_part_headers {
+                return Err(ParseError::PayloadTooLarge);
+            }
+            form_data.max_part_headers = form_data.max_part_headers.max(part_headers);
             form_data.parts += 1;
             if field.file_name().is_some() {
                 if form_data.file_parts >= limits.max_files {
@@ -882,8 +921,313 @@ mod tests {
             .add_header("content-type", "application/x-www-form-urlencoded", true)
             .body("a=1&b=2")
             .build();
-        req.set_form_limits(FormLimits::new().max_parts(0).max_files(0));
+        req.set_form_limits(
+            FormLimits::new()
+                .max_parts(0)
+                .max_files(0)
+                .max_part_headers(0),
+        );
         assert_eq!(req.form_data().await.unwrap().fields.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn default_max_part_headers_matches_multra_default() {
+        assert_eq!(FormLimits::new().max_part_headers, DEFAULT_MAX_PART_HEADERS);
+
+        let build_body = |header_count: usize| {
+            let mut part = String::from("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n");
+            for idx in 1..header_count {
+                part.push_str(&format!("X-Extra-{idx}: value\r\n"));
+            }
+            part.push_str("\r\nok\r\n--b--\r\n");
+            part
+        };
+
+        let ok_stream = futures_util::stream::once(async move {
+            Ok::<_, std::convert::Infallible>(Bytes::from(build_body(DEFAULT_MAX_PART_HEADERS)))
+        });
+        let mut ok_mp = Multipart::with_constraints(ok_stream, "b", Constraints::new()).unwrap();
+        let field = ok_mp.next_field().await.unwrap().unwrap();
+        assert_eq!(field.raw_header_count(), DEFAULT_MAX_PART_HEADERS);
+        assert_eq!(field.text().await.unwrap(), "ok");
+        assert!(ok_mp.next_field().await.unwrap().is_none());
+
+        let err_stream = futures_util::stream::once(async move {
+            Ok::<_, std::convert::Infallible>(Bytes::from(build_body(DEFAULT_MAX_PART_HEADERS + 1)))
+        });
+        let mut err_mp = Multipart::with_constraints(err_stream, "b", Constraints::new()).unwrap();
+        assert_eq!(
+            err_mp.next_field().await.unwrap_err(),
+            multra::Error::HeaderCountExceeded {
+                limit: DEFAULT_MAX_PART_HEADERS,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_part_header_limits_cover_exact_exceed_duplicates_anonymous_and_zero() {
+        use crate::http::StatusCode;
+        use crate::test::TestClient;
+
+        #[crate::handler]
+        async fn parse(req: &mut Request) -> Result<&'static str, ParseError> {
+            req.form_data().await?;
+            Ok("ok")
+        }
+
+        // 1. Exact limit vs exceed by one (HTTP 200 vs 413).
+        let service = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(3))
+                .post(parse),
+        );
+        let exact_body = concat!(
+            "--b\r\n",
+            "Content-Disposition: form-data; name=\"f\"\r\n",
+            "X-One: 1\r\n",
+            "X-Two: 2\r\n",
+            "\r\nvalue\r\n",
+            "--b--\r\n",
+        );
+        let exceed_body = concat!(
+            "--b\r\n",
+            "Content-Disposition: form-data; name=\"f\"\r\n",
+            "X-One: 1\r\n",
+            "X-Two: 2\r\n",
+            "X-Three: 3\r\n",
+            "\r\nvalue\r\n",
+            "--b--\r\n",
+        );
+        let res = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(exact_body)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+
+        let res = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(exceed_body)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::PAYLOAD_TOO_LARGE));
+
+        // 2. Duplicate header names count each raw header line separately (4 raw lines, 2 keys).
+        let dup_body = concat!(
+            "--b\r\n",
+            "Content-Disposition: form-data; name=\"f\"\r\n",
+            "X-Tag: a\r\n",
+            "X-Tag: b\r\n",
+            "X-Tag: c\r\n",
+            "\r\nval\r\n",
+            "--b--\r\n",
+        );
+        let dup_service_ok = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(4))
+                .post(parse),
+        );
+        let dup_service_reject = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(3))
+                .post(parse),
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(dup_body)
+                .send(&dup_service_ok)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(dup_body)
+                .send(&dup_service_reject)
+                .await
+                .status_code,
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+
+        // 3. Anonymous (unnamed) parts are enforced during initial parse and recorded in FormData.
+        let anon_body = concat!(
+            "--b\r\n",
+            "Content-Disposition: form-data\r\n",
+            "X-Anon-1: 1\r\n",
+            "X-Anon-2: 2\r\n",
+            "\r\nanon\r\n",
+            "--b\r\n",
+            "Content-Disposition: form-data; name=\"named\"\r\n",
+            "\r\nkept\r\n",
+            "--b--\r\n",
+        );
+        let anon_reject_service = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(2))
+                .post(parse),
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(anon_body)
+                .send(&anon_reject_service)
+                .await
+                .status_code,
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+
+        let mut req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(anon_body)
+            .build();
+        req.set_form_limits(FormLimits::new().max_part_headers(5));
+        let form = req.form_data().await.unwrap();
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.max_part_headers, 3);
+        req.set_form_limits(FormLimits::new().max_part_headers(2));
+        assert!(matches!(
+            req.form_data().await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        // 4. Zero limit accepts headerless anonymous parts and rejects 1-header parts with 413;
+        //    usize::MAX removes the configured header count bound (> 32 headers allowed).
+        let zero_service = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(0))
+                .post(parse),
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body("--b\r\n\r\nheaderless\r\n--b--\r\n")
+                .send(&zero_service)
+                .await
+                .status_code,
+            Some(StatusCode::OK)
+        );
+        assert_eq!(
+            TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n")
+                .send(&zero_service)
+                .await
+                .status_code,
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+
+        let mut many_headers_body =
+            String::from("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n");
+        for idx in 0..40 {
+            many_headers_body.push_str(&format!("X-Custom-{idx}: {idx}\r\n"));
+        }
+        many_headers_body.push_str("\r\nhello\r\n--b--\r\n");
+
+        let mut default_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(many_headers_body.clone())
+            .build();
+        assert!(matches!(
+            default_req.form_data().await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        let mut unlimited_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(many_headers_body)
+            .build();
+        unlimited_req.set_form_limits(FormLimits::new().max_part_headers(usize::MAX));
+        let form = unlimited_req.form_data().await.unwrap();
+        assert_eq!(form.max_part_headers, 41);
+        assert_eq!(form.fields.get("f").map(String::as_str), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn multipart_malformed_part_headers_return_400_not_413() {
+        use crate::http::StatusCode;
+        use crate::test::TestClient;
+
+        #[crate::handler]
+        async fn parse(req: &mut Request) -> Result<&'static str, ParseError> {
+            req.form_data().await?;
+            Ok("ok")
+        }
+
+        let service = crate::Service::new(
+            crate::Router::new()
+                .hoop(FormLimits::new().max_part_headers(8))
+                .post(parse),
+        );
+
+        for malformed_body in [
+            "--b\r\nBad Header Name: val\r\n\r\nbody\r\n--b--\r\n",
+            "--b\r\nNotAHeaderLine\r\n\r\nbody\r\n--b--\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\nbody\r\n--b--\r\n",
+        ] {
+            let mut req = TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(malformed_body)
+                .build();
+            req.set_form_limits(FormLimits::new().max_part_headers(8));
+            let err = req.form_data().await.unwrap_err();
+            assert!(
+                !matches!(err, ParseError::PayloadTooLarge),
+                "malformed header must not report PayloadTooLarge: {err:?}"
+            );
+
+            let res = TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(malformed_body)
+                .send(&service)
+                .await;
+            assert_eq!(
+                res.status_code,
+                Some(StatusCode::BAD_REQUEST),
+                "malformed body should map to 400: {malformed_body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_part_header_overflow_cleans_up_earlier_uploaded_temp_files() {
+        use std::sync::atomic::AtomicUsize;
+
+        use http_body_util::BodyExt;
+
+        for second_part in [
+            "--b\r\nContent-Disposition: form-data; name=\"second\"; filename=\"b.bin\"\r\nX-1: 1\r\nX-2: 2\r\n\r\nsecond\r\n--b--\r\n",
+            "--b\r\nContent-Disposition: form-data\r\nX-1: 1\r\nX-2: 2\r\n\r\nanon\r\n--b--\r\n",
+        ] {
+            let root = Builder::new().tempdir().unwrap();
+            let root_path = root.path().to_owned();
+            let created = Arc::new(AtomicUsize::new(0));
+            let count = created.clone();
+
+            let body = format!(
+                "--b\r\nContent-Disposition: form-data; name=\"first\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nfirst-file-bytes\r\n{second_part}"
+            );
+            let mut req = crate::test::TestClient::post("http://localhost/")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(body)
+                .build();
+            let headers = req.headers().clone();
+            let result = FormData::read_with_directory(
+                &headers,
+                req.take_body().into_data_stream(),
+                FormLimits::new().max_part_headers(2),
+                move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Builder::new().tempdir_in(&root_path)
+                },
+            )
+            .await;
+
+            assert!(matches!(result, Err(ParseError::PayloadTooLarge)));
+            assert_eq!(created.load(Ordering::Relaxed), 1);
+            wait_until(|| std::fs::read_dir(root.path()).unwrap().next().is_none()).await;
+        }
     }
 
     #[tokio::test]

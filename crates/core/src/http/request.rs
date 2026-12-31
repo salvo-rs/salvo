@@ -1223,16 +1223,16 @@ impl Request {
         self.secure_max_size.unwrap_or_else(global_secure_max_size)
     }
 
-    /// Sets multipart part and file count limits for every form access.
+    /// Sets multipart part, file, and per-part header count limits for every form access.
     ///
-    /// Defaults to 128 total parts and 32 file parts. Set limits before parsing
-    /// to also bound resource consumption during the initial read.
+    /// Defaults to 128 total parts, 32 file parts, and 32 raw header lines per part.
+    /// Set limits before parsing to also bound resource consumption during the initial read.
     /// Use [`FormLimits`] as middleware to configure a route subtree.
     pub fn set_form_limits(&mut self, limits: FormLimits) {
         self.form_limits = limits;
     }
 
-    /// Returns the multipart part and file count limits for this request.
+    /// Returns the multipart part, file, and per-part header count limits for this request.
     pub fn form_limits(&self) -> FormLimits {
         self.form_limits
     }
@@ -1889,9 +1889,10 @@ impl Request {
     ///
     /// For multipart form data, file uploads are written to temporary files but the
     /// overall request size is still subject to the secure max size limit.
-    /// Multipart forms also allow at most 128 parts and 32 files by default;
-    /// configure these counts with [`Request::set_form_limits`] or [`FormLimits`].
-    /// Exceeding either count returns [`ParseError::PayloadTooLarge`] (HTTP 413).
+    /// Multipart forms also allow at most 128 parts, 32 files, and 32 raw headers
+    /// per part by default; configure these counts with [`Request::set_form_limits`]
+    /// or [`FormLimits`]. Exceeding any configured count returns
+    /// [`ParseError::PayloadTooLarge`] (HTTP 413).
     ///
     /// # Examples
     ///
@@ -1937,6 +1938,7 @@ impl Request {
             if form.input_bytes > max_size
                 || form.parts > limits.max_parts
                 || form.file_parts > limits.max_files
+                || form.max_part_headers > limits.max_part_headers
             {
                 return Err(ParseError::PayloadTooLarge);
             }
@@ -2814,6 +2816,7 @@ Hello World\r\n\
             for limits in [
                 FormLimits::new().max_parts(1),
                 FormLimits::new().max_files(0),
+                FormLimits::new().max_part_headers(0),
             ] {
                 req.set_form_limits(limits);
                 assert!(matches!(
@@ -2821,7 +2824,12 @@ Hello World\r\n\
                     Err(ParseError::PayloadTooLarge)
                 ));
             }
-            req.set_form_limits(FormLimits::new().max_parts(2).max_files(1));
+            req.set_form_limits(
+                FormLimits::new()
+                    .max_parts(2)
+                    .max_files(1)
+                    .max_part_headers(1),
+            );
             assert!(req.form_data().await.is_ok());
             req.limit_body(1);
             assert!(matches!(
@@ -2829,6 +2837,99 @@ Hello World\r\n\
                 Err(ParseError::PayloadTooLarge)
             ));
         }
+    }
+
+    #[cfg(feature = "multipart")]
+    #[tokio::test]
+    async fn cached_multipart_forms_enforce_tightened_part_header_limits() {
+        use crate::http::StatusCode;
+        use crate::{Router, Service, handler};
+
+        // Includes duplicate header names on a named part (4 raw lines) and 3 raw lines on an
+        // anonymous part so cached re-validation exercises both duplicate and unnamed counts.
+        let body = concat!(
+            "--b\r\n",
+            "Content-Disposition: form-data\r\n",
+            "X-Anon-A: 1\r\n",
+            "X-Anon-B: 2\r\n",
+            "\r\nanon\r\n",
+            "--b\r\n",
+            "Content-Disposition: form-data; name=\"item\"\r\n",
+            "X-Tag: one\r\n",
+            "X-Tag: two\r\n",
+            "X-Tag: three\r\n",
+            "\r\nvalue\r\n",
+            "--b--\r\n",
+        );
+
+        for keep_payload in [false, true] {
+            let mut req = TestClient::post("http://localhost/form")
+                .add_header("content-type", "multipart/form-data; boundary=b", true)
+                .body(body)
+                .build();
+            if keep_payload {
+                req.payload().await.unwrap();
+            }
+            let form = req.form_data().await.unwrap();
+            assert_eq!(form.max_part_headers, 4);
+            assert_eq!(form.fields.get("item").map(String::as_str), Some("value"));
+
+            // Tightening below 4 rejects the cached form; relaxing back to 4 restores access.
+            req.set_form_limits(FormLimits::new().max_part_headers(3));
+            assert!(matches!(
+                req.form_data().await,
+                Err(ParseError::PayloadTooLarge)
+            ));
+            assert!(matches!(
+                req.try_form::<String>("item").await,
+                Err(ParseError::PayloadTooLarge)
+            ));
+
+            req.set_form_limits(FormLimits::new().max_part_headers(4));
+            assert_eq!(req.try_form::<String>("item").await.unwrap(), "value");
+        }
+
+        // End-to-end Service test: upstream hoop caches FormData under default limits (32),
+        // downstream route hoop tightens max_part_headers(3) -> handler receives HTTP 413.
+        #[handler]
+        async fn pre_parse(req: &mut Request) -> Result<(), ParseError> {
+            req.form_data().await?;
+            Ok(())
+        }
+
+        #[handler]
+        async fn read_field(req: &mut Request) -> Result<String, ParseError> {
+            req.try_form::<String>("item").await
+        }
+
+        let service = Service::new(
+            Router::new()
+                .hoop(pre_parse)
+                .push(
+                    Router::with_path("strict")
+                        .hoop(FormLimits::new().max_part_headers(3))
+                        .post(read_field),
+                )
+                .push(
+                    Router::with_path("exact")
+                        .hoop(FormLimits::new().max_part_headers(4))
+                        .post(read_field),
+                ),
+        );
+
+        let strict_res = TestClient::post("http://localhost/strict")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(body)
+            .send(&service)
+            .await;
+        assert_eq!(strict_res.status_code, Some(StatusCode::PAYLOAD_TOO_LARGE));
+
+        let exact_res = TestClient::post("http://localhost/exact")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(body)
+            .send(&service)
+            .await;
+        assert_eq!(exact_res.status_code, Some(StatusCode::OK));
     }
 
     #[tokio::test]

@@ -178,11 +178,27 @@ mod tests {
             multra::Error::HeadersSizeExceeded { limit: 1 },
             multra::Error::BoundaryPaddingSizeExceeded { limit: 1 },
             multra::Error::FieldCountExceeded { limit: 1 },
+            multra::Error::HeaderCountExceeded { limit: 1 },
         ] {
             assert!(matches!(
                 ParseError::from(error),
                 ParseError::PayloadTooLarge
             ));
+        }
+
+        for syntax_error in [
+            multra::Error::IncompleteHeaders,
+            multra::Error::MalformedDelimiter,
+            multra::Error::DuplicatePartHeader {
+                name: http::header::CONTENT_DISPOSITION,
+            },
+        ] {
+            let parse_error = ParseError::from(syntax_error);
+            assert!(matches!(parse_error, ParseError::Multer(_)));
+            assert_eq!(
+                parse_error.into_status_error().code,
+                crate::http::StatusCode::BAD_REQUEST
+            );
         }
     }
 
