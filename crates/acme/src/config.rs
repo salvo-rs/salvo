@@ -22,6 +22,7 @@ pub struct AcmeConfig {
     pub(crate) contacts: Vec<String>,
     pub(crate) challenge_type: ChallengeType,
     pub(crate) cache_path: Option<PathBuf>,
+    pub(crate) cache_capacity: usize,
     pub(crate) keys_for_http01: Option<Arc<RwLock<HashMap<String, String>>>>,
     pub(crate) http01_distributed: Arc<std::sync::RwLock<DistributedHttp01>>,
     pub(crate) renewal_window_ratio: f64,
@@ -56,6 +57,7 @@ impl Debug for AcmeConfig {
             .field("contacts", &self.contacts)
             .field("challenge_type", &self.challenge_type)
             .field("cache_path", &self.cache_path)
+            .field("cache_capacity", &self.cache_capacity)
             .field("key_type", &self.key_type)
             .finish()
     }
@@ -72,6 +74,8 @@ impl Debug for AcmeConfig {
 /// - **Key type selection** via [`key_type`](AcmeConfigBuilder::key_type).
 /// - **OCSP stapling** via [`ocsp`](AcmeConfigBuilder::ocsp).
 /// - **Custom storage** via [`storage`](AcmeConfigBuilder::storage).
+/// - **Bounded in-memory certificate cache** via
+///   [`cache_capacity`](AcmeConfigBuilder::cache_capacity).
 /// - **ZeroSSL** via [`zerossl_api_key`](AcmeConfigBuilder::zerossl_api_key).
 pub use AcmeConfig as AcmeConfigBuilder;
 
@@ -86,6 +90,7 @@ impl AcmeConfigBuilder {
             contacts: Default::default(),
             challenge_type: ChallengeType::TlsAlpn01,
             cache_path: None,
+            cache_capacity: 0,
             keys_for_http01: None,
             http01_distributed: Default::default(),
             renewal_window_ratio: certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
@@ -227,6 +232,47 @@ impl AcmeConfigBuilder {
         };
         next.sync_http01_distributed();
         next
+    }
+
+    /// Sets the maximum number of certificates retained in the in-memory
+    /// [`CertCache`](crate::CertCache).
+    ///
+    /// Defaults to `0`, which means unlimited in-memory capacity (no capacity-based eviction).
+    /// Passing `0` explicitly also disables eviction limits.
+    ///
+    /// # Evictable Scope
+    ///
+    /// Capacity enforcement applies only to the in-memory `CertCache`. Persisted certificates,
+    /// private keys, and metadata in [`Storage`] (such as [`certon::FileStorage`] configured via
+    /// [`cache_path`](Self::cache_path)) are **never** deleted when an entry is evicted from
+    /// memory, and remain available to reload from storage on subsequent demand without requesting
+    /// a new certificate from the ACME CA.
+    ///
+    /// When `capacity > 0` and the cache reaches capacity, `certon` evicts a **managed**
+    /// certificate (`managed = true`) using Clock (second-chance) eviction, evicting On-Demand TLS
+    /// certificates (obtained at handshake time via [`on_demand`](Self::on_demand)) before
+    /// pre-configured statically managed ACME certificates (configured via
+    /// [`domains`](Self::domains) / [`add_domain`](Self::add_domain)). If no On-Demand entry is
+    /// available to evict, an unreferenced statically managed certificate may be evicted so
+    /// managed memory remains bounded.
+    ///
+    /// # When Cached Entries May Exceed `capacity`
+    ///
+    /// Unmanaged static certificates (`managed = false`, such as certificates manually imported
+    /// into [`CertCache`](crate::CertCache)) are **protected** from eviction and are never removed
+    /// by capacity enforcement. Consequently:
+    ///
+    /// - If the number of protected unmanaged certificates exceeds `capacity`, all of them remain
+    ///   resident and the total cached count exceeds `capacity`.
+    /// - If all currently cached entries at or above `capacity` are protected unmanaged
+    ///   certificates, a subsequent managed or On-Demand admission can still add **one** evictable
+    ///   managed entry (bringing the total to `unmanaged_count + 1`), while further managed
+    ///   admissions evict from the managed pool without disturbing protected entries.
+    #[inline]
+    #[must_use]
+    pub fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
+        self
     }
 
     /// Set the remaining lifetime fraction for ordinary renewal (default one third).
@@ -397,6 +443,7 @@ mod tests {
         assert!(builder.contacts.is_empty());
         assert_eq!(builder.challenge_type, ChallengeType::TlsAlpn01);
         assert!(builder.cache_path.is_none());
+        assert_eq!(builder.cache_capacity, 0);
         assert!(builder.keys_for_http01.is_none());
         assert_eq!(
             builder.renewal_window_ratio,
@@ -493,6 +540,23 @@ mod tests {
         let debug_str = format!("{config:?}");
         assert!(debug_str.contains("AcmeConfig"));
         assert!(debug_str.contains("directory_name"));
+        assert!(debug_str.contains("cache_capacity"));
+    }
+
+    #[test]
+    fn test_acme_config_builder_cache_capacity_and_explicit_zero() {
+        let bounded = AcmeConfig::builder()
+            .cache_capacity(128)
+            .directory("custom", "https://ca.example.com/directory")
+            .http01_challenge()
+            .cache_path("test_cache_path")
+            .add_domain("example.com")
+            .build()
+            .unwrap();
+        assert_eq!(bounded.cache_capacity, 128);
+
+        let unlimited = bounded.cache_capacity(0).tls_alpn01_challenge();
+        assert_eq!(unlimited.cache_capacity, 0);
     }
     #[test]
     fn invalid_renewal_window_is_rejected_before_binding() {

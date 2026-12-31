@@ -45,6 +45,14 @@ This is an official crate, so you can enable it in `Cargo.toml` like this:
 salvo = { version = "*", features = ["acme"] }
 ```
 
+## In-Memory Certificate Cache Capacity
+
+`AcmeConfig::cache_capacity` and `AcmeListenerBuilder::cache_capacity` configure the maximum number of certificates retained in `certon`'s in-memory `CertCache`:
+
+- **Default & `0` (unlimited)**: Defaults to `0` (unlimited capacity, no capacity-based eviction). Passing `0` explicitly also disables eviction limits.
+- **Evictable scope**: Eviction applies exclusively to **managed** certificates (`managed = true`) in the in-memory `CertCache`. When `capacity > 0` and the cache is full, `certon` uses Clock (second-chance) eviction, evicting On-Demand TLS certificates (issued at handshake time via `OnDemandConfig`) before pre-configured statically managed ACME domains (`domains` / `add_domain`), and falling back to unreferenced statically managed entries only when no On-Demand entry is available. Persisted certificates and private keys in `Storage` (such as `FileStorage` at `cache_path`) are **never** deleted when evicted from memory and are reloaded from storage on demand without re-issuing from the CA.
+- **When total cached certificates may exceed `cache_capacity`**: Unmanaged static certificates (`managed = false`, such as certificates manually imported into `CertCache`) are **protected** from eviction. If protected unmanaged certificates alone exceed `cache_capacity`, all of them stay resident; additionally, when all resident entries at or above `cache_capacity` are protected unmanaged certificates, a subsequent managed or On-Demand admission can still add one evictable managed entry (`unmanaged_count + 1`), while further managed admissions evict from the managed pool without removing protected entries.
+
 ## Key Directory Access Boundaries & Deployment Verification
 
 When [`cache_path`](https://docs.rs/salvo-acme/latest/salvo_acme/struct.AcmeConfig.html#method.cache_path) is configured, `salvo-acme` persists ACME account private keys, certificate private keys (`.key`), certificates (`.crt`), and advisory lock files through `certon::FileStorage`. On Unix, `FileStorage` creates directories with mode `0700` and private keys/lock files with mode `0600`, while ancestor directories retain their existing permissions; on Windows, ACLs must be configured by the operator on the cache directory before first startup.

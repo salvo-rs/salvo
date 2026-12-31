@@ -13,6 +13,8 @@
 //! - **OCSP stapling**: automatic OCSP response fetching and stapling.
 //! - **Multiple key types**: ECDSA P-256/P-384/P-521, RSA, Ed25519.
 //! - **Persistent storage**: pluggable storage backend via [`Storage`].
+//! - **Bounded in-memory cache**: configurable [`CertCache`] capacity via
+//!   [`AcmeConfigBuilder::cache_capacity`] and [`AcmeListenerBuilder::cache_capacity`].
 //! - **Background renewal**: automatic certificate renewal and OCSP refresh.
 //!
 //! Initial certificate management is synchronous. TLS-ALPN-01 validation is
@@ -33,6 +35,30 @@
 //! certificate private keys. RSA key types remain available for compatibility,
 //! but they are explicit opt-in via [`AcmeConfigBuilder::key_type`] or
 //! [`AcmeListenerBuilder::key_type`].
+//!
+//! ## In-Memory Certificate Cache Capacity
+//!
+//! [`AcmeConfigBuilder::cache_capacity`] and [`AcmeListenerBuilder::cache_capacity`] control the
+//! maximum number of certificates retained in the in-memory [`CertCache`]:
+//!
+//! - **Default and `0` semantics**: Defaults to `0` (unlimited in-memory capacity); passing `0`
+//!   explicitly also disables capacity-based eviction.
+//! - **Evictable scope**: Capacity eviction applies only to **managed** certificates (`managed =
+//!   true`) in the in-memory [`CertCache`]. When `capacity > 0` and the cache reaches capacity,
+//!   `certon` uses Clock (second-chance) eviction and evicts On-Demand TLS certificates (obtained
+//!   at handshake time via [`OnDemandConfig`]) before pre-configured statically managed ACME
+//!   domains (configured via [`AcmeConfigBuilder::domains`] / [`AcmeConfigBuilder::add_domain`]).
+//!   If no On-Demand entry is available to evict, an unreferenced statically managed entry may be
+//!   evicted to stay within `capacity`. Persisted certificates and private keys in [`Storage`] /
+//!   [`FileStorage`] are **never** deleted by cache eviction and can be reloaded on subsequent
+//!   demand without re-issuing from the CA.
+//! - **When cached entries may exceed `capacity`**: Unmanaged static certificates (`managed =
+//!   false`, such as certificates manually imported into [`CertCache`]) are protected from
+//!   eviction. If protected unmanaged entries exceed `capacity`, all of them remain resident; if
+//!   all cached entries at or above `capacity` are protected unmanaged certificates, a subsequent
+//!   managed or On-Demand admission can still add one evictable managed entry (`unmanaged_count +
+//!   1`), with later managed admissions evicting from the managed pool while leaving protected
+//!   entries intact.
 //!
 //! ## Key Directory Access Boundaries & Deployment Verification
 //!

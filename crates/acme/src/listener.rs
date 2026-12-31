@@ -377,6 +377,28 @@ impl<T> AcmeListenerBuilder<T> {
         }
     }
 
+    /// Sets the maximum number of certificates retained in the in-memory
+    /// [`CertCache`](crate::CertCache).
+    ///
+    /// Defaults to `0` (unlimited in-memory capacity); passing `0` explicitly also disables
+    /// eviction limits.
+    ///
+    /// Capacity eviction only removes **managed** entries from the in-memory `CertCache` (using
+    /// Clock second-chance eviction, evicting On-Demand TLS certificates before pre-configured
+    /// statically managed ACME domains) and never deletes persisted certificates or keys in
+    /// [`Storage`]. Protected unmanaged static certificates (`managed = false`) are never evicted
+    /// and may cause the total cached certificate count to exceed `capacity` (including allowing
+    /// one additional evictable managed entry when all existing entries are protected unmanaged
+    /// certificates). See [`AcmeConfigBuilder::cache_capacity`] for details.
+    #[inline]
+    #[must_use]
+    pub fn cache_capacity(self, capacity: usize) -> Self {
+        Self {
+            config_builder: self.config_builder.cache_capacity(capacity),
+            ..self
+        }
+    }
+
     /// Sets the key type for certificate private keys.
     ///
     /// `EcdsaP256` is the default and recommended key type for newly generated
@@ -547,6 +569,7 @@ impl<T> AcmeListenerBuilder<T> {
         let mut certon_builder = certon::CertManager::builder()
             .storage(storage)
             .cache(cache)
+            .cache_capacity(config.cache_capacity)
             .issuers(issuers)
             .renewal_window_ratio(config.renewal_window_ratio)
             .key_type(config.key_type)
@@ -567,6 +590,7 @@ impl<T> AcmeListenerBuilder<T> {
         // Build the cert resolver backed by certon's cache.
         let cache = certon::CertCache::new(certon::CacheOptions {
             renew_check_interval: check_duration,
+            capacity: config.cache_capacity,
             ..Default::default()
         });
         let manager_slot: Arc<OnceLock<Weak<certon::CertManager>>> = Arc::new(OnceLock::new());
@@ -912,5 +936,433 @@ mod tests {
             checked_interval(Duration::from_secs(30)),
             Duration::from_secs(30)
         );
+    }
+
+    mod cache_capacity_tests {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertificateSigningRequestParams, CertifiedIssuer,
+            IsCa, KeyPair,
+        };
+        use salvo_core::conn::tcp::TcpListener;
+        use tokio_rustls::TlsConnector;
+        use tokio_rustls::rustls::pki_types::ServerName;
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        use super::*;
+        use crate::AcmeListener;
+
+        struct CountingIssuer {
+            ca: CertifiedIssuer<'static, KeyPair>,
+            calls: AtomicUsize,
+            issued_domains: Mutex<Vec<String>>,
+        }
+
+        impl CountingIssuer {
+            fn new() -> Arc<Self> {
+                let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                Arc::new(Self {
+                    ca: CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap(),
+                    calls: AtomicUsize::new(0),
+                    issued_domains: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn client_connector(&self) -> TlsConnector {
+                let mut roots = RootCertStore::empty();
+                roots.add(self.ca.der().clone()).unwrap();
+                let client_cfg = ClientConfig::builder_with_provider(default_crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                TlsConnector::from(Arc::new(client_cfg))
+            }
+        }
+
+        #[salvo_core::async_trait]
+        impl certon::CertIssuer for CountingIssuer {
+            async fn issue(
+                &self,
+                csr: &[u8],
+                domains: &[String],
+            ) -> certon::Result<certon::IssuedCertificate> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.issued_domains
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(domains.iter().cloned());
+                let request =
+                    CertificateSigningRequestParams::from_der(&csr.to_vec().into()).unwrap();
+                let cert = request.signed_by(&self.ca).unwrap();
+                Ok(certon::IssuedCertificate {
+                    certificate_pem: format!("{}{}", cert.pem(), self.ca.pem()).into_bytes(),
+                    private_key_pem: Vec::new(),
+                    metadata: serde_json::json!({}),
+                })
+            }
+
+            fn issuer_key(&self) -> String {
+                "cache-capacity-unit-ca".to_owned()
+            }
+        }
+
+        async fn duplex_handshake_once(
+            acceptor: &TlsAcceptor,
+            connector: &TlsConnector,
+            sni: &str,
+        ) -> bool {
+            let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+            let sni_name = ServerName::try_from(sni.to_owned()).unwrap();
+            let (srv_res, cli_res) = tokio::join!(
+                acceptor.accept(server_io),
+                connector.connect(sni_name, client_io)
+            );
+            srv_res.is_ok() && cli_res.is_ok()
+        }
+
+        async fn duplex_handshake_until_ready(
+            acceptor: &TlsAcceptor,
+            connector: &TlsConnector,
+            sni: &str,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if duplex_handshake_once(acceptor, connector, sni).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        fn signed_unmanaged_pem(
+            ca: &CertifiedIssuer<'static, KeyPair>,
+            domain: &str,
+        ) -> (Vec<u8>, Vec<u8>) {
+            let leaf_key = KeyPair::generate().unwrap();
+            let params = CertificateParams::new(vec![domain.to_owned()]).unwrap();
+            let leaf = params.signed_by(&leaf_key, ca).unwrap();
+            let cert_pem = format!("{}{}", leaf.pem(), ca.pem()).into_bytes();
+            let key_pem = leaf_key.serialize_pem().into_bytes();
+            (cert_pem, key_pem)
+        }
+
+        #[tokio::test]
+        async fn default_and_explicit_zero_cache_capacity_do_not_evict() {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            for explicit_zero in [false, true] {
+                let issuer = CountingIssuer::new();
+                let connector = issuer.client_connector();
+                let mut listener = TcpListener::new("127.0.0.1:0")
+                    .acme()
+                    .directory("local", "http://127.0.0.1:1/directory")
+                    .add_domain("static.example.com")
+                    .add_issuer(issuer.clone())
+                    .ocsp(OcspConfig {
+                        disable_stapling: true,
+                        ..Default::default()
+                    })
+                    .on_demand(Arc::new(OnDemandConfig {
+                        decision_func: Some(Arc::new(|name| name.ends_with(".od.example.com"))),
+                        host_allowlist: None,
+                        rate_limit: None,
+                        obtain_func: None,
+                    }));
+                if explicit_zero {
+                    listener = listener.cache_capacity(4).cache_capacity(0);
+                }
+
+                let acme_config = listener.config_builder.build().unwrap();
+                assert_eq!(acme_config.cache_capacity, 0);
+
+                let (server_config, maintenance) =
+                    AcmeListenerBuilder::<TcpListener<&str>>::build_server_config(
+                        &acme_config,
+                        Duration::from_secs(600),
+                    )
+                    .await
+                    .unwrap();
+                maintenance
+                    .manager
+                    .manage(&acme_config.domains)
+                    .await
+                    .unwrap();
+                let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+                for idx in 0..5 {
+                    let domain = format!("tenant-{idx}.od.example.com");
+                    duplex_handshake_until_ready(&tls_acceptor, &connector, &domain).await;
+                }
+
+                assert_eq!(issuer.calls.load(Ordering::SeqCst), 6);
+                assert_eq!(maintenance.manager.cache.count().await, 6);
+                assert!(
+                    maintenance
+                        .manager
+                        .cache
+                        .get_by_name("static.example.com")
+                        .await
+                        .is_some()
+                );
+                for idx in 0..5 {
+                    let domain = format!("tenant-{idx}.od.example.com");
+                    assert!(
+                        maintenance
+                            .manager
+                            .cache
+                            .get_by_name(&domain)
+                            .await
+                            .is_some(),
+                        "expected {domain} to stay cached when explicit_zero={explicit_zero}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn full_cache_evicts_unreferenced_on_demand_and_reloads_from_storage() {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+            let storage_dir = tempfile::tempdir().unwrap();
+
+            let acme_config = AcmeConfig::builder()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_path(storage_dir.path())
+                .cache_capacity(3)
+                .add_domain("static.example.com")
+                .add_issuer(issuer.clone())
+                .agree_to_tos(false)
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .on_demand(Arc::new(OnDemandConfig {
+                    decision_func: Some(Arc::new(|name| name.ends_with(".od.example.com"))),
+                    host_allowlist: None,
+                    rate_limit: None,
+                    obtain_func: None,
+                }))
+                .build()
+                .unwrap();
+            assert_eq!(acme_config.cache_capacity, 3);
+
+            let (server_config, maintenance) =
+                AcmeListenerBuilder::<TcpListener<&str>>::build_server_config(
+                    &acme_config,
+                    Duration::from_secs(600),
+                )
+                .await
+                .unwrap();
+            maintenance
+                .manager
+                .manage(&acme_config.domains)
+                .await
+                .unwrap();
+            let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+            // Trigger On-Demand admission for `od1` and `od2` without an extra post-cache
+            // handshake on `od2`, so both enter the cache with `referenced == false`.
+            let _ = duplex_handshake_once(&tls_acceptor, &connector, "od1.od.example.com").await;
+            let _ = duplex_handshake_once(&tls_acceptor, &connector, "od2.od.example.com").await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while maintenance
+                    .manager
+                    .cache
+                    .get_by_name("od1.od.example.com")
+                    .await
+                    .is_none()
+                    || maintenance
+                        .manager
+                        .cache
+                        .get_by_name("od2.od.example.com")
+                        .await
+                        .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(maintenance.manager.cache.count().await, 3);
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
+
+            // Reference ONLY `od1` on the TLS handshake path so Clock second-chance preserves
+            // `od1` and evicts unreferenced `od2` (while leaving `static.example.com` protected
+            // even without referencing `static.example.com`).
+            assert!(duplex_handshake_once(&tls_acceptor, &connector, "od1.od.example.com").await);
+
+            // Obtain `od3` when cache capacity (3) is already full.
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "od3.od.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 4);
+            assert_eq!(maintenance.manager.cache.count().await, 3);
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("static.example.com")
+                    .await
+                    .is_some(),
+                "statically managed domain must survive On-Demand eviction"
+            );
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("od1.od.example.com")
+                    .await
+                    .is_some(),
+                "referenced On-Demand domain must get Clock second chance"
+            );
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("od2.od.example.com")
+                    .await
+                    .is_none(),
+                "unreferenced On-Demand domain must be evicted from in-memory cache"
+            );
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("od3.od.example.com")
+                    .await
+                    .is_some()
+            );
+
+            // Persisted FileStorage assets for evicted `od2` remain intact and reload into cache
+            // on demand without calling the issuer CA again.
+            maintenance
+                .manager
+                .obtain("od2.od.example.com")
+                .await
+                .unwrap();
+            assert_eq!(
+                issuer.calls.load(Ordering::SeqCst),
+                4,
+                "evicted certificate must reload from persistent storage without CA re-issuance"
+            );
+            assert_eq!(maintenance.manager.cache.count().await, 3);
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("static.example.com")
+                    .await
+                    .is_some()
+            );
+            assert!(
+                maintenance
+                    .manager
+                    .cache
+                    .get_by_name("od2.od.example.com")
+                    .await
+                    .is_some()
+            );
+            assert!(duplex_handshake_once(&tls_acceptor, &connector, "od2.od.example.com").await);
+        }
+
+        #[tokio::test]
+        async fn all_protected_unmanaged_certificates_can_exceed_capacity_and_still_serve_on_demand()
+         {
+            let _ = default_crypto_provider().as_ref().clone().install_default();
+
+            let issuer = CountingIssuer::new();
+            let connector = issuer.client_connector();
+
+            let acme_config = TcpListener::new("127.0.0.1:0")
+                .acme()
+                .directory("local", "http://127.0.0.1:1/directory")
+                .cache_capacity(2)
+                .add_domain("bootstrap.example.com")
+                .add_issuer(issuer.clone())
+                .ocsp(OcspConfig {
+                    disable_stapling: true,
+                    ..Default::default()
+                })
+                .on_demand(Arc::new(OnDemandConfig {
+                    decision_func: Some(Arc::new(|name| name.ends_with(".od.example.com"))),
+                    host_allowlist: None,
+                    rate_limit: None,
+                    obtain_func: None,
+                }))
+                .config_builder
+                .build()
+                .unwrap();
+            assert_eq!(acme_config.cache_capacity, 2);
+
+            let (server_config, maintenance) =
+                AcmeListenerBuilder::<TcpListener<&str>>::build_server_config(
+                    &acme_config,
+                    Duration::from_secs(600),
+                )
+                .await
+                .unwrap();
+            let cache = &maintenance.manager.cache;
+            let tls_acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+            // Populate the cache exclusively with 3 protected unmanaged static certificates
+            // (exceeding `cache_capacity == 2` with zero managed entries).
+            for host in [
+                "p1.protected.example.com",
+                "p2.protected.example.com",
+                "p3.protected.example.com",
+            ] {
+                let (cert_pem, key_pem) = signed_unmanaged_pem(&issuer.ca, host);
+                cache
+                    .cache_unmanaged_pem(&cert_pem, &key_pem, vec!["static".to_owned()])
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                cache.count().await,
+                3,
+                "protected unmanaged certificates are never evicted and may exceed cache_capacity(2)"
+            );
+            assert!(cache.get_managed_certificates().await.is_empty());
+            for host in [
+                "p1.protected.example.com",
+                "p2.protected.example.com",
+                "p3.protected.example.com",
+            ] {
+                assert!(
+                    duplex_handshake_once(&tls_acceptor, &connector, host).await,
+                    "protected certificate {host} must remain resident and serve TLS immediately"
+                );
+            }
+
+            // When all 3 resident entries are protected unmanaged certificates (3 >= capacity 2),
+            // On-Demand issuance still succeeds by admitting one evictable managed entry (total 4).
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "od1.od.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(cache.count().await, 4);
+            assert!(cache.get_by_name("od1.od.example.com").await.is_some());
+
+            // A subsequent On-Demand admission evicts `od1` (the single managed entry) while
+            // leaving all 3 protected unmanaged certificates untouched.
+            duplex_handshake_until_ready(&tls_acceptor, &connector, "od2.od.example.com").await;
+            assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(cache.count().await, 4);
+            assert!(cache.get_by_name("od1.od.example.com").await.is_none());
+            assert!(cache.get_by_name("od2.od.example.com").await.is_some());
+            for host in [
+                "p1.protected.example.com",
+                "p2.protected.example.com",
+                "p3.protected.example.com",
+            ] {
+                assert!(cache.get_by_name(host).await.is_some());
+                assert!(duplex_handshake_once(&tls_acceptor, &connector, host).await);
+            }
+        }
     }
 }
