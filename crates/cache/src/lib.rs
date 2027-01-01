@@ -3007,8 +3007,15 @@ mod tests {
 
         #[handler]
         async fn tail_echo(req: &mut Request, res: &mut Response) {
-            let rest = req.param::<String>("**rest").unwrap_or_default();
+            let rest = req.param::<String>("rest").unwrap_or_default();
             res.render(format!("rest={rest}"));
+        }
+
+        fn raw_get(raw_path: &str) -> Request {
+            let mut req = Request::new();
+            *req.uri_mut() = raw_path.parse().unwrap();
+            req.add_header("host", "localhost", true).unwrap();
+            req
         }
 
         // 1. Default `RequestIssuer::new()` preserves raw `req.uri().path()`, keeping
@@ -3017,15 +3024,15 @@ mod tests {
         assert!(!default_issuer.normalize_path);
         let depot = Depot::new();
 
-        let mut slash_param = TestClient::get("http://localhost/items/%2F").build();
-        let mut pct_param = TestClient::get("http://localhost/items/%252F").build();
+        let mut slash_param = raw_get("/items/%2F");
+        let mut pct_param = raw_get("/items/%252F");
         assert_ne!(
             default_issuer.issue(&mut slash_param, &depot).await,
             default_issuer.issue(&mut pct_param, &depot).await
         );
 
-        let mut no_slash_dir = TestClient::get("http://localhost/dir").build();
-        let mut slash_dir = TestClient::get("http://localhost/dir/").build();
+        let mut no_slash_dir = raw_get("/dir");
+        let mut slash_dir = raw_get("/dir/");
         assert_ne!(
             default_issuer.issue(&mut no_slash_dir, &depot).await,
             default_issuer.issue(&mut slash_dir, &depot).await
@@ -3044,66 +3051,75 @@ mod tests {
                 .push(Router::with_path("dir").get(dir_handler));
             let service = Service::new(router);
 
-            let mut r1 = TestClient::get("http://localhost/items/%2F")
-                .send(&service)
-                .await;
+            let mut r1 = service.handle(raw_get("/items/%2F")).await;
             assert_eq!(r1.take_string().await.unwrap(), "id=/");
 
-            let mut r2 = TestClient::get("http://localhost/items/%252F")
-                .send(&service)
-                .await;
+            let mut r2 = service.handle(raw_get("/items/%252F")).await;
             assert_eq!(
                 r2.take_string().await.unwrap(),
                 "id=%2F",
                 "normalize={normalize}"
             );
 
-            let mut r_dot = TestClient::get("http://localhost/files/a/.")
-                .send(&service)
-                .await;
+            // Wire paths `/files/a/.` and `/files/a/%2e` capture `rest = "a"` (no trailing slash),
+            // whereas `/files/a/` and `/files/a/./` capture `rest = "a/"`. They must never replay
+            // across the trailing-slash boundary.
+            let mut r_dot = service.handle(raw_get("/files/a/.")).await;
             assert_eq!(
                 r_dot.take_string().await.unwrap(),
                 "rest=a",
                 "normalize={normalize}"
             );
 
-            let mut r_slash = TestClient::get("http://localhost/files/a/")
-                .send(&service)
-                .await;
+            let mut r_enc_dot = service.handle(raw_get("/files/a/%2e")).await;
+            assert_eq!(
+                r_enc_dot.take_string().await.unwrap(),
+                "rest=a",
+                "normalize={normalize}"
+            );
+
+            let mut r_slash = service.handle(raw_get("/files/a/")).await;
             assert_eq!(
                 r_slash.take_string().await.unwrap(),
                 "rest=a/",
                 "normalize={normalize}"
             );
 
-            let r_dir = TestClient::get("http://localhost/dir").send(&service).await;
+            let mut r_dot_slash = service.handle(raw_get("/files/a/./")).await;
+            assert_eq!(
+                r_dot_slash.take_string().await.unwrap(),
+                "rest=a/",
+                "normalize={normalize}"
+            );
+
+            let r_dir = service.handle(raw_get("/dir")).await;
             assert_eq!(r_dir.status_code, Some(StatusCode::MOVED_PERMANENTLY));
 
-            let mut r_dir_slash = TestClient::get("http://localhost/dir/")
-                .send(&service)
-                .await;
+            let mut r_dir_slash = service.handle(raw_get("/dir/")).await;
             assert_eq!(r_dir_slash.status_code, Some(StatusCode::OK));
             assert_eq!(r_dir_slash.take_string().await.unwrap(), "dir-index");
         }
 
         // 2. Opt-in `RequestIssuer::new().normalize_path(true)` folds equivalent segment
-        // representations without colliding `%2F` vs `%252F` or `/dir` vs `/dir/`.
+        // representations without colliding `%2F` vs `%252F`, `/dir` vs `/dir/`, or
+        // `/files/a/.` vs `/files/a/`.
         let norm_issuer = RequestIssuer::new().normalize_path(true);
         assert!(norm_issuer.normalize_path);
 
-        let mut base_item = TestClient::get("http://localhost/items/%2F").build();
+        let mut base_item = raw_get("/items/%2F");
         let base_item_key = norm_issuer
             .issue(&mut base_item, &depot)
             .await
             .expect("normalized item key");
 
         for equivalent in [
-            "http://localhost/a/../items/%2F",
-            "http://localhost//items//%2F",
-            "http://localhost/%69tems/%2f",
-            "http://localhost/./items/%2F",
+            "/a/../items/%2F",
+            "//items//%2F",
+            "/%69tems/%2f",
+            "/./items/%2F",
+            "/items/%2F/.",
         ] {
-            let mut req = TestClient::get(equivalent).build();
+            let mut req = raw_get(equivalent);
             assert_eq!(
                 norm_issuer.issue(&mut req, &depot).await.as_deref(),
                 Some(base_item_key.as_str()),
@@ -3111,7 +3127,16 @@ mod tests {
             );
         }
 
-        let mut double_encoded = TestClient::get("http://localhost/items/%252F").build();
+        let mut item_trailing_slash = raw_get("/items/%2F/");
+        assert_ne!(
+            norm_issuer
+                .issue(&mut item_trailing_slash, &depot)
+                .await
+                .as_deref(),
+            Some(base_item_key.as_str())
+        );
+
+        let mut double_encoded = raw_get("/items/%252F");
         assert_ne!(
             norm_issuer
                 .issue(&mut double_encoded, &depot)
@@ -3120,15 +3145,15 @@ mod tests {
             Some(base_item_key.as_str())
         );
 
-        let mut root_a = TestClient::get("http://localhost/").build();
-        let mut root_b = TestClient::get("http://localhost///").build();
+        let mut root_a = raw_get("/");
+        let mut root_b = raw_get("///");
         assert_eq!(
             norm_issuer.issue(&mut root_a, &depot).await,
             norm_issuer.issue(&mut root_b, &depot).await
         );
 
-        let mut dir_no_slash = TestClient::get("http://localhost/dir").build();
-        let mut dir_with_slash = TestClient::get("http://localhost/dir/").build();
+        let mut dir_no_slash = raw_get("/dir");
+        let mut dir_with_slash = raw_get("/dir/");
         assert_ne!(
             norm_issuer.issue(&mut dir_no_slash, &depot).await,
             norm_issuer.issue(&mut dir_with_slash, &depot).await
