@@ -602,14 +602,11 @@ mod tests {
                 },
             );
             let rewrite_service = Service::new(
-                Router::new()
+                Router::with_path("{**path}")
                     .hoop(preserve_authority_rewrite.compat())
-                    .push(
-                        Router::with_path("hello")
-                            .hoop(leak_plaintext)
-                            .hoop(ForceHttps::new().trust_host_header(true))
-                            .get(hello),
-                    ),
+                    .hoop(leak_plaintext)
+                    .hoop(ForceHttps::new().trust_host_header(true))
+                    .get(hello),
             );
             let rewrite_handler = rewrite_service.hyper_handler(
                 SocketAddr::Unknown,
@@ -619,6 +616,18 @@ mod tests {
                 ConnCtrl::new(),
                 None,
             );
+            let rewrite_ok = salvo_core::hyper::Request::builder()
+                .uri("/legacy?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let rewrite_ok_res = rewrite_handler.call(rewrite_ok).await.unwrap();
+            assert_eq!(rewrite_ok_res.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(
+                rewrite_ok_res.headers()[LOCATION],
+                "https://public.example/hello?rewritten=1"
+            );
+
             let rewrite_conflict = salvo_core::hyper::Request::builder()
                 .uri("http://evil.example/legacy?x=1")
                 .header(HOST, "public.example")
@@ -637,12 +646,11 @@ mod tests {
                 },
             );
             let origin_rewrite_service = Service::new(
-                Router::new().hoop(origin_form_rewrite.compat()).push(
-                    Router::with_path("hello")
-                        .hoop(leak_plaintext)
-                        .hoop(ForceHttps::new().trust_host_header(true))
-                        .get(hello),
-                ),
+                Router::with_path("{**path}")
+                    .hoop(origin_form_rewrite.compat())
+                    .hoop(leak_plaintext)
+                    .hoop(ForceHttps::new().trust_host_header(true))
+                    .get(hello),
             );
             let origin_rewrite_handler = origin_rewrite_service.hyper_handler(
                 SocketAddr::Unknown,
@@ -652,6 +660,24 @@ mod tests {
                 ConnCtrl::new(),
                 None,
             );
+            let origin_rewrite_ok = salvo_core::hyper::Request::builder()
+                .uri("/legacy?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let origin_rewrite_ok_res = origin_rewrite_handler
+                .call(origin_rewrite_ok)
+                .await
+                .unwrap();
+            assert_eq!(
+                origin_rewrite_ok_res.status(),
+                StatusCode::PERMANENT_REDIRECT
+            );
+            assert_eq!(
+                origin_rewrite_ok_res.headers()[LOCATION],
+                "https://public.example/hello?origin=1"
+            );
+
             let origin_rewrite_conflict = salvo_core::hyper::Request::builder()
                 .uri("http://evil.example/legacy?x=1")
                 .header(HOST, "public.example")
