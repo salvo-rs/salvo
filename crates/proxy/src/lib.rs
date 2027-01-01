@@ -4249,7 +4249,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             .add_header("sec-fetch-site", "same-origin", true)
             .add_header(
                 "traceparent",
-                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa11223344-01",
                 true,
             )
             .add_header("proxy-authorization", "Basic cHJveHk6c2VjcmV0", true)
@@ -4292,7 +4292,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert_eq!(
             headers.get("traceparent"),
             Some(&HeaderValue::from_static(
-                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa11223344-01"
             ))
         );
     }
