@@ -58,6 +58,60 @@ pub(crate) fn sri_attrs(integrity: Option<&str>) -> String {
     }
 }
 
+/// Renders `template` in a single forward pass so substituted placeholder values
+/// are never re-scanned for subsequent `{{...}}` placeholders.
+#[cfg(any(test, feature = "scalar", feature = "rapidoc", feature = "redoc"))]
+pub(crate) fn render_template(mut template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut rendered = String::with_capacity(template.len() + 128);
+    while !template.is_empty() {
+        let next_match = replacements
+            .iter()
+            .filter(|(placeholder, _)| !placeholder.is_empty())
+            .filter_map(|&(placeholder, value)| {
+                template
+                    .find(placeholder)
+                    .map(|idx| (idx, placeholder, value))
+            })
+            .min_by_key(|&(idx, ..)| idx);
+
+        if let Some((idx, placeholder, value)) = next_match {
+            rendered.push_str(&template[..idx]);
+            rendered.push_str(value);
+            template = &template[idx + placeholder.len()..];
+        } else {
+            rendered.push_str(template);
+            break;
+        }
+    }
+    rendered
+}
+
+/// Neutralizes executable/inline pseudo-schemes (`javascript:`, `vbscript:`, `data:`)
+/// in OpenAPI UI script and specification URLs, even when obfuscated with ASCII
+/// whitespace or control characters.
+#[cfg(any(test, feature = "scalar", feature = "rapidoc", feature = "redoc"))]
+pub(crate) fn sanitize_ui_url(url: &str) -> &str {
+    let trimmed = url.trim_matches(|ch: char| ch.is_ascii_whitespace() || ch.is_ascii_control());
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        if !prefix.contains(['/', '?', '#']) {
+            let mut normalized_scheme = String::with_capacity(prefix.len());
+            for ch in prefix.chars() {
+                if !ch.is_ascii_whitespace() && !ch.is_ascii_control() {
+                    normalized_scheme.push(ch.to_ascii_lowercase());
+                }
+            }
+            if matches!(
+                normalized_scheme.as_str(),
+                "javascript" | "vbscript" | "data"
+            ) {
+                return "about:blank";
+            }
+        }
+    }
+    trimmed
+}
+
 fn meta_tag(name: &str, value: &str) -> String {
     format!(
         "<meta name=\"{}\" content=\"{}\">",
@@ -110,6 +164,49 @@ mod tests {
         assert_eq!(
             sri_attrs(Some(r#"sha384-abc" onload="alert(1)"#)),
             r#" integrity="sha384-abc&quot; onload=&quot;alert(1)" crossorigin="anonymous""#
+        );
+    }
+
+    #[test]
+    fn test_render_template_single_pass_does_not_expand_substituted_placeholders() {
+        let tmpl = "<title>{{title}}</title><script src=\"{{lib_url}}\"{{sri_attrs}}></script>";
+        let rendered = render_template(
+            tmpl,
+            &[
+                ("{{lib_url}}", "https://cdn.example/app.js?x={{sri_attrs}}"),
+                ("{{sri_attrs}}", " integrity=\"sha384-ok\""),
+                ("{{title}}", "{{lib_url}}"),
+            ],
+        );
+        assert_eq!(
+            rendered,
+            "<title>{{lib_url}}</title><script src=\"https://cdn.example/app.js?x={{sri_attrs}}\" integrity=\"sha384-ok\"></script>"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_ui_url_rejects_executable_pseudo_schemes() {
+        for dangerous in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "  \tjava\nscript:alert(1) ",
+            "\x01vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+        ] {
+            assert_eq!(sanitize_ui_url(dangerous), "about:blank", "{dangerous:?}");
+        }
+
+        assert_eq!(
+            sanitize_ui_url("/api-docs/openapi.json"),
+            "/api-docs/openapi.json"
+        );
+        assert_eq!(
+            sanitize_ui_url("  https://example.com/openapi.json  "),
+            "https://example.com/openapi.json"
+        );
+        assert_eq!(
+            sanitize_ui_url("/docs/v1:openapi.json"),
+            "/docs/v1:openapi.json"
         );
     }
 }

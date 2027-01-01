@@ -8,7 +8,10 @@ use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 use std::borrow::Cow;
 
-use crate::html::{description_meta, escape_html, json_string, keywords_meta, sri_attrs};
+use crate::html::{
+    description_meta, escape_html, json_string, keywords_meta, render_template, sanitize_ui_url,
+    sri_attrs,
+};
 
 const INDEX_TMPL: &str = r#"
 <!DOCTYPE html>
@@ -141,13 +144,20 @@ impl Handler for ReDoc {
             .map(|s| description_meta(s))
             .unwrap_or_default();
         let sri = sri_attrs(self.integrity.as_deref());
-        let html = INDEX_TMPL
-            .replacen("{{spec_url}}", &json_string(&self.spec_url), 1)
-            .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
-            .replacen("{{sri_attrs}}", &sri, 1)
-            .replacen("{{description}}", &description, 1)
-            .replacen("{{keywords}}", &keywords, 1)
-            .replacen("{{title}}", &escape_html(&self.title), 1);
+        let title = escape_html(&self.title);
+        let spec_url = json_string(sanitize_ui_url(&self.spec_url));
+        let lib_url = escape_html(sanitize_ui_url(&self.lib_url));
+        let html = render_template(
+            INDEX_TMPL,
+            &[
+                ("{{title}}", &title),
+                ("{{keywords}}", &keywords),
+                ("{{description}}", &description),
+                ("{{lib_url}}", &lib_url),
+                ("{{sri_attrs}}", &sri),
+                ("{{spec_url}}", &spec_url),
+            ],
+        );
         res.render(Text::Html(html));
     }
 }
@@ -173,5 +183,37 @@ mod tests {
         assert!(html.contains(
             r#"<script src="https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js" integrity="sha384-redocdigest" crossorigin="anonymous"></script>"#
         ));
+    }
+
+    #[tokio::test]
+    async fn redoc_prevents_placeholder_reexpansion_and_dangerous_url_schemes() {
+        let doc = ReDoc::new("/openapi.json?x={{sri_attrs}}")
+            .title("{{lib_url}}")
+            .lib_url("https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js?m={{sri_attrs}}")
+            .integrity("sha384-redocdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(doc))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains("<title>{{lib_url}}</title>"));
+        assert!(html.contains(r#""/openapi.json?x={{sri_attrs}}""#));
+        assert!(html.contains(
+            r#"<script src="https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js?m={{sri_attrs}}" integrity="sha384-redocdigest" crossorigin="anonymous"></script>"#
+        ));
+
+        let dangerous =
+            ReDoc::new("javascript:alert(1)").lib_url("data:text/javascript,alert(1)");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(dangerous))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(r#""about:blank","#));
+        assert!(html.contains(r#"<script src="about:blank"></script>"#));
     }
 }

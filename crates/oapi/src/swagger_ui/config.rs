@@ -339,6 +339,15 @@ impl<'a> Config<'a> {
     ///
     /// Default value is `false`.
     ///
+    /// # Security Warning
+    ///
+    /// Enabling `query_config_enabled` lets untrusted callers override the OpenAPI specification
+    /// URL via `?url=` or `?configUrl=` query parameters, causing Swagger UI to fetch and render
+    /// attacker-controlled external specifications (a class of phishing and script-injection risk
+    /// historically tracked under CVE-2020-35846). Keep this setting disabled (`false`) in
+    /// internet-facing or untrusted deployments unless strict Content-Security-Policy
+    /// (`connect-src`) restrictions are enforced.
+    ///
     /// # Examples
     ///
     /// Enable query config.

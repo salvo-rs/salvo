@@ -9,7 +9,10 @@ use std::borrow::Cow;
 use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 
-use crate::html::{description_meta, escape_html, keywords_meta, sri_attrs, style_text};
+use crate::html::{
+    description_meta, escape_html, keywords_meta, render_template, sanitize_ui_url, sri_attrs,
+    style_text,
+};
 
 const INDEX_TMPL: &str = r#"
 <!DOCTYPE html>
@@ -142,15 +145,22 @@ impl Handler for Scalar {
             .unwrap_or_default();
         let header = self.header.as_deref().map(escape_html).unwrap_or_default();
         let sri = sri_attrs(self.integrity.as_deref());
-        let html = INDEX_TMPL
-            .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
-            .replacen("{{sri_attrs}}", &sri, 1)
-            .replacen("{{spec_url}}", &escape_html(&self.spec_url), 1)
-            .replacen("{{header}}", &header, 1)
-            .replacen("{{style}}", &style, 1)
-            .replacen("{{description}}", &description, 1)
-            .replacen("{{keywords}}", &keywords, 1)
-            .replacen("{{title}}", &escape_html(&self.title), 1);
+        let title = escape_html(&self.title);
+        let spec_url = escape_html(sanitize_ui_url(&self.spec_url));
+        let lib_url = escape_html(sanitize_ui_url(&self.lib_url));
+        let html = render_template(
+            INDEX_TMPL,
+            &[
+                ("{{title}}", &title),
+                ("{{keywords}}", &keywords),
+                ("{{description}}", &description),
+                ("{{style}}", &style),
+                ("{{header}}", &header),
+                ("{{spec_url}}", &spec_url),
+                ("{{lib_url}}", &lib_url),
+                ("{{sri_attrs}}", &sri),
+            ],
+        );
         res.render(Text::Html(html));
     }
 }
@@ -308,5 +318,36 @@ mod tests {
         assert!(html.contains(
             r#"<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0" integrity="sha384-testdigest" crossorigin="anonymous"></script>"#
         ));
+    }
+
+    #[tokio::test]
+    async fn scalar_prevents_placeholder_reexpansion_and_dangerous_url_schemes() {
+        let scalar = Scalar::new("/openapi.json?x={{style}}")
+            .title("{{sri_attrs}}")
+            .lib_url("https://cdn.jsdelivr.net/npm/@scalar/api-reference?m={{sri_attrs}}")
+            .integrity("sha384-testdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(scalar))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains("<title>{{sri_attrs}}</title>"));
+        assert!(html.contains(r#"data-url="/openapi.json?x={{style}}""#));
+        assert!(html.contains(
+            r#"<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference?m={{sri_attrs}}" integrity="sha384-testdigest" crossorigin="anonymous"></script>"#
+        ));
+
+        let dangerous = Scalar::new("javascript:alert(1)").lib_url("data:text/javascript,alert(1)");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(dangerous))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(r#"data-url="about:blank""#));
+        assert!(html.contains(r#"<script src="about:blank"></script>"#));
     }
 }

@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use salvo_core::writing::Text;
 use salvo_core::{async_trait, Depot, FlowCtrl, Handler, Request, Response, Router};
 
-use crate::html::{description_meta, escape_html, keywords_meta, sri_attrs};
+use crate::html::{
+    description_meta, escape_html, keywords_meta, render_template, sanitize_ui_url, sri_attrs,
+};
 
 const INDEX_TMPL: &str = r#"
 <!doctype html>
@@ -126,13 +128,20 @@ impl Handler for RapiDoc {
             .map(|s| description_meta(s))
             .unwrap_or_default();
         let sri = sri_attrs(self.integrity.as_deref());
-        let html = INDEX_TMPL
-            .replacen("{{spec_url}}", &escape_html(&self.spec_url), 1)
-            .replacen("{{lib_url}}", &escape_html(&self.lib_url), 1)
-            .replacen("{{sri_attrs}}", &sri, 1)
-            .replacen("{{description}}", &description, 1)
-            .replacen("{{keywords}}", &keywords, 1)
-            .replacen("{{title}}", &escape_html(&self.title), 1);
+        let title = escape_html(&self.title);
+        let spec_url = escape_html(sanitize_ui_url(&self.spec_url));
+        let lib_url = escape_html(sanitize_ui_url(&self.lib_url));
+        let html = render_template(
+            INDEX_TMPL,
+            &[
+                ("{{title}}", &title),
+                ("{{keywords}}", &keywords),
+                ("{{description}}", &description),
+                ("{{lib_url}}", &lib_url),
+                ("{{sri_attrs}}", &sri),
+                ("{{spec_url}}", &spec_url),
+            ],
+        );
         res.render(Text::Html(html));
     }
 }
@@ -158,5 +167,37 @@ mod tests {
         assert!(html.contains(
             r#"<script type="module" src="https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js" integrity="sha384-rapidocdigest" crossorigin="anonymous"></script>"#
         ));
+    }
+
+    #[tokio::test]
+    async fn rapidoc_prevents_placeholder_reexpansion_and_dangerous_url_schemes() {
+        let doc = RapiDoc::new("/openapi.json?x={{sri_attrs}}")
+            .title("{{lib_url}}")
+            .lib_url("https://unpkg.com/rapidoc/dist/rapidoc-min.js?m={{sri_attrs}}")
+            .integrity("sha384-rapidocdigest");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(doc))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains("<title>{{lib_url}}</title>"));
+        assert!(html.contains(r#"<rapi-doc spec-url="/openapi.json?x={{sri_attrs}}"></rapi-doc>"#));
+        assert!(html.contains(
+            r#"<script type="module" src="https://unpkg.com/rapidoc/dist/rapidoc-min.js?m={{sri_attrs}}" integrity="sha384-rapidocdigest" crossorigin="anonymous"></script>"#
+        ));
+
+        let dangerous =
+            RapiDoc::new("javascript:alert(1)").lib_url("vbscript:msgbox(1)");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(dangerous))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+
+        assert!(html.contains(r#"<rapi-doc spec-url="about:blank"></rapi-doc>"#));
+        assert!(html.contains(r#"<script type="module" src="about:blank"></script>"#));
     }
 }
