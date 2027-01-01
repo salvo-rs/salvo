@@ -334,9 +334,10 @@ pub struct Request {
 
     // The request headers.
     headers: HeaderMap,
-    // Wire `Host` header captured on transport ingress before absolute-form
-    // request-target authority reconciliation overwrites `headers[HOST]`.
-    pub(crate) original_host: Option<HeaderValue>,
+    // Set when transport ingress observed conflicting request-target authority
+    // and `Host` header values (or duplicate `Host` headers), even after
+    // `reconcile_host` overwrites `headers[HOST]` per RFC 9112 §3.2.2.
+    pub(crate) ambiguous_authority: bool,
 
     // The request body as a reader.
     pub(crate) body: ReqBody,
@@ -406,6 +407,25 @@ struct HeaderEdit<'a> {
     before: HeaderMap,
 }
 
+pub(crate) fn uri_and_host_conflict(uri: &Uri, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    let Some(first_host) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return true;
+    }
+    if !first_host.is_empty()
+        && let Some(authority) = uri.authority()
+        && !first_host
+            .as_bytes()
+            .eq_ignore_ascii_case(authority.as_str().as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
 impl std::ops::Deref for HeaderEdit<'_> {
     type Target = HeaderMap;
 
@@ -438,7 +458,7 @@ impl Request {
             #[cfg(feature = "fix-http1-request-uri")]
             pending_http1_host: None,
             headers: HeaderMap::default(),
-            original_host: None,
+            ambiguous_authority: false,
             body: ReqBody::default(),
             extensions: Extensions::default(),
             #[cfg(feature = "response-observers")]
@@ -488,6 +508,7 @@ impl Request {
             body,
         ) = req.into_parts();
 
+        let ambiguous_authority = uri_and_host_conflict(&uri, &headers);
         Self {
             queries: OnceLock::new(),
             uri,
@@ -496,7 +517,7 @@ impl Request {
             #[cfg(feature = "fix-http1-request-uri")]
             pending_http1_host: None,
             headers,
-            original_host: None,
+            ambiguous_authority,
             body: body.into(),
             extensions,
             method,
@@ -609,6 +630,9 @@ impl Request {
             body,
         ) = hyper_req.into_parts();
 
+        let authority_inputs_unchanged = self.uri() == &uri
+            && self.headers.get_all(http::header::HOST) == headers.get_all(http::header::HOST);
+        let preserved_ambiguity = self.ambiguous_authority;
         if self.raw_uri().query() != uri.query() {
             self.queries = OnceLock::new();
         }
@@ -617,8 +641,6 @@ impl Request {
             self.body_failure = None;
         }
         let before = std::mem::replace(&mut self.headers, headers);
-        self.original_host = None;
-        self.refresh_header_caches(&before);
         self.method = method;
         self.uri = uri;
         #[cfg(feature = "fix-http1-request-uri")]
@@ -626,6 +648,12 @@ impl Request {
             self.fixed_uri = OnceLock::new();
             self.pending_http1_host = None;
         }
+        self.refresh_header_caches(&before);
+        self.ambiguous_authority = if authority_inputs_unchanged {
+            preserved_ambiguity
+        } else {
+            uri_and_host_conflict(&self.uri, &self.headers)
+        };
         self.version = version;
         self.extensions = extensions;
         self.body = body;
@@ -726,6 +754,7 @@ impl Request {
             self.pending_http1_host = None;
         }
         self.queries = OnceLock::new();
+        self.ambiguous_authority = uri_and_host_conflict(&self.uri, &self.headers);
     }
 
     /// Returns the request path normalized with the same segment-decoding and
@@ -893,14 +922,14 @@ impl Request {
         &self.headers
     }
 
-    /// Returns the wire `Host` header captured on transport ingress before
-    /// absolute-form request-target reconciliation overwrote `headers[HOST]`,
-    /// if a single valid `Host` header was originally present and has not since
-    /// been replaced through [`Request::headers_mut`].
+    /// Returns `true` if the request arrived with conflicting request-target authority
+    /// and `Host` header values (for example an HTTP/1.1 absolute-form request whose
+    /// URI authority differed from `Host`) or duplicate `Host` headers, and that
+    /// ambiguity has not been resolved by rewriting both inputs consistently.
     #[inline]
     #[must_use]
-    pub fn original_host(&self) -> Option<&HeaderValue> {
-        self.original_host.as_ref()
+    pub fn has_ambiguous_authority(&self) -> bool {
+        self.ambiguous_authority
     }
 
     /// Returns a guard for editing request headers. Dropping the guard invalidates
@@ -919,7 +948,10 @@ impl Request {
     #[inline]
     pub fn headers_mut(&mut self) -> impl std::ops::DerefMut<Target = HeaderMap> + '_ {
         let mut before = HeaderMap::new();
-        if self.original_host.is_some() {
+        if self.ambiguous_authority
+            || self.uri.authority().is_some()
+            || self.headers.contains_key(http::header::HOST)
+        {
             for value in self.headers.get_all(http::header::HOST) {
                 before.append(http::header::HOST, value.clone());
             }
@@ -942,10 +974,8 @@ impl Request {
     }
 
     fn refresh_header_caches(&mut self, before: &HeaderMap) {
-        if self.original_host.is_some()
-            && self.headers.get_all(http::header::HOST) != before.get_all(http::header::HOST)
-        {
-            self.original_host = None;
+        if self.headers.get_all(http::header::HOST) != before.get_all(http::header::HOST) {
+            self.ambiguous_authority = uri_and_host_conflict(&self.uri, &self.headers);
         }
         if self.form_data.get().is_some()
             && self.headers.get_all(CONTENT_TYPE) != before.get_all(CONTENT_TYPE)

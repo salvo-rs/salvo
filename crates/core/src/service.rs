@@ -738,6 +738,8 @@ fn reconcile_host(request: &mut Request) {
     let mut values = request.headers().get_all(HOST).iter();
     let first = values.next();
     let single_host = first.filter(|_| values.next().is_none());
+    let conflicted = single_host
+        .is_none_or(|v| !v.is_empty() && !v.as_bytes().eq_ignore_ascii_case(host.as_bytes()));
     if single_host.is_some_and(|v| v.as_bytes() == host.as_bytes()) {
         return;
     }
@@ -746,9 +748,10 @@ fn reconcile_host(request: &mut Request) {
     if !has_invalid_authority(request)
         && let Ok(value) = HeaderValue::from_str(host)
     {
-        let previous = single_host.filter(|v| !v.is_empty()).cloned();
         request.headers_mut().insert(HOST, value);
-        request.original_host = previous;
+        if conflicted {
+            request.ambiguous_authority = true;
+        }
     }
 }
 
@@ -787,35 +790,28 @@ mod tests {
     #[test]
     fn ingress_host_follows_explicit_authority_only() {
         use http::header::HOST;
-        for (target, expected, expected_original) in [
-            (
-                "https://example.org:8443/path",
-                "example.org:8443",
-                Some("original.example"),
-            ),
-            (
-                "https://[::1]:8443/path",
-                "[::1]:8443",
-                Some("original.example"),
-            ),
-            ("/relative", "original.example", None),
+        for (target, expected, expected_ambiguous) in [
+            ("https://example.org:8443/path", "example.org:8443", true),
+            ("https://[::1]:8443/path", "[::1]:8443", true),
+            ("https://Original.Example/path", "Original.Example", false),
+            ("/relative", "original.example", false),
             (
                 "http://admin.internal:x@evil.com/secret",
                 "original.example",
-                None,
+                true,
             ),
-            ("http://example.org:99999/path", "original.example", None),
-            ("http://example.org:/path", "original.example", None),
+            ("http://example.org:99999/path", "original.example", true),
+            ("http://example.org:/path", "original.example", true),
         ] {
             let mut req = Request::new();
-            req.set_uri(target.parse().unwrap());
             req.headers_mut()
                 .insert(HOST, "original.example".parse().unwrap());
+            req.set_uri(target.parse().unwrap());
             super::reconcile_host(&mut req);
             assert_eq!(req.headers()[HOST], expected);
             assert_eq!(
-                req.original_host().and_then(|v| v.to_str().ok()),
-                expected_original,
+                req.has_ambiguous_authority(),
+                expected_ambiguous,
                 "target={target}"
             );
         }

@@ -171,27 +171,26 @@ impl Handler for ForceHttps {
             }
             Some(Cow::Borrowed(host))
         } else if self.trust_host_header {
+            if req.has_ambiguous_authority() {
+                fail_bad_request(res, ctrl);
+                return;
+            }
             let mut host_headers = req.headers().get_all(header::HOST).iter();
             let first_host = host_headers.next();
             if first_host.is_some() && host_headers.next().is_some() {
                 fail_bad_request(res, ctrl);
                 return;
             }
-            // Prefer the wire `Host` header captured before transport ingress reconciled
-            // an HTTP/1.1 absolute-form request target (`GET http://evil.example/ HTTP/1.1`),
-            // then the current `Host` header, falling back to `:authority` only when no
-            // `Host` header is present (HTTP/2+ deployments).
-            if let Some(orig) = req.original_host() {
-                let Ok(host_str) = orig.to_str() else {
-                    fail_bad_request(res, ctrl);
-                    return;
-                };
-                if !is_valid_redirect_authority(host_str) {
-                    fail_bad_request(res, ctrl);
-                    return;
-                }
-                Some(Cow::Owned(host_str.to_owned()))
-            } else if let Some(host_val) = first_host {
+            let uri_authority = req.uri().authority().map(|a| a.as_str().to_owned());
+            if let (Some(auth_str), Some(host_val)) = (uri_authority.as_deref(), first_host)
+                && !host_val
+                    .as_bytes()
+                    .eq_ignore_ascii_case(auth_str.as_bytes())
+            {
+                fail_bad_request(res, ctrl);
+                return;
+            }
+            if let Some(host_val) = first_host {
                 let Ok(host_str) = host_val.to_str() else {
                     fail_bad_request(res, ctrl);
                     return;
@@ -201,13 +200,12 @@ impl Handler for ForceHttps {
                     return;
                 }
                 Some(Cow::Owned(host_str.to_owned()))
-            } else if let Some(authority) = req.uri().authority() {
-                let auth_str = authority.as_str();
-                if !is_valid_redirect_authority(auth_str) {
+            } else if let Some(auth_str) = uri_authority {
+                if !is_valid_redirect_authority(&auth_str) {
                     fail_bad_request(res, ctrl);
                     return;
                 }
-                Some(Cow::Owned(auth_str.to_owned()))
+                Some(Cow::Owned(auth_str))
             } else {
                 fail_bad_request(res, ctrl);
                 return;
@@ -391,38 +389,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_redirect_handler_prefers_host_over_uri_authority() {
-        // Simulate an HTTP/1.1 absolute-form request where the request-line
-        // authority points at an attacker-controlled host but the trusted
-        // proxy has validated/rewritten the `Host` header to a safe value.
-        // The redirect must follow the validated `Host`, not the URI.
-        let router =
-            Router::with_hoop(ForceHttps::new().trust_host_header(true)).goal(hello);
-        let response = TestClient::get("http://evil.example/")
+    async fn test_redirect_handler_rejects_conflicting_uri_authority_and_host() {
+        // When an HTTP/1.1 absolute-form request carries conflicting request-target
+        // authority and `Host` header values, `trust_host_header(true)` (without
+        // `canonical_host`) must fail closed with 400 Bad Request rather than
+        // guessing between two competing authority sources.
+        let router = Router::with_hoop(leak_plaintext)
+            .hoop(ForceHttps::new().trust_host_header(true))
+            .goal(hello);
+        let mut response = TestClient::get("http://evil.example/")
             .add_header(HOST, "public.example", true)
             .send(router)
             .await;
 
-        assert_eq!(response.status_code, Some(StatusCode::PERMANENT_REDIRECT));
-        assert_eq!(
-            response.headers().get(LOCATION),
-            Some(&"https://public.example/".parse().unwrap())
+        assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(!response.headers().contains_key(LOCATION));
+        assert_ne!(
+            response.take_string().await.unwrap_or_default(),
+            "leaked plaintext"
         );
     }
 
     #[tokio::test]
     async fn test_redirect_handler_uses_canonical_host() {
-        let router = Router::with_hoop(ForceHttps::new().canonical_host("public.example.com"))
+        use salvo_core::conn::{ConnCtrl, SocketAddr};
+        use salvo_core::http::ReqBody;
+        use salvo_core::hyper::service::Service as _;
+
+        let router = Router::with_path("hello")
+            .hoop(ForceHttps::new().canonical_host("public.example.com"))
             .goal(hello);
-        let response = TestClient::get("http://127.0.0.1:8698/")
+        let service = Service::new(router);
+        let response = TestClient::get("http://evil.example:8698/hello?x=1")
             .add_header(HOST, "attacker.example", true)
-            .send(router)
+            .send(&service)
             .await;
 
         assert_eq!(response.status_code, Some(StatusCode::PERMANENT_REDIRECT));
         assert_eq!(
             response.headers().get(LOCATION),
-            Some(&"https://public.example.com/".parse().unwrap())
+            Some(&"https://public.example.com/hello?x=1".parse().unwrap())
+        );
+
+        let handler = service.hyper_handler(
+            SocketAddr::Unknown,
+            SocketAddr::Unknown,
+            Scheme::HTTP,
+            None,
+            ConnCtrl::new(),
+            None,
+        );
+        let hyper_req = salvo_core::hyper::Request::builder()
+            .uri("http://evil.example/hello?x=1")
+            .header(HOST, "other.example")
+            .body(ReqBody::None)
+            .unwrap();
+        let hyper_res = handler.call(hyper_req).await.unwrap();
+        assert_eq!(hyper_res.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            hyper_res.headers()[LOCATION],
+            "https://public.example.com/hello?x=1"
         );
     }
 
@@ -483,15 +509,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hyper_handler_ingress_preserves_validated_wire_host_over_absolute_form_uri() {
+    async fn hyper_handler_and_tower_passthrough_reject_ambiguous_authority_while_allowing_matching() {
         use salvo_core::conn::{ConnCtrl, SocketAddr};
         use salvo_core::http::ReqBody;
         use salvo_core::hyper::service::Service as _;
 
         let service = Service::new(
             Router::with_path("hello")
-                .get(hello)
-                .hoop(ForceHttps::new().trust_host_header(true)),
+                .hoop(leak_plaintext)
+                .hoop(ForceHttps::new().trust_host_header(true))
+                .get(hello),
         );
         let handler = service.hyper_handler(
             SocketAddr::Unknown,
@@ -502,16 +529,67 @@ mod tests {
             None,
         );
 
-        // Over real Hyper transport ingress, `GET http://evil.example/hello HTTP/1.1`
-        // with proxy-validated `Host: public.example` must redirect to `public.example`.
-        let req = salvo_core::hyper::Request::builder()
+        // 1. Conflicting absolute-form `GET http://evil.example/hello HTTP/1.1` + `Host: public.example`
+        //    must fail closed with 400 Bad Request and no Location header.
+        let conflict = salvo_core::hyper::Request::builder()
             .uri("http://evil.example/hello?x=1")
             .header(HOST, "public.example")
             .body(ReqBody::None)
             .unwrap();
-        let res = handler.call(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::PERMANENT_REDIRECT);
-        assert_eq!(res.headers()[LOCATION], "https://public.example/hello?x=1");
+        let res = handler.call(conflict).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!res.headers().contains_key(LOCATION));
+
+        // 2. Origin-form `GET /hello?x=1 HTTP/1.1` + `Host: public.example` and case-insensitively
+        //    matching absolute-form `GET http://Public.Example/hello?x=1` + `Host: public.example`
+        //    both redirect cleanly with 308.
+        for (uri, expected_loc) in [
+            ("/hello?x=1", "https://public.example/hello?x=1"),
+            (
+                "http://Public.Example/hello?x=1",
+                "https://Public.Example/hello?x=1",
+            ),
+        ] {
+            let ok_req = salvo_core::hyper::Request::builder()
+                .uri(uri)
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let ok_res = handler.call(ok_req).await.unwrap();
+            assert_eq!(ok_res.status(), StatusCode::PERMANENT_REDIRECT, "uri={uri}");
+            assert_eq!(ok_res.headers()[LOCATION], expected_loc, "uri={uri}");
+        }
+
+        // 3. Passing through a no-op Tower layer (`Identity`) preserves `ambiguous_authority`
+        //    across `strip_to_hyper` / `merge_hyper` so `ForceHttps` still fails closed with 400.
+        #[cfg(feature = "tower-compat")]
+        {
+            use crate::tower_compat::TowerLayerCompat as _;
+
+            let tower_service = Service::new(
+                Router::with_path("hello")
+                    .hoop(tower::layer::util::Identity::new().compat())
+                    .hoop(leak_plaintext)
+                    .hoop(ForceHttps::new().trust_host_header(true))
+                    .get(hello),
+            );
+            let tower_handler = tower_service.hyper_handler(
+                SocketAddr::Unknown,
+                SocketAddr::Unknown,
+                Scheme::HTTP,
+                None,
+                ConnCtrl::new(),
+                None,
+            );
+            let tower_conflict = salvo_core::hyper::Request::builder()
+                .uri("http://evil.example/hello?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let tower_res = tower_handler.call(tower_conflict).await.unwrap();
+            assert_eq!(tower_res.status(), StatusCode::BAD_REQUEST);
+            assert!(!tower_res.headers().contains_key(LOCATION));
+        }
     }
 
     #[tokio::test]
