@@ -337,10 +337,10 @@ impl CacheIssuer for RequestIssuer {
                         _ => segments.push(decoded),
                     }
                 }
-                let has_trailing_slash = !segments.is_empty()
-                    && (raw_path.ends_with('/')
-                        || raw_path.ends_with("/.")
-                        || raw_path.ends_with("/.."));
+                // Match `PathState::parse`'s `end_slash = path.ends_with('/')` so
+                // wildcard routes like `/files/{**rest}` keep `/files/a/.` (`rest = "a"`)
+                // distinct from `/files/a/` (`rest = "a/"`).
+                let has_trailing_slash = raw_path.ends_with('/');
                 push_component(&mut key, if has_trailing_slash { "/" } else { "" });
                 let _ = write!(key, "{}:", segments.len());
                 for seg in &segments {
@@ -3005,6 +3005,12 @@ mod tests {
             }
         }
 
+        #[handler]
+        async fn tail_echo(req: &mut Request, res: &mut Response) {
+            let rest = req.param::<String>("**rest").unwrap_or_default();
+            res.render(format!("rest={rest}"));
+        }
+
         // 1. Default `RequestIssuer::new()` preserves raw `req.uri().path()`, keeping
         // `/items/%2F` vs `/items/%252F` and `/dir` vs `/dir/` completely distinct.
         let default_issuer = RequestIssuer::new();
@@ -3034,6 +3040,7 @@ mod tests {
             let router = Router::new()
                 .hoop(cache)
                 .push(Router::with_path("items/{id}").get(item_echo))
+                .push(Router::with_path("files/{**rest}").get(tail_echo))
                 .push(Router::with_path("dir").get(dir_handler));
             let service = Service::new(router);
 
@@ -3048,6 +3055,24 @@ mod tests {
             assert_eq!(
                 r2.take_string().await.unwrap(),
                 "id=%2F",
+                "normalize={normalize}"
+            );
+
+            let mut r_dot = TestClient::get("http://localhost/files/a/.")
+                .send(&service)
+                .await;
+            assert_eq!(
+                r_dot.take_string().await.unwrap(),
+                "rest=a",
+                "normalize={normalize}"
+            );
+
+            let mut r_slash = TestClient::get("http://localhost/files/a/")
+                .send(&service)
+                .await;
+            assert_eq!(
+                r_slash.take_string().await.unwrap(),
+                "rest=a/",
                 "normalize={normalize}"
             );
 
