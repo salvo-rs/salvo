@@ -342,6 +342,19 @@ impl TusOptions {
             normalized_path.as_str()
         };
 
+        if self.respect_forwarded_headers
+            && trusted_proxy_hops.is_none()
+            && ((!self.relative_location && self.canonical_origin.is_none())
+                || self.generate_url_function.is_some())
+        {
+            tracing::warn!(
+                "Tus is configured with `respect_forwarded_headers(true)` without \
+                 `trusted_proxy_hops(N)` or `canonical_origin(...)`; leftmost Forwarded / \
+                 X-Forwarded-* entries can be spoofed by clients. Configure \
+                 `Tus::trusted_proxy_hops(N)` or `Tus::absolute_location(\"https://your.host\")`."
+            );
+        }
+
         let HostProto { proto, host } = Self::extract_host_and_proto(
             req.headers(),
             self.respect_forwarded_headers,
@@ -1230,5 +1243,26 @@ mod tests {
             options.generate_upload_url(&mut req, "abc123").unwrap(),
             "HTTPS://[::1]:8443/tus-files/abc123"
         );
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_generate_upload_url_warns_when_forwarded_headers_lack_trusted_proxy_hops() {
+        let options = TusOptions {
+            relative_location: false,
+            respect_forwarded_headers: true,
+            ..TusOptions::default()
+        };
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert("x-forwarded-host", "uploads.example".parse().unwrap());
+        req.headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+
+        let url = options
+            .generate_upload_url_with_trusted_hops(&mut req, "id1", None)
+            .unwrap();
+        assert_eq!(url, "https://uploads.example/tus-files/id1");
+        assert!(logs_contain("trusted_proxy_hops"));
     }
 }

@@ -96,10 +96,13 @@ use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::{Stream, StreamExt};
 use futures_util::{FutureExt, TryFutureExt, future};
 use hyper::upgrade::OnUpgrade;
-use salvo_core::http::header::{ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE};
+use salvo_core::http::header::{
+    HOST, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+};
 use salvo_core::http::headers::{
     Connection, HeaderMapExt, SecWebsocketAccept, SecWebsocketKey, Upgrade,
 };
+use salvo_core::http::uri::{Authority, Scheme, Uri};
 use salvo_core::http::{Method, StatusCode, StatusError};
 use salvo_core::rt::tokio::TokioIo;
 use salvo_core::{Error, Request, Response};
@@ -172,6 +175,8 @@ impl Debug for WebSocketUpgrade {
 enum OriginCheck {
     /// Exact, case-insensitive match against an allowlist; a missing `Origin` is rejected.
     Allowlist(Vec<String>),
+    /// Require a single valid `http`/`https` `Origin` matching the request's host/port and scheme security level.
+    SameOrigin,
     /// Custom predicate over the optional `Origin` header value.
     Predicate(Box<dyn Fn(Option<&str>) -> bool + Send + Sync>),
 }
@@ -180,17 +185,131 @@ impl Debug for OriginCheck {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Allowlist(list) => f.debug_tuple("Allowlist").field(list).finish(),
+            Self::SameOrigin => f.write_str("SameOrigin"),
             Self::Predicate(_) => f.write_str("Predicate(..)"),
         }
     }
 }
 
+fn parse_strict_http_authority(raw: &str) -> Option<Authority> {
+    if raw.is_empty()
+        || raw.contains(['@', '/', '\\', '?', '#'])
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let authority = raw.parse::<Authority>().ok()?;
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    if host.starts_with('[')
+        && !host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return None;
+    }
+    let rest = &raw[host.len()..];
+    if !rest.is_empty()
+        && !rest.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && authority.port_u16().is_some()
+        })
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+fn request_matches_same_origin(origin: Option<&str>, req: &Request) -> bool {
+    let Some(raw_origin) = origin else {
+        return false;
+    };
+    if raw_origin.is_empty()
+        || raw_origin
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let Some((raw_scheme, raw_authority)) = raw_origin.split_once("://") else {
+        return false;
+    };
+    let origin_is_https = if raw_scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if raw_scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return false;
+    };
+    // Ensure `Origin` carries only `scheme://host[:port]` without userinfo, path, query, or fragment.
+    let Some(origin_auth) = parse_strict_http_authority(raw_authority) else {
+        return false;
+    };
+    let Ok(origin_uri) = raw_origin.parse::<Uri>() else {
+        return false;
+    };
+    if origin_uri.scheme().is_none() || origin_uri.authority().is_none() {
+        return false;
+    }
+
+    // Never permit an `http://` origin against a direct or proxy-marked `https` connection.
+    if req.scheme() == &Scheme::HTTPS && !origin_is_https {
+        return false;
+    }
+
+    let mut host_headers = req.headers().get_all(HOST).iter();
+    let target_auth = if let Some(first_host) = host_headers.next() {
+        if host_headers.next().is_some() {
+            return false;
+        }
+        let Ok(host_str) = first_host.to_str() else {
+            return false;
+        };
+        let Some(parsed) = parse_strict_http_authority(host_str) else {
+            return false;
+        };
+        parsed
+    } else if let Some(uri_auth) = req.uri().authority() {
+        let Some(parsed) = parse_strict_http_authority(uri_auth.as_str()) else {
+            return false;
+        };
+        parsed
+    } else {
+        return false;
+    };
+
+    let origin_port = origin_auth
+        .port_u16()
+        .unwrap_or(if origin_is_https { 443 } else { 80 });
+    let target_port = target_auth.port_u16().unwrap_or(
+        if req.scheme() == &Scheme::HTTPS || origin_is_https {
+            443
+        } else {
+            80
+        },
+    );
+
+    origin_auth.host().eq_ignore_ascii_case(target_auth.host()) && origin_port == target_port
+}
+
 impl OriginCheck {
+    #[cfg(test)]
     fn allows(&self, origin: Option<&str>) -> bool {
+        self.allows_request(origin, &Request::default())
+    }
+
+    fn allows_request(&self, origin: Option<&str>, req: &Request) -> bool {
         match self {
             Self::Allowlist(list) => {
                 origin.is_some_and(|o| list.iter().any(|allowed| allowed.eq_ignore_ascii_case(o)))
             }
+            Self::SameOrigin => request_matches_same_origin(origin, req),
             Self::Predicate(predicate) => predicate(origin),
         }
     }
@@ -219,9 +338,27 @@ impl WebSocketUpgrade {
     }
 
     /// Creates a new `WebSocketUpgrade` with config.
+    ///
+    /// If `config.max_write_buffer_size` is left at `tungstenite`'s unbounded default
+    /// (`usize::MAX`), Salvo clamps it to a finite backpressure bound (`4 MiB`, or
+    /// `write_buffer_size + 4 MiB` when `write_buffer_size >= 4 MiB`) so stalled peers
+    /// cannot cause unbounded outbound buffer growth. Call
+    /// [`Self::max_write_buffer_size`] to configure a larger explicit finite limit (e.g.
+    /// `64 * 1024 * 1024`), or [`Self::with_unbounded_write_buffer`] if unbounded
+    /// buffering is explicitly required.
     #[inline]
     #[must_use]
-    pub fn with_config(config: WebSocketConfig) -> Self {
+    pub fn with_config(mut config: WebSocketConfig) -> Self {
+        if config.max_write_buffer_size == usize::MAX {
+            config.max_write_buffer_size =
+                if config.write_buffer_size < DEFAULT_MAX_WRITE_BUFFER_SIZE {
+                    DEFAULT_MAX_WRITE_BUFFER_SIZE
+                } else {
+                    config
+                        .write_buffer_size
+                        .saturating_add(DEFAULT_MAX_WRITE_BUFFER_SIZE)
+                };
+        }
         Self {
             config: Some(config),
             protocols: Vec::new(),
@@ -230,6 +367,22 @@ impl WebSocketUpgrade {
             ping_interval: None,
             pong_timeout: None,
         }
+    }
+
+    /// Explicitly disable the outbound write-buffer backpressure limit (`usize::MAX`).
+    ///
+    /// # Security Warning
+    ///
+    /// Disabling write-buffer bounds allows stalled or slow clients to accumulate
+    /// unbounded queued frames in server memory. Prefer setting a large finite cap via
+    /// [`Self::max_write_buffer_size`] (such as `64 * 1024 * 1024`) instead.
+    #[inline]
+    #[must_use]
+    pub fn with_unbounded_write_buffer(mut self) -> Self {
+        self.config
+            .get_or_insert_with(default_websocket_config)
+            .max_write_buffer_size = usize::MAX;
+        self
     }
 
     /// Set the list of supported `Sec-WebSocket-Protocol` values.
@@ -323,6 +476,20 @@ impl WebSocketUpgrade {
         self.origin_check = Some(OriginCheck::Allowlist(
             origins.iter().map(|s| (*s).to_owned()).collect(),
         ));
+        self
+    }
+
+    /// Require a single `Origin` header whose `http`/`https` host and effective port
+    /// match the request's validated `Host` header (or URI authority) and do not
+    /// downgrade an `https` connection to an `http://` origin.
+    ///
+    /// Missing, malformed, or cross-origin `Origin` headers are rejected with
+    /// `403 Forbidden`, preventing Cross-Site WebSocket Hijacking (CSWSH) from
+    /// third-party web pages.
+    #[inline]
+    #[must_use]
+    pub fn require_same_origin(mut self) -> Self {
+        self.origin_check = Some(OriginCheck::SameOrigin);
         self
     }
 
@@ -551,7 +718,7 @@ impl WebSocketUpgrade {
 
         if let Some(check) = &self.origin_check {
             let origin = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok());
-            if !check.allows(origin) {
+            if !check.allows_request(origin, req) {
                 tracing::debug!(?origin, "rejecting websocket upgrade: origin not allowed");
                 return Err(StatusError::forbidden().brief("websocket origin not allowed"));
             }
@@ -2759,6 +2926,143 @@ mod tests {
 
             drop(raw);
             server_task.abort();
+        }
+    }
+
+    #[test]
+    fn with_config_clamps_unbounded_write_buffer_unless_explicitly_opted_out() {
+        let ws_default = WebSocketUpgrade::with_config(WebSocketConfig::default());
+        assert_eq!(
+            ws_default.config.unwrap().max_write_buffer_size,
+            DEFAULT_MAX_WRITE_BUFFER_SIZE
+        );
+
+        let mut large_min = WebSocketConfig::default();
+        large_min.write_buffer_size = 8 * 1024 * 1024;
+        let ws_large = WebSocketUpgrade::with_config(large_min);
+        assert_eq!(
+            ws_large.config.unwrap().max_write_buffer_size,
+            8 * 1024 * 1024 + DEFAULT_MAX_WRITE_BUFFER_SIZE
+        );
+
+        let mut explicit = WebSocketConfig::default();
+        explicit.max_write_buffer_size = 16 * 1024 * 1024;
+        let ws_explicit = WebSocketUpgrade::with_config(explicit);
+        assert_eq!(
+            ws_explicit.config.unwrap().max_write_buffer_size,
+            16 * 1024 * 1024
+        );
+
+        let ws_unbounded = WebSocketUpgrade::new().with_unbounded_write_buffer();
+        assert_eq!(ws_unbounded.config.unwrap().max_write_buffer_size, usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn require_same_origin_enforces_host_port_and_https_scheme_across_direct_and_proxy_cases() {
+        fn build_ws_req(
+            url: &str,
+            host_header: Option<&str>,
+            origin_header: Option<&str>,
+        ) -> Request {
+            let mut builder = salvo_core::test::TestClient::get(url)
+                .add_header("connection", "upgrade", true)
+                .add_header("upgrade", "websocket", true)
+                .add_header("sec-websocket-version", "13", true)
+                .add_header("sec-websocket-key", "6D69KGBOr4Re+Nj6zx9aQA==", true);
+            if let Some(host) = host_header {
+                builder = builder.add_header("host", host, true);
+            }
+            if let Some(origin) = origin_header {
+                builder = builder.add_header("origin", origin, true);
+            }
+            let mut req = builder.build();
+            *req.version_mut() = salvo_core::http::Version::HTTP_11;
+            req
+        }
+
+        let upgrader = WebSocketUpgrade::new().require_same_origin();
+        assert!(format!("{upgrader:?}").contains("SameOrigin"));
+
+        // 1. Direct HTTP: matching default/explicit ports and IPv6 pass origin check (and then
+        //    hit missing `OnUpgrade` -> 400 rather than 403 Forbidden).
+        for (url, host, origin) in [
+            ("http://app.example/ws", Some("app.example"), "http://app.example"),
+            ("http://app.example/ws", Some("app.example"), "http://APP.EXAMPLE:80"),
+            (
+                "http://app.example:8080/ws",
+                Some("app.example:8080"),
+                "http://app.example:8080",
+            ),
+            ("http://[::1]:8080/ws", Some("[::1]:8080"), "http://[::1]:8080"),
+            // TLS-terminating reverse proxy forwarding `Host: app.example` over HTTP to backend
+            ("http://app.example/ws", Some("app.example"), "https://app.example"),
+            ("http://app.example/ws", Some("app.example"), "https://app.example:443"),
+        ] {
+            let mut req = build_ws_req(url, host, Some(origin));
+            let mut res = Response::new();
+            let err = upgrader
+                .upgrade(&mut req, &mut res, |_ws| async {})
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                StatusCode::BAD_REQUEST,
+                "expected same-origin check to pass for url={url} host={host:?} origin={origin}"
+            );
+        }
+
+        // 2. Direct HTTPS: `https://` passes, while downgraded `http://` is rejected with 403!
+        let mut https_ok = build_ws_req(
+            "https://app.example/ws",
+            Some("app.example"),
+            Some("https://app.example"),
+        );
+        assert_eq!(
+            upgrader
+                .upgrade(&mut https_ok, &mut Response::new(), |_ws| async {})
+                .await
+                .unwrap_err()
+                .code,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut https_downgrade = build_ws_req(
+            "https://app.example/ws",
+            Some("app.example"),
+            Some("http://app.example"),
+        );
+        assert_eq!(
+            upgrader
+                .upgrade(&mut https_downgrade, &mut Response::new(), |_ws| async {})
+                .await
+                .unwrap_err()
+                .code,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Missing, cross-origin, port-mismatched, userinfo, path-suffixed, or `null` Origins -> 403.
+        for bad_origin in [
+            None,
+            Some("null"),
+            Some("http://evil.example"),
+            Some("https://evil.example"),
+            Some("http://app.example:8080"),
+            Some("https://app.example:8443"),
+            Some("http://app.example@evil.example"),
+            Some("http://app.example/extra"),
+            Some("http://app.example?q=1"),
+            Some("ws://app.example"),
+        ] {
+            let mut req = build_ws_req("http://app.example/ws", Some("app.example"), bad_origin);
+            let err = upgrader
+                .upgrade(&mut req, &mut Response::new(), |_ws| async {})
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                StatusCode::FORBIDDEN,
+                "expected 403 Forbidden for origin={bad_origin:?}"
+            );
         }
     }
 }
