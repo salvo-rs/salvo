@@ -247,9 +247,21 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         };
 
         if let Err(e) = store.create(upload.clone()).await {
-            res.status_code = Some(e.status());
-            return;
-        };
+            let retry_err = if matches!(e, TusError::PayloadTooLarge)
+                && store
+                    .delete_expired(opts.locker.as_ref())
+                    .await
+                    .is_ok_and(|removed| removed > 0)
+            {
+                store.create(upload.clone()).await.err()
+            } else {
+                Some(e)
+            };
+            if let Some(err) = retry_err {
+                res.status_code = Some(err.status());
+                return;
+            }
+        }
 
         if creation_with_upload {
             let body = req.take_body();

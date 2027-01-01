@@ -51,12 +51,33 @@ pub fn is_safe_upload_id(id: &str) -> bool {
 }
 
 fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    let numbered = stem.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    }) && matches!(
+        stem.get(3..),
+        Some(
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
+        )
+    );
+    numbered
+        || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .any(|r| stem.eq_ignore_ascii_case(r))
 }
 
 /// Sanitize a path component to remove potentially dangerous sequences.
@@ -325,8 +346,35 @@ mod tests {
         assert_eq!(sanitize_path_component("file\nname"), None);
         assert_eq!(sanitize_path_component("file\x1fname"), None);
         for bad in [
-            "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "file.", "file.. ", "CON", "con.txt", "PRN",
-            "AUX.log", "NUL", "COM1", "com9.dat", "LPT1", "lpt9.txt",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "file.",
+            "file.. ",
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "CON.. .txt",
+            "PRN",
+            "AUX.log",
+            "NUL",
+            "CONIN$",
+            "conin$.txt",
+            "CONOUT$",
+            "conout$ .log",
+            "COM1",
+            "com9.dat",
+            "COM\u{00b9}",
+            "com\u{00b2}.txt",
+            "COM\u{00b3} .bin",
+            "LPT1",
+            "lpt9.txt",
+            "LPT\u{00b9}",
+            "lpt\u{00b2}.dat",
+            "LPT\u{00b3}",
         ] {
             assert_eq!(
                 sanitize_path_component(bad),

@@ -133,6 +133,8 @@ impl From<MetaUpload> for UploadInfo {
 pub struct DiskStore {
     root: PathBuf,
     expiration: Option<std::time::Duration>,
+    max_uploads: Option<usize>,
+    create_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     checkpoint: Option<std::sync::Arc<CancellationCheckpoint>>,
 }
@@ -169,6 +171,8 @@ impl DiskStore {
         Self {
             root: "./tus-upload-files".into(),
             expiration: None,
+            max_uploads: None,
+            create_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             checkpoint: None,
         }
@@ -191,6 +195,39 @@ impl DiskStore {
     pub fn expiration(mut self, expiration: std::time::Duration) -> Self {
         self.expiration = (!expiration.is_zero()).then_some(expiration);
         self
+    }
+
+    /// Sets an upper bound on the number of active uploads stored on disk.
+    ///
+    /// When [`DataStore::create`] is called at or above `max_uploads`, creation is
+    /// rejected with [`TusError::PayloadTooLarge`]. The [`Tus`](crate::Tus) `POST`
+    /// creation handler (and [`Self::create_with_locker`]) sweeps expired unfinished
+    /// uploads under [`Locker`](crate::Locker) protection before retrying once.
+    #[must_use]
+    pub fn max_uploads(mut self, max_uploads: usize) -> Self {
+        self.max_uploads = Some(max_uploads);
+        self
+    }
+
+    /// Creates a new upload record, sweeping expired unfinished uploads under `locker`
+    /// protection first if [`Self::max_uploads`] is currently reached.
+    pub async fn create_with_locker(
+        &self,
+        file: UploadInfo,
+        locker: &dyn crate::Locker,
+    ) -> TusResult<UploadInfo> {
+        match self.create(file.clone()).await {
+            Err(TusError::PayloadTooLarge)
+                if self.expiration.is_some()
+                    && self
+                        .sweep_expired(locker)
+                        .await
+                        .is_ok_and(|removed| removed > 0) =>
+            {
+                self.create(file).await
+            }
+            other => other,
+        }
     }
 
     #[cfg(test)]
@@ -598,6 +635,38 @@ impl DiskStore {
         self.remove_meta_owned_files(id, meta).await
     }
 
+    async fn count_stored_uploads(&self) -> TusResult<usize> {
+        let mut entries = match fs::read_dir(self.root.join("metadata")).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(TusError::Internal(err.to_string())),
+        };
+        let mut count = 0usize;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| TusError::Internal(err.to_string()))?
+        {
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(TusError::Internal(err.to_string())),
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            if file_name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(is_safe_upload_id)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
     async fn sweep_expired(&self, locker: &dyn crate::Locker) -> TusResult<u32> {
         if self.expiration.is_none() {
             return Ok(0);
@@ -692,6 +761,25 @@ impl DataStore for DiskStore {
     async fn create(&self, file: UploadInfo) -> TusResult<UploadInfo> {
         Self::ensure_safe_upload_id(&file.id)?;
         self.ensure_root().await?;
+
+        let _create_guard = if self.max_uploads.is_some() {
+            Some(self.create_gate.lock().await)
+        } else {
+            None
+        };
+
+        if let Some(max_uploads) = self.max_uploads {
+            // Preserve duplicate-ID collision errors before checking capacity.
+            match fs::symlink_metadata(self.meta_path(&file.id)).await {
+                Ok(_) => return Err(TusError::Internal("upload ID already exists".into())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(TusError::Internal(error.to_string())),
+            }
+            let active = self.count_stored_uploads().await?;
+            if active >= max_uploads {
+                return Err(TusError::PayloadTooLarge);
+            }
+        }
 
         let data_path = self.data_path(&file.id);
         let mut upload = file;
@@ -2658,5 +2746,192 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(preserved.offset, Some(4));
+    }
+
+    #[tokio::test]
+    async fn test_disk_store_max_uploads_enforces_cap_and_sweeps_expired_before_rejecting() {
+        use std::time::Duration;
+
+        let (_unused, temp_dir) = create_test_store();
+        let store = DiskStore::new()
+            .disk_root(temp_dir.path())
+            .expiration(Duration::from_secs(3600))
+            .max_uploads(2);
+
+        let now = chrono::Utc::now();
+        let expired = UploadInfo {
+            id: "slot-expired".to_owned(),
+            size: Some(64),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: (now - chrono::Duration::hours(3)).to_rfc3339(),
+        };
+        let fresh1 = UploadInfo {
+            id: "slot-fresh-1".to_owned(),
+            size: Some(64),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: now.to_rfc3339(),
+        };
+        let fresh2 = UploadInfo {
+            id: "slot-fresh-2".to_owned(),
+            size: Some(64),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: now.to_rfc3339(),
+        };
+        let overflow = UploadInfo {
+            id: "slot-overflow".to_owned(),
+            size: Some(64),
+            offset: Some(0),
+            metadata: None,
+            storage: None,
+            creation_date: now.to_rfc3339(),
+        };
+
+        let locker = crate::MemoryLocker::new();
+        store.create(expired).await.unwrap();
+        store.create(fresh1).await.unwrap();
+
+        // Direct `DataStore::create` without a `Locker` never unlinks expired files unlocked.
+        assert!(matches!(
+            store.create(fresh2.clone()).await,
+            Err(TusError::PayloadTooLarge)
+        ));
+        assert!(store.get_upload_file_info("slot-expired").await.is_ok());
+
+        // With `Locker` protection, creating `fresh2` safely sweeps `slot-expired` and succeeds!
+        store.create_with_locker(fresh2, &locker).await.unwrap();
+        assert!(matches!(
+            store.get_upload_file_info("slot-expired").await,
+            Err(TusError::NotFound)
+        ));
+
+        // Now 2 active non-expired uploads exist (`slot-fresh-1`, `slot-fresh-2`), so `overflow`
+        // is rejected with `TusError::PayloadTooLarge` and leaves no orphaned data file behind.
+        assert!(matches!(
+            store.create_with_locker(overflow.clone(), &locker).await,
+            Err(TusError::PayloadTooLarge)
+        ));
+        assert!(!store.data_path("slot-overflow").exists());
+
+        // Removing one upload frees a slot so `overflow` can now be created.
+        store.remove("slot-fresh-1").await.unwrap();
+        store.create(overflow).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_at_max_uploads_never_unlinks_locked_expired_upload_and_recovers_after_release() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use futures_util::stream;
+        use salvo_core::http::StatusCode;
+        use salvo_core::prelude::Service;
+        use salvo_core::test::TestClient;
+
+        #[derive(Clone, Default)]
+        struct TryMemoryLocker {
+            held: Arc<Mutex<HashSet<String>>>,
+        }
+        #[async_trait]
+        impl crate::Locker for TryMemoryLocker {
+            async fn lock(&self, id: &str) -> TusResult<crate::LockGuard> {
+                let mut held = self.held.lock().unwrap();
+                if !held.insert(id.to_owned()) {
+                    return Err(TusError::LockTimeout);
+                }
+                struct Release {
+                    held: Arc<Mutex<HashSet<String>>>,
+                    id: String,
+                }
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        self.held.lock().unwrap().remove(&self.id);
+                    }
+                }
+                Ok(crate::LockGuard::new(Release {
+                    held: Arc::clone(&self.held),
+                    id: id.to_owned(),
+                }))
+            }
+        }
+
+        let (_unused, temp_dir) = create_test_store();
+        let store = DiskStore::new()
+            .disk_root(temp_dir.path())
+            .expiration(Duration::from_millis(40))
+            .max_uploads(1);
+        let locker = TryMemoryLocker::default();
+        let tus = crate::Tus::new()
+            .path("/files")
+            .locker(locker.clone())
+            .store(store.clone());
+        let service = Service::new(tus.into_router());
+
+        // Create `"active-upload"` and write partial data while holding its write lock past
+        // expiration.
+        store
+            .create(UploadInfo {
+                id: "active-upload".to_owned(),
+                size: Some(8),
+                offset: Some(0),
+                metadata: None,
+                storage: None,
+                creation_date: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+        let active_guard = crate::Locker::write_lock(&locker, "active-upload")
+            .await
+            .unwrap();
+        store
+            .write(
+                "active-upload",
+                0,
+                Box::pin(stream::iter([Ok(Bytes::from_static(b"part"))])),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Concurrent `POST` while `"active-upload"` holds `write_lock` MUST fail with `413`
+        // without unlinking `"active-upload"`'s payload or metadata!
+        let blocked_post = TestClient::post("http://localhost/files")
+            .add_header("tus-resumable", crate::TUS_VERSION, true)
+            .add_header("upload-length", "16", true)
+            .send(&service)
+            .await;
+        assert_eq!(
+            blocked_post.status_code,
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+
+        let info = store.get_upload_file_info("active-upload").await.unwrap();
+        assert_eq!(info.offset, Some(4));
+        assert_eq!(
+            fs::read(store.data_path("active-upload")).await.unwrap(),
+            b"part"
+        );
+
+        // Once `"active-upload"` releases its lock (still unfinished & expired), a subsequent
+        // `POST` safely sweeps it under `Locker` and succeeds with `201 Created`!
+        drop(active_guard);
+
+        let ok_post = TestClient::post("http://localhost/files")
+            .add_header("tus-resumable", crate::TUS_VERSION, true)
+            .add_header("upload-length", "16", true)
+            .send(&service)
+            .await;
+        assert_eq!(ok_post.status_code, Some(StatusCode::CREATED));
+        assert!(matches!(
+            store.get_upload_file_info("active-upload").await,
+            Err(TusError::NotFound)
+        ));
     }
 }
