@@ -40,6 +40,22 @@ where
     }
 }
 
+async fn resolve_with_header_timeout<T>(
+    header_timeout: Option<Duration>,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    if let Some(timeout) = header_timeout {
+        if let Ok(resolved) = tokio::time::timeout(timeout, fut).await {
+            Some(resolved)
+        } else {
+            tracing::debug!("HTTP/3 request stream timed out waiting for HEADERS frame");
+            None
+        }
+    } else {
+        Some(fut.await)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 enum HandshakeTimeoutOverride {
     #[default]
@@ -151,6 +167,9 @@ impl Builder {
     ) -> IoResult<()> {
         let web_transport_handshake_timeout =
             self.effective_web_transport_handshake_timeout(hyper_handler.fuse_config);
+        let header_timeout = hyper_handler
+            .fuse_config
+            .and_then(|config| config.http1_header_timeout);
         let conn_ctrl = hyper_handler.conn_ctrl.clone();
         let crate::conn::quinn::QuinnConnection {
             inner,
@@ -245,7 +264,10 @@ impl Builder {
                         continue;
                     };
                     match accepted {
-                        Ok(Some(resolver)) => resolving.push(resolver.resolve_request()),
+                        Ok(Some(resolver)) => resolving.push(resolve_with_header_timeout(
+                            header_timeout,
+                            resolver.resolve_request(),
+                        )),
                         Ok(None) => {
                             accept_done = true;
                         }
@@ -261,7 +283,7 @@ impl Builder {
                     None
                 }
                 _ = raw_conn.closed(), if accept_done => return Ok(()),
-                resolved = resolving.next(), if !resolving.is_empty() => resolved,
+                resolved = resolving.next(), if !resolving.is_empty() => resolved.flatten(),
                 completed = requests.join_next(), if !requests.is_empty() => {
                     if let Some(Err(error)) = completed {
                         tracing::error!(?error, "HTTP/3 request task failed");
@@ -1103,6 +1125,26 @@ mod tests {
         assert_eq!(
             custom.effective_web_transport_handshake_timeout(Some(FuseConfig::default())),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_with_header_timeout_drops_stalled_header_resolution() {
+        assert_eq!(
+            resolve_with_header_timeout(
+                Some(Duration::from_millis(25)),
+                std::future::pending::<u32>(),
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            resolve_with_header_timeout(Some(Duration::from_secs(1)), async { 42u32 }).await,
+            Some(42)
+        );
+        assert_eq!(
+            resolve_with_header_timeout(None, async { 7u32 }).await,
+            Some(7)
         );
     }
 }

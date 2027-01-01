@@ -1,5 +1,6 @@
 //! rustls module
 use std::collections::HashMap;
+use std::fmt::{self, Debug, Formatter};
 use std::fs::File;
 use std::future::{Ready, ready};
 use std::io::{Error as IoError, Read, Result as IoResult};
@@ -21,7 +22,7 @@ use crate::{IntoVecString, conn::IntoConfigStream};
 use super::{read_trust_anchor, try_crypto_provider};
 
 /// Private key and certificate
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Keycert {
     /// Private key.
@@ -30,6 +31,16 @@ pub struct Keycert {
     pub cert: Vec<u8>,
     /// OCSP response.
     pub ocsp_resp: Vec<u8>,
+}
+
+impl Debug for Keycert {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keycert")
+            .field("key", &"[REDACTED]")
+            .field("cert", &self.cert)
+            .field("ocsp_resp", &self.ocsp_resp)
+            .finish()
+    }
 }
 
 impl Default for Keycert {
@@ -428,5 +439,23 @@ mod tests {
             .unwrap();
         assert_eq!(kc.key, b"new-key");
         assert_eq!(kc.cert, b"new-cert");
+    }
+
+    #[test]
+    fn keycert_debug_redacts_private_key_bytes() {
+        let secret_key = b"-----BEGIN PRIVATE KEY-----\nSUPER-SECRET\n-----END PRIVATE KEY-----";
+        let kc = Keycert::new()
+            .key(secret_key.to_vec())
+            .cert(b"public-cert".to_vec());
+        let formatted = format!("{kc:?}");
+        assert!(formatted.contains("[REDACTED]"), "{formatted}");
+        assert!(
+            !formatted.contains(&format!("{secret_key:?}")),
+            "Debug output must not contain private key byte slice: {formatted}"
+        );
+        assert!(
+            !formatted.contains("83, 85, 80, 69, 82"),
+            "Debug output must not leak raw private key bytes: {formatted}"
+        );
     }
 }

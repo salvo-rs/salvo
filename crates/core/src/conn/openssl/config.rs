@@ -15,10 +15,18 @@ use crate::conn::IntoConfigStream;
 pub use openssl::ssl::SslAcceptorBuilder;
 
 /// Private key and certificate
-#[derive(Debug)]
 pub struct Keycert {
     key: Vec<u8>,
     cert: Vec<u8>,
+}
+
+impl Debug for Keycert {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keycert")
+            .field("key", &"[REDACTED]")
+            .field("cert", &self.cert)
+            .finish()
+    }
 }
 
 impl Default for Keycert {
@@ -268,5 +276,23 @@ mod tests {
             .unwrap();
         assert_eq!(kc.key().unwrap(), b"new-key");
         assert_eq!(kc.cert().unwrap(), b"new-cert");
+    }
+
+    #[test]
+    fn keycert_debug_redacts_private_key_bytes() {
+        let secret_key = b"-----BEGIN PRIVATE KEY-----\nSUPER-SECRET\n-----END PRIVATE KEY-----";
+        let kc = Keycert::new()
+            .with_key(secret_key.to_vec())
+            .with_cert(b"public-cert".to_vec());
+        let formatted = format!("{kc:?}");
+        assert!(formatted.contains("[REDACTED]"), "{formatted}");
+        assert!(
+            !formatted.contains(&format!("{secret_key:?}")),
+            "Debug output must not contain private key byte slice: {formatted}"
+        );
+        assert!(
+            !formatted.contains("83, 85, 80, 69, 82"),
+            "Debug output must not leak raw private key bytes: {formatted}"
+        );
     }
 }

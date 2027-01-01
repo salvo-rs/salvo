@@ -37,6 +37,33 @@ use crate::rt::tokio::TokioExecutor;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+#[cfg(feature = "http1")]
+use std::sync::Arc;
+#[cfg(feature = "http1")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "http1")]
+struct FirstRequestTracker<S> {
+    inner: S,
+    first_dispatched: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "http1")]
+impl<S, Req> Service<Req> for FirstRequestTracker<S>
+where
+    S: Service<Req>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    #[inline]
+    fn call(&self, req: Req) -> Self::Future {
+        self.first_dispatched.store(true, Ordering::Release);
+        self.inner.call(req)
+    }
+}
+
 #[doc(hidden)]
 pub struct HttpBuilder {
     #[cfg(feature = "http1")]
@@ -71,7 +98,13 @@ impl HttpBuilder {
                 builder
             },
             #[cfg(feature = "http2")]
-            http2: http2::Builder::new(crate::rt::tokio::TokioExecutor::new()),
+            http2: {
+                let mut builder = http2::Builder::new(crate::rt::tokio::TokioExecutor::new());
+                builder.timer(crate::rt::tokio::TokioTimer::new());
+                builder.max_concurrent_streams(256);
+                builder.max_header_list_size(256 * 1024);
+                builder
+            },
             #[cfg(feature = "quinn")]
             quinn: crate::conn::quinn::Builder::new(),
         }
@@ -157,19 +190,26 @@ impl HttpBuilder {
                 #[cfg(feature = "http1")]
                 {
                     let mut http1 = self.http1.clone();
+                    let first_dispatched = Arc::new(AtomicBool::new(false));
+                    let first_header_deadline = fuse_config
+                        .and_then(|config| config.http1_header_timeout)
+                        .map(|timeout| detect_started + timeout);
                     // Only override Hyper's header-read timeout when the fuse actually asks for
                     // one. A disabled fuse (or a config with this timeout unset) leaves whatever
                     // the caller configured via `HttpBuilder` / `http1_mut()` intact instead of
-                    // silently clearing it.
+                    // silently clearing it. Pass the full `timeout` to Hyper so subsequent
+                    // keep-alive requests on this connection always receive the full budget,
+                    // while enforcing the remaining `detect_started + timeout` deadline on the
+                    // first request via `first_header_deadline` below.
                     if let Some(timeout) =
                         fuse_config.and_then(|config| config.http1_header_timeout)
                     {
-                        // When both protocols are enabled, the detection read already spent part
-                        // of this budget; subtract it so the whole header-read window stays a
-                        // single `http1_header_timeout` instead of restarting after detection.
-                        let timeout = timeout.saturating_sub(detect_started.elapsed());
                         http1.header_read_timeout(Some(timeout));
                     }
+                    let service = FirstRequestTracker {
+                        inner: service,
+                        first_dispatched: Arc::clone(&first_dispatched),
+                    };
                     let mut conn = http1
                         .serve_connection(TokioIo::new(socket), service)
                         .with_upgrades();
@@ -185,6 +225,22 @@ impl HttpBuilder {
                             if let Err(error) = result {
                                 tracing::debug!(?error, "HTTP/1 connection ended with an error");
                             }
+                            return Ok(());
+                        },
+                        _ = async {
+                            match first_header_deadline {
+                                Some(deadline)
+                                    if !first_dispatched.load(Ordering::Acquire) =>
+                                {
+                                    tokio::time::sleep_until(deadline).await;
+                                    if first_dispatched.load(Ordering::Acquire) {
+                                        pending::<()>().await;
+                                    }
+                                }
+                                _ => pending::<()>().await,
+                            }
+                        } => {
+                            tracing::debug!("closing HTTP/1 connection: initial request header read timed out");
                             return Ok(());
                         },
                         // Server-wide graceful shutdown stops HTTP keep-alive but
@@ -429,5 +485,157 @@ where
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[cfg(feature = "http1")]
+    #[tokio::test]
+    async fn http1_first_request_honors_combined_deadline_without_shrinking_keepalive_timeout() {
+        let builder = HttpBuilder::new();
+        let fuse =
+            Some(FuseConfig::disabled().with_http1_header_timeout(Duration::from_millis(280)));
+
+        // Case A: Slowloris request #1 sends "G" after 190ms (passing protocol detection)
+        // and stalls mid-headers -> must time out near the remaining ~90ms budget rather
+        // than getting a fresh 280ms window.
+        let (mut client_a, server_a) = tokio::io::duplex(4096);
+        let svc_a = service_fn(|_req: Request<HyperBody>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+        });
+        let started_a = tokio::time::Instant::now();
+        let conn_task_a = tokio::spawn({
+            let builder = HttpBuilder::new();
+            async move {
+                builder
+                    .serve_connection(server_a, svc_a, fuse, ConnCtrl::new(), None)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        client_a.write_all(b"G").await.unwrap();
+        let mut buf_a = [0u8; 64];
+        let n_a = tokio::time::timeout(Duration::from_millis(180), client_a.read(&mut buf_a))
+            .await
+            .expect("stalled first request must close within remaining initial deadline")
+            .unwrap();
+        assert_eq!(n_a, 0);
+        assert!(started_a.elapsed() < Duration::from_millis(400));
+        conn_task_a.await.unwrap().unwrap();
+
+        // Case B: Request #1 arrives after 210ms of the 280ms budget (leaving only ~70ms).
+        // After Request #1 completes, Request #2 takes 90ms idle + 80ms mid-headers = 170ms
+        // (> 70ms remainder, < 280ms full budget) and MUST succeed with 200 OK.
+        let (mut client_b, server_b) = tokio::io::duplex(4096);
+        let svc_b = service_fn(|req: Request<HyperBody>| async move {
+            let body = format!("ok:{}", req.uri().path());
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+        });
+        let conn_task_b = tokio::spawn(async move {
+            builder
+                .serve_connection(server_b, svc_b, fuse, ConnCtrl::new(), None)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(210)).await;
+        client_b
+            .write_all(b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = vec![0u8; 256];
+        let n1 = client_b.read(&mut resp1).await.unwrap();
+        let s1 = String::from_utf8_lossy(&resp1[..n1]);
+        assert!(
+            s1.contains("200 OK") && s1.contains("ok:/one"),
+            "resp1={s1}"
+        );
+
+        // Idle keep-alive gap (90ms > 70ms remainder) + 80ms mid-header pause = 170ms (< 280ms).
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        client_b.write_all(b"GET /two ").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client_b
+            .write_all(b"HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut resp2 = Vec::new();
+        client_b.read_to_end(&mut resp2).await.unwrap();
+        let s2 = String::from_utf8_lossy(&resp2);
+        assert!(
+            s2.contains("200 OK") && s2.contains("ok:/two"),
+            "resp2={s2}"
+        );
+        conn_task_b.await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn http2_builder_configures_timer_so_keep_alive_interval_does_not_panic() {
+        let mut builder = HttpBuilder::new();
+        builder
+            .http2
+            .keep_alive_interval(Some(Duration::from_millis(50)))
+            .keep_alive_timeout(Duration::from_millis(100));
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let svc = service_fn(|_req: Request<HyperBody>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"h2-ok"))))
+        });
+
+        let server_task = tokio::spawn(async move {
+            builder
+                .http2
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await
+        });
+
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            crate::rt::tokio::TokioExecutor::new(),
+            TokioIo::new(client_io),
+        )
+        .await
+        .unwrap();
+        let client_conn = tokio::spawn(conn);
+
+        sender.ready().await.unwrap();
+        let req = Request::builder()
+            .uri("http://localhost/ping")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), http::StatusCode::OK);
+        let _ = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap();
+
+        // Let at least two HTTP/2 keep-alive PING intervals fire on the timer.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        sender.ready().await.unwrap();
+        let req2 = Request::builder()
+            .uri("http://localhost/ping2")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let res2 = sender.send_request(req2).await.unwrap();
+        assert_eq!(res2.status(), http::StatusCode::OK);
+        let _ = http_body_util::BodyExt::collect(res2.into_body())
+            .await
+            .unwrap();
+
+        drop(sender);
+        client_conn.abort();
+        let _ = client_conn.await;
+        server_task.abort();
+        let _ = server_task.await;
     }
 }
