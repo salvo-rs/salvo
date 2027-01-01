@@ -21,7 +21,11 @@ concurrency:
 jobs:
   test:
     name: Check stable - x86_64-pc-windows-msvc
-    runs-on: windows-latest
+    runs-on: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          github.event_name == 'push' &&
+          vars.WINDOWS_AMD64_RUNNER ||
+          'windows-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +34,14 @@ jobs:
           toolchain: stable
       - name: Install openssl
         run: |
+          if (!$env:VCPKG_INSTALLATION_ROOT) {
+            $env:VCPKG_INSTALLATION_ROOT = Join-Path $env:RUNNER_TEMP 'vcpkg'
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_INSTALLATION_ROOT
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:PATH = "$env:VCPKG_INSTALLATION_ROOT;$env:PATH"
+          }
           echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
           vcpkg install openssl:x64-windows-static-md
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
