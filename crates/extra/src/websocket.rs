@@ -102,7 +102,7 @@ use salvo_core::http::header::{
 use salvo_core::http::headers::{
     Connection, HeaderMapExt, SecWebsocketAccept, SecWebsocketKey, Upgrade,
 };
-use salvo_core::http::uri::{Authority, Scheme, Uri};
+use salvo_core::http::uri::{Authority, Uri};
 use salvo_core::http::{Method, StatusCode, StatusError};
 use salvo_core::rt::tokio::TokioIo;
 use salvo_core::{Error, Request, Response};
@@ -175,7 +175,7 @@ impl Debug for WebSocketUpgrade {
 enum OriginCheck {
     /// Exact, case-insensitive match against an allowlist; a missing `Origin` is rejected.
     Allowlist(Vec<String>),
-    /// Require a single valid `http`/`https` `Origin` matching the request's host/port and scheme security level.
+    /// Require a single valid `http`/`https` `Origin` matching the request's scheme, host, and port.
     SameOrigin,
     /// Custom predicate over the optional `Origin` header value.
     Predicate(Box<dyn Fn(Option<&str>) -> bool + Send + Sync>),
@@ -258,8 +258,12 @@ fn request_matches_same_origin(origin: Option<&str>, req: &Request) -> bool {
         return false;
     }
 
-    // Never permit an `http://` origin against a direct or proxy-marked `https` connection.
-    if req.scheme() == &Scheme::HTTPS && !origin_is_https {
+    let req_is_https = match req.scheme().as_str() {
+        s if s.eq_ignore_ascii_case("https") => true,
+        s if s.eq_ignore_ascii_case("http") => false,
+        _ => return false,
+    };
+    if origin_is_https != req_is_https {
         return false;
     }
 
@@ -287,13 +291,9 @@ fn request_matches_same_origin(origin: Option<&str>, req: &Request) -> bool {
     let origin_port = origin_auth
         .port_u16()
         .unwrap_or(if origin_is_https { 443 } else { 80 });
-    let target_port = target_auth.port_u16().unwrap_or(
-        if req.scheme() == &Scheme::HTTPS || origin_is_https {
-            443
-        } else {
-            80
-        },
-    );
+    let target_port = target_auth
+        .port_u16()
+        .unwrap_or(if req_is_https { 443 } else { 80 });
 
     origin_auth.host().eq_ignore_ascii_case(target_auth.host()) && origin_port == target_port
 }
@@ -479,13 +479,18 @@ impl WebSocketUpgrade {
         self
     }
 
-    /// Require a single `Origin` header whose `http`/`https` host and effective port
-    /// match the request's validated `Host` header (or URI authority) and do not
-    /// downgrade an `https` connection to an `http://` origin.
+    /// Require a single `Origin` header whose scheme (`http` or `https`), host, and
+    /// effective port strictly match [`Request::scheme`] and the request's validated
+    /// `Host` header (or URI authority).
     ///
-    /// Missing, malformed, or cross-origin `Origin` headers are rejected with
-    /// `403 Forbidden`, preventing Cross-Site WebSocket Hijacking (CSWSH) from
-    /// third-party web pages.
+    /// Applications behind a TLS-terminating HTTP reverse proxy should place
+    /// `salvo_extra::trusted_proxies::TrustedProxies` before the route (so
+    /// [`Request::scheme`] is updated to `https` for validated proxy hops) or
+    /// configure an explicit origin allowlist via [`Self::allowed_origins`].
+    ///
+    /// Missing, malformed, scheme-mismatched, or cross-origin `Origin` headers are
+    /// rejected with `403 Forbidden`, preventing Cross-Site WebSocket Hijacking
+    /// (CSWSH) from third-party web pages.
     #[inline]
     #[must_use]
     pub fn require_same_origin(mut self) -> Self {
@@ -2959,6 +2964,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_same_origin_enforces_host_port_and_https_scheme_across_direct_and_proxy_cases() {
+        use salvo_core::http::uri::Scheme;
         fn build_ws_req(
             url: &str,
             host_header: Option<&str>,
@@ -2994,9 +3000,6 @@ mod tests {
                 "http://app.example:8080",
             ),
             ("http://[::1]:8080/ws", Some("[::1]:8080"), "http://[::1]:8080"),
-            // TLS-terminating reverse proxy forwarding `Host: app.example` over HTTP to backend
-            ("http://app.example/ws", Some("app.example"), "https://app.example"),
-            ("http://app.example/ws", Some("app.example"), "https://app.example:443"),
         ] {
             let mut req = build_ws_req(url, host, Some(origin));
             let mut res = Response::new();
@@ -3010,6 +3013,61 @@ mod tests {
                 "expected same-origin check to pass for url={url} host={host:?} origin={origin}"
             );
         }
+
+        // Plaintext HTTP requests reject `https://` `Origin` headers unless trusted proxy
+        // middleware marks `req.scheme()` as `https`.
+        for (url, host, origin) in [
+            ("http://app.example/ws", Some("app.example"), "https://app.example"),
+            ("http://app.example/ws", Some("app.example"), "https://app.example:443"),
+            ("http://app.example:443/ws", Some("app.example:443"), "https://app.example"),
+        ] {
+            let mut req = build_ws_req(url, host, Some(origin));
+            let err = upgrader
+                .upgrade(&mut req, &mut Response::new(), |_ws| async {})
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                StatusCode::FORBIDDEN,
+                "expected plaintext HTTP request to reject https origin: url={url} origin={origin}"
+            );
+        }
+
+        // When `TrustedProxies` (or trusted middleware) updates `req.scheme()` to `https`,
+        // `Origin: https://app.example` passes while `Origin: http://app.example` is rejected (403).
+        let mut proxied_https = build_ws_req(
+            "http://app.example/ws",
+            Some("app.example"),
+            Some("https://app.example"),
+        );
+        *proxied_https.scheme_mut() = Scheme::HTTPS;
+        assert_eq!(
+            upgrader
+                .upgrade(&mut proxied_https, &mut Response::new(), |_ws| async {})
+                .await
+                .unwrap_err()
+                .code,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut proxied_https_downgrade = build_ws_req(
+            "http://app.example/ws",
+            Some("app.example"),
+            Some("http://app.example"),
+        );
+        *proxied_https_downgrade.scheme_mut() = Scheme::HTTPS;
+        assert_eq!(
+            upgrader
+                .upgrade(
+                    &mut proxied_https_downgrade,
+                    &mut Response::new(),
+                    |_ws| async {},
+                )
+                .await
+                .unwrap_err()
+                .code,
+            StatusCode::FORBIDDEN
+        );
 
         // 2. Direct HTTPS: `https://` passes, while downgraded `http://` is rejected with 403!
         let mut https_ok = build_ws_req(
