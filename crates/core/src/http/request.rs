@@ -232,9 +232,16 @@ pub fn set_global_secure_max_size(size: usize) {
 /// request based on its `Content-Length` by itself.
 ///
 /// Install it before any middleware or handler that reads the body. Cached raw
-/// payloads and parsed forms are checked against `max_size`. Code that reads
-/// [`Request::body_mut`] directly bypasses this helper-level limit; middleware
-/// that must also bound direct streaming reads can call [`Request::limit_body`].
+/// payloads and parsed forms are checked against `max_size`.
+///
+/// # Direct Stream Consumers
+///
+/// Code that consumes [`Request::take_body`] or [`Request::body_mut`] directly
+/// (rather than calling bounded parsing helpers like [`Request::payload`],
+/// [`Request::form_data`], or [`Request::parse_json`]) bypasses this helper-level
+/// limit. Handlers or middleware that stream raw request bodies directly should
+/// wrap the body with [`Request::limit_body`] or apply
+/// `salvo_extra::size_limiter::max_size`.
 ///
 /// Use this type when only part of an application needs a different limit,
 /// rather than changing the process-wide fallback with
@@ -327,6 +334,9 @@ pub struct Request {
 
     // The request headers.
     headers: HeaderMap,
+    // Wire `Host` header captured on transport ingress before absolute-form
+    // request-target authority reconciliation overwrites `headers[HOST]`.
+    pub(crate) original_host: Option<HeaderValue>,
 
     // The request body as a reader.
     pub(crate) body: ReqBody,
@@ -428,6 +438,7 @@ impl Request {
             #[cfg(feature = "fix-http1-request-uri")]
             pending_http1_host: None,
             headers: HeaderMap::default(),
+            original_host: None,
             body: ReqBody::default(),
             extensions: Extensions::default(),
             #[cfg(feature = "response-observers")]
@@ -485,6 +496,7 @@ impl Request {
             #[cfg(feature = "fix-http1-request-uri")]
             pending_http1_host: None,
             headers,
+            original_host: None,
             body: body.into(),
             extensions,
             method,
@@ -605,6 +617,7 @@ impl Request {
             self.body_failure = None;
         }
         let before = std::mem::replace(&mut self.headers, headers);
+        self.original_host = None;
         self.refresh_header_caches(&before);
         self.method = method;
         self.uri = uri;
@@ -880,6 +893,16 @@ impl Request {
         &self.headers
     }
 
+    /// Returns the wire `Host` header captured on transport ingress before
+    /// absolute-form request-target reconciliation overwrote `headers[HOST]`,
+    /// if a single valid `Host` header was originally present and has not since
+    /// been replaced through [`Request::headers_mut`].
+    #[inline]
+    #[must_use]
+    pub fn original_host(&self) -> Option<&HeaderValue> {
+        self.original_host.as_ref()
+    }
+
     /// Returns a guard for editing request headers. Dropping the guard invalidates
     /// parsed cookies and form data if their input headers changed.
     ///
@@ -896,6 +919,11 @@ impl Request {
     #[inline]
     pub fn headers_mut(&mut self) -> impl std::ops::DerefMut<Target = HeaderMap> + '_ {
         let mut before = HeaderMap::new();
+        if self.original_host.is_some() {
+            for value in self.headers.get_all(http::header::HOST) {
+                before.append(http::header::HOST, value.clone());
+            }
+        }
         if self.form_data.get().is_some() {
             for value in self.headers.get_all(CONTENT_TYPE) {
                 before.append(CONTENT_TYPE, value.clone());
@@ -914,6 +942,11 @@ impl Request {
     }
 
     fn refresh_header_caches(&mut self, before: &HeaderMap) {
+        if self.original_host.is_some()
+            && self.headers.get_all(http::header::HOST) != before.get_all(http::header::HOST)
+        {
+            self.original_host = None;
+        }
         if self.form_data.get().is_some()
             && self.headers.get_all(CONTENT_TYPE) != before.get_all(CONTENT_TYPE)
             && !same_form_content_type(&self.headers, before)

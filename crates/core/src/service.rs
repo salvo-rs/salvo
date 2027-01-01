@@ -298,14 +298,33 @@ fn is_valid_host_header_value(host: &HeaderValue) -> bool {
 }
 
 fn has_invalid_authority(req: &Request) -> bool {
-    req.raw_uri()
+    if req
+        .raw_uri()
         .authority()
         .is_some_and(|authority| !crate::http::request::is_valid_http_authority(authority))
-        || req
-            .headers()
-            .get_all(http::header::HOST)
-            .iter()
-            .any(|host| !is_valid_host_header_value(host))
+    {
+        return true;
+    }
+    let mut hosts = req.headers().get_all(http::header::HOST).iter();
+    if let Some(first_host) = hosts.next() {
+        // RFC 9112 §3.2 forbids multiple Host header field lines.
+        if hosts.next().is_some() || !is_valid_host_header_value(first_host) {
+            return true;
+        }
+        // RFC 9113 §8.3.1 / RFC 9114 §4.3.1: when both `:authority` and `Host` are
+        // present on HTTP/2+, a non-empty `Host` value must match `:authority`
+        // case-insensitively.
+        if req.version() >= http::Version::HTTP_2
+            && !first_host.is_empty()
+            && let Some(authority) = req.raw_uri().authority()
+            && !first_host
+                .as_bytes()
+                .eq_ignore_ascii_case(authority.as_str().as_bytes())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl HyperHandlerState {
@@ -717,19 +736,19 @@ fn reconcile_host(request: &mut Request) {
     }
     let host = authority.as_str();
     let mut values = request.headers().get_all(HOST).iter();
-    if values
-        .next()
-        .is_some_and(|v| v.as_bytes() == host.as_bytes())
-        && values.next().is_none()
-    {
+    let first = values.next();
+    let single_host = first.filter(|_| values.next().is_none());
+    if single_host.is_some_and(|v| v.as_bytes() == host.as_bytes()) {
         return;
     }
-    // Preserve invalid input so the router can reject malformed authorities or
-    // userinfo in either the request target or any original Host header before dispatch.
+    // Preserve invalid input so the router can reject malformed authorities,
+    // duplicate Host headers, conflicting H2+ :authority/Host, or userinfo before dispatch.
     if !has_invalid_authority(request)
         && let Ok(value) = HeaderValue::from_str(host)
     {
+        let previous = single_host.filter(|v| !v.is_empty()).cloned();
         request.headers_mut().insert(HOST, value);
+        request.original_host = previous;
     }
 }
 
@@ -768,16 +787,25 @@ mod tests {
     #[test]
     fn ingress_host_follows_explicit_authority_only() {
         use http::header::HOST;
-        for (target, expected) in [
-            ("https://example.org:8443/path", "example.org:8443"),
-            ("https://[::1]:8443/path", "[::1]:8443"),
-            ("/relative", "original.example"),
+        for (target, expected, expected_original) in [
+            (
+                "https://example.org:8443/path",
+                "example.org:8443",
+                Some("original.example"),
+            ),
+            (
+                "https://[::1]:8443/path",
+                "[::1]:8443",
+                Some("original.example"),
+            ),
+            ("/relative", "original.example", None),
             (
                 "http://admin.internal:x@evil.com/secret",
                 "original.example",
+                None,
             ),
-            ("http://example.org:99999/path", "original.example"),
-            ("http://example.org:/path", "original.example"),
+            ("http://example.org:99999/path", "original.example", None),
+            ("http://example.org:/path", "original.example", None),
         ] {
             let mut req = Request::new();
             req.set_uri(target.parse().unwrap());
@@ -785,6 +813,72 @@ mod tests {
                 .insert(HOST, "original.example".parse().unwrap());
             super::reconcile_host(&mut req);
             assert_eq!(req.headers()[HOST], expected);
+            assert_eq!(
+                req.original_host().and_then(|v| v.to_str().ok()),
+                expected_original,
+                "target={target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_headers_and_conflicting_h2_authority_are_rejected_with_400() {
+        use hyper::service::Service as _;
+
+        #[handler]
+        async fn ok_handler() -> &'static str {
+            "ok"
+        }
+
+        let service = Service::new(Router::with_path("hello").get(ok_handler));
+        let handler = service.hyper_handler(
+            crate::conn::SocketAddr::Unknown,
+            crate::conn::SocketAddr::Unknown,
+            http::uri::Scheme::HTTPS,
+            None,
+            crate::ConnCtrl::new(),
+            None,
+        );
+
+        // 1. Multiple Host headers on HTTP/1.1 -> 400 Bad Request.
+        let dup_http1 = hyper::Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("/hello")
+            .header(http::header::HOST, "public.example")
+            .header(http::header::HOST, "evil.example")
+            .body(crate::http::ReqBody::None)
+            .unwrap();
+        assert_eq!(
+            handler.call(dup_http1).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 2. Conflicting `:authority` and `Host` on HTTP/2 and HTTP/3 -> 400 Bad Request.
+        for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+            let conflict = hyper::Request::builder()
+                .version(version)
+                .uri("https://public.example/hello")
+                .header(http::header::HOST, "evil.example")
+                .body(crate::http::ReqBody::None)
+                .unwrap();
+            assert_eq!(
+                handler.call(conflict).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "version={version:?}"
+            );
+
+            // Case-insensitive match between `:authority` and `Host` is permitted.
+            let matching = hyper::Request::builder()
+                .version(version)
+                .uri("https://Public.Example:8443/hello")
+                .header(http::header::HOST, "public.example:8443")
+                .body(crate::http::ReqBody::None)
+                .unwrap();
+            assert_eq!(
+                handler.call(matching).await.unwrap().status(),
+                StatusCode::OK,
+                "version={version:?}"
+            );
         }
     }
 
