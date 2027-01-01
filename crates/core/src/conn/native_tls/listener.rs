@@ -17,6 +17,17 @@ use crate::conn::tcp::{DynTcpAcceptor, TcpCoupler, ToDynTcpAcceptor};
 use crate::conn::{Accepted, Acceptor, HandshakeStream, Holding, IntoConfigStream, Listener};
 use crate::fuse::ArcFusePolicy;
 
+fn build_native_tls_acceptor(
+    identity: tokio_native_tls::native_tls::Identity,
+) -> std::result::Result<
+    tokio_native_tls::native_tls::TlsAcceptor,
+    tokio_native_tls::native_tls::Error,
+> {
+    tokio_native_tls::native_tls::TlsAcceptor::builder(identity)
+        .min_protocol_version(Some(tokio_native_tls::native_tls::Protocol::Tlsv12))
+        .build()
+}
+
 /// NativeTlsListener
 pub struct NativeTlsListener<S, C, T, E> {
     config_stream: S,
@@ -67,7 +78,7 @@ where
         let identity = initial
             .try_into()
             .map_err(|err| IoError::other(err.to_string()))?;
-        let acceptor = tokio_native_tls::native_tls::TlsAcceptor::new(identity)
+        let acceptor = build_native_tls_acceptor(identity)
             .map_err(|err| IoError::other(err.to_string()))?;
         let current_acceptor = Arc::new(ArcSwapOption::from(Some(Arc::new(
             tokio_native_tls::TlsAcceptor::from(acceptor),
@@ -106,7 +117,7 @@ async fn reload_configs<C, E>(
                     break;
                 };
                 match config.try_into() {
-                    Ok(identity) => match tokio_native_tls::native_tls::TlsAcceptor::new(identity) {
+                    Ok(identity) => match build_native_tls_acceptor(identity) {
                         Ok(acceptor) => {
                             current_acceptor.store(Some(Arc::new(tokio_native_tls::TlsAcceptor::from(
                                 acceptor,
