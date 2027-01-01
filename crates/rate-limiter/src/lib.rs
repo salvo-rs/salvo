@@ -160,7 +160,41 @@ where
     }
 }
 
+/// Default IPv6 subnet prefix length (`/64`) used by [`SubnetIpIssuer::default`].
+pub const DEFAULT_IPV6_SUBNET_PREFIX: u8 = 64;
+
+/// Canonicalizes an [`IpAddr`] (mapping IPv4-mapped IPv6 `::ffff:a.b.c.d` to IPv4)
+/// and masks global/unicast IPv6 addresses to `ipv6_prefix` bits (`1..=128`).
+///
+/// IPv4 addresses, IPv6 loopback (`::1`), and IPv6 unspecified (`::`) addresses
+/// are returned in canonical form without subnet truncation. Masking IPv6 peers to
+/// `/64` prevents a single client allocation from rotating across `2^64` interface
+/// identifiers to evade rate limits or exhaust store capacity.
+#[must_use]
+pub fn mask_ip_prefix(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+    let ip = ip.to_canonical();
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => {
+            let prefix = ipv6_prefix.clamp(1, 128);
+            if prefix >= 128 {
+                IpAddr::V6(v6)
+            } else {
+                let bits = u128::from_be_bytes(v6.octets());
+                let mask = u128::MAX << (128 - u32::from(prefix));
+                IpAddr::V6(std::net::Ipv6Addr::from(bits & mask))
+            }
+        }
+    }
+}
+
 /// Identify user by the direct connection IP address.
+///
+/// Dual-stack IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to
+/// IPv4 so IPv4 clients share the same bucket across IPv4 and dual-stack listeners.
+/// To also group IPv6 clients by subnet prefix (e.g. `/64`), use
+/// [`RemoteIpIssuer::with_ipv6_prefix`] / [`SubnetIpIssuer`].
 ///
 /// # Security Note
 ///
@@ -174,10 +208,70 @@ where
 /// so those headers cannot be forged by clients connecting directly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoteIpIssuer;
+
+impl RemoteIpIssuer {
+    /// Creates a [`SubnetIpIssuer`] that masks IPv6 client addresses to
+    /// `ipv6_prefix` bits (for example `64` for `/64` allocations) while
+    /// canonicalizing IPv4-mapped IPv6 addresses.
+    #[inline]
+    #[must_use]
+    pub const fn with_ipv6_prefix(ipv6_prefix: u8) -> SubnetIpIssuer {
+        SubnetIpIssuer::new(ipv6_prefix)
+    }
+}
+
 impl RateIssuer for RemoteIpIssuer {
     type Key = IpAddr;
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
-        req.remote_addr().ip()
+        req.remote_addr().ip().map(|ip| ip.to_canonical())
+    }
+}
+
+/// Identifies clients by their direct connection IP address while grouping IPv6
+/// addresses by subnet prefix (default `/64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetIpIssuer {
+    ipv6_prefix: u8,
+}
+
+impl Default for SubnetIpIssuer {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_IPV6_SUBNET_PREFIX)
+    }
+}
+
+impl SubnetIpIssuer {
+    /// Creates a new `SubnetIpIssuer` masking IPv6 addresses to `ipv6_prefix` bits
+    /// (clamped to `1..=128`).
+    #[inline]
+    #[must_use]
+    pub const fn new(ipv6_prefix: u8) -> Self {
+        Self {
+            ipv6_prefix: if ipv6_prefix < 1 {
+                1
+            } else if ipv6_prefix > 128 {
+                128
+            } else {
+                ipv6_prefix
+            },
+        }
+    }
+
+    /// Returns the configured IPv6 prefix length in bits.
+    #[inline]
+    #[must_use]
+    pub const fn ipv6_prefix(&self) -> u8 {
+        self.ipv6_prefix
+    }
+}
+
+impl RateIssuer for SubnetIpIssuer {
+    type Key = IpAddr;
+    async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
+        req.remote_addr()
+            .ip()
+            .map(|ip| mask_ip_prefix(ip, self.ipv6_prefix))
     }
 }
 
@@ -278,6 +372,7 @@ impl RateIssuer for ForwardedHeaderIssuer {
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxyIssuer {
     trusted_proxies: HashSet<IpAddr>,
+    ipv6_prefix: Option<u8>,
 }
 
 impl TrustedProxyIssuer {
@@ -299,7 +394,18 @@ impl TrustedProxyIssuer {
                 .into_iter()
                 .map(|addr| addr.into().to_canonical())
                 .collect(),
+            ipv6_prefix: None,
         }
+    }
+
+    /// Mask resolved IPv6 client addresses to `prefix` bits (`1..=128`, typically `64`)
+    /// so rotating SLAAC/privacy addresses within the same IPv6 subnet share a single
+    /// rate-limit bucket.
+    #[inline]
+    #[must_use]
+    pub fn ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = Some(prefix.clamp(1, 128));
+        self
     }
 
     /// Returns true if the given IP is one of the configured proxies.
@@ -316,14 +422,19 @@ impl RateIssuer for TrustedProxyIssuer {
 
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
         let remote_ip = req.remote_addr().ip().map(|ip| ip.to_canonical());
-        if let Some(remote_ip) = remote_ip
+        let resolved = if let Some(remote_ip) = remote_ip
             && self.is_trusted(&remote_ip)
             && let Some(forwarded) =
                 extract_client_ip_via_trusted_proxies(req, &self.trusted_proxies)
         {
-            return Some(forwarded.to_canonical());
+            Some(forwarded.to_canonical())
+        } else {
+            remote_ip
+        };
+        match (resolved, self.ipv6_prefix) {
+            (Some(ip), Some(prefix)) => Some(mask_ip_prefix(ip, prefix)),
+            (other, _) => other,
         }
-        remote_ip
     }
 }
 
@@ -982,5 +1093,91 @@ mod tests {
             .await
             .expect("ip");
         assert_eq!(ip, "10.0.0.5".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn remote_ip_issuer_canonicalizes_ipv4_mapped_ipv6_addresses() {
+        use std::net::SocketAddr as StdSocketAddr;
+
+        let depot = Depot::new();
+        let mut req_v4 = TestClient::get("http://example.test/").build();
+        *req_v4.remote_addr_mut() = "127.0.0.1:12345".parse::<StdSocketAddr>().unwrap().into();
+
+        let mut req_mapped = TestClient::get("http://example.test/").build();
+        *req_mapped.remote_addr_mut() = "[::ffff:127.0.0.1]:12345"
+            .parse::<StdSocketAddr>()
+            .unwrap()
+            .into();
+
+        let key_v4 = RemoteIpIssuer.issue(&mut req_v4, &depot).await.unwrap();
+        let key_mapped = RemoteIpIssuer.issue(&mut req_mapped, &depot).await.unwrap();
+        assert_eq!(key_v4, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(key_v4, key_mapped);
+        assert!(key_mapped.is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn subnet_ip_issuer_and_trusted_proxy_ipv6_prefix_group_rotating_slaac_hosts() {
+        use std::net::SocketAddr as StdSocketAddr;
+
+        assert_eq!(
+            mask_ip_prefix("2001:db8:abcd:1234:5678:9abc:def0:1".parse().unwrap(), 64),
+            "2001:db8:abcd:1234::".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            mask_ip_prefix("::1".parse().unwrap(), 64),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            mask_ip_prefix("::ffff:198.51.100.7".parse().unwrap(), 64),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+
+        let depot = Depot::new();
+        let subnet_issuer = RemoteIpIssuer::with_ipv6_prefix(64);
+        assert_eq!(subnet_issuer, SubnetIpIssuer::default());
+        assert_eq!(subnet_issuer.ipv6_prefix(), 64);
+
+        let mut req_a = TestClient::get("http://example.test/").build();
+        *req_a.remote_addr_mut() = "[2001:db8:1111:2222::1]:443"
+            .parse::<StdSocketAddr>()
+            .unwrap()
+            .into();
+        let mut req_b = TestClient::get("http://example.test/").build();
+        *req_b.remote_addr_mut() = "[2001:db8:1111:2222:dead:beef:cafe:9999]:443"
+            .parse::<StdSocketAddr>()
+            .unwrap()
+            .into();
+        let mut req_other_subnet = TestClient::get("http://example.test/").build();
+        *req_other_subnet.remote_addr_mut() = "[2001:db8:1111:2223::1]:443"
+            .parse::<StdSocketAddr>()
+            .unwrap()
+            .into();
+
+        let bucket_a = subnet_issuer.issue(&mut req_a, &depot).await.unwrap();
+        let bucket_b = subnet_issuer.issue(&mut req_b, &depot).await.unwrap();
+        let bucket_other = subnet_issuer
+            .issue(&mut req_other_subnet, &depot)
+            .await
+            .unwrap();
+        assert_eq!(bucket_a, "2001:db8:1111:2222::".parse::<IpAddr>().unwrap());
+        assert_eq!(bucket_a, bucket_b);
+        assert_ne!(bucket_a, bucket_other);
+
+        // TrustedProxyIssuer with `.ipv6_prefix(64)` masks forwarded IPv6 clients to `/64`.
+        let proxy_issuer =
+            TrustedProxyIssuer::new(["10.0.0.5".parse::<IpAddr>().unwrap()]).ipv6_prefix(64);
+        let mut proxied_1 =
+            make_req_from_proxy("10.0.0.5", Some("2001:db8:1111:2222::aaaa, 10.0.0.5"), None);
+        let mut proxied_2 =
+            make_req_from_proxy("10.0.0.5", Some("2001:db8:1111:2222::bbbb, 10.0.0.5"), None);
+        assert_eq!(
+            proxy_issuer.issue(&mut proxied_1, &depot).await,
+            Some("2001:db8:1111:2222::".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            proxy_issuer.issue(&mut proxied_1, &depot).await,
+            proxy_issuer.issue(&mut proxied_2, &depot).await
+        );
     }
 }

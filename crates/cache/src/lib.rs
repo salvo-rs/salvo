@@ -54,9 +54,10 @@
 //!     type Key = String;
 //!
 //!     async fn issue(&self, req: &mut Request, depot: &Depot) -> Option<Self::Key> {
-//!         // Cache per user + path
+//!         // Cache per user + canonical normalized path
 //!         let user_id = depot.get::<String>("user_id").ok()?;
-//!         Some(format!("{}:{}", user_id, req.uri().path()))
+//!         let path = req.normalized_path()?;
+//!         Some(format!("{user_id}:{path}"))
 //!     }
 //! }
 //! ```
@@ -66,8 +67,10 @@
 //! By default, only GET requests are cached. Use the `skipper` method to customize:
 //!
 //! ```ignore
-//! let cache = Cache::new(store, issuer)
-//!     .skipper(|req, _depot| req.uri().path().starts_with("/api/"));
+//! let cache = Cache::new(store, issuer).skipper(|req, _depot| {
+//!     req.normalized_path()
+//!         .is_none_or(|path| path.starts_with("/api/"))
+//! });
 //! ```
 //!
 //! # Concurrent Misses
@@ -105,7 +108,7 @@
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter, Write};
@@ -182,6 +185,7 @@ pub struct RequestIssuer {
     use_scheme: bool,
     use_authority: bool,
     use_path: bool,
+    normalize_path: bool,
     use_query: bool,
     use_method: bool,
 }
@@ -198,6 +202,7 @@ impl RequestIssuer {
             use_scheme: true,
             use_authority: true,
             use_path: true,
+            normalize_path: false,
             use_query: true,
             use_method: true,
         }
@@ -225,6 +230,21 @@ impl RequestIssuer {
         self.use_path = value;
         self
     }
+    /// Whether to canonicalize the URI path into a collision-free decoded segment sequence
+    /// when generating the cache key.
+    ///
+    /// Defaults to `false` (keying on the raw `req.uri().path()`).
+    ///
+    /// When enabled (`true`), redundant slashes (`//`), `.` / `..` dot-segments, and
+    /// percent-encoded characters are canonicalized into length-prefixed decoded segments
+    /// while preserving encoded segment boundaries (so `/items/%2F` and `/items/%252F`
+    /// never collide) and trailing-slash distinctions (`/dir` vs `/dir/`), and declining
+    /// caching (`None`) on paths containing `\`, NUL bytes, or invalid UTF-8 percent-escapes.
+    #[must_use]
+    pub fn normalize_path(mut self, value: bool) -> Self {
+        self.normalize_path = value;
+        self
+    }
     /// Whether to use the request's URI query when generating the key.
     #[must_use]
     pub fn use_query(mut self, value: bool) -> Self {
@@ -242,12 +262,13 @@ impl RequestIssuer {
 impl CacheIssuer for RequestIssuer {
     type Key = String;
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
-        let mut key = String::with_capacity(req.uri().path().len() + 16);
         // Prefix every component with its byte length. Neither methods nor URI
         // components are safe to concatenate with an unescaped delimiter.
-        let mut component = |value: &str| {
+        fn push_component(key: &mut String, value: &str) {
             let _ = write!(key, "{}:{value}", value.len());
-        };
+        }
+
+        let mut key = String::with_capacity(req.uri().path().len() + 16);
         if self.use_scheme {
             let scheme = if req.has_explicit_scheme() {
                 // An absolute-form target may name another scheme than the
@@ -264,7 +285,7 @@ impl CacheIssuer for RequestIssuer {
             } else {
                 req.uri().scheme_str().unwrap_or(req.scheme().as_str())
             };
-            component(scheme);
+            push_component(&mut key, scheme);
         }
         if self.use_authority {
             let authority = if let Some(authority) = req.uri().authority() {
@@ -294,21 +315,82 @@ impl CacheIssuer for RequestIssuer {
                 host.parse::<salvo_core::http::uri::Authority>().ok()?
             };
             let normalized_authority = authority.as_str().to_ascii_lowercase();
-            component(&normalized_authority);
+            push_component(&mut key, &normalized_authority);
         }
         if self.use_path {
-            component(req.uri().path());
+            if self.normalize_path {
+                let raw_path = req.uri().path();
+                if raw_path.contains('\\') || raw_path.contains('\0') {
+                    return None;
+                }
+                let mut segments: Vec<Cow<'_, str>> = Vec::new();
+                for raw_seg in raw_path.split('/') {
+                    if raw_seg.is_empty() {
+                        continue;
+                    }
+                    let decoded = percent_decode_path_segment(raw_seg)?;
+                    match decoded.as_ref() {
+                        "." => {}
+                        ".." => {
+                            let _ = segments.pop();
+                        }
+                        _ => segments.push(decoded),
+                    }
+                }
+                // Match `PathState::parse`'s `end_slash = path.ends_with('/')` so
+                // wildcard routes like `/files/{**rest}` keep `/files/a/.` (`rest = "a"`)
+                // distinct from `/files/a/` (`rest = "a/"`).
+                let has_trailing_slash = raw_path.ends_with('/');
+                push_component(&mut key, if has_trailing_slash { "/" } else { "" });
+                let _ = write!(key, "{}:", segments.len());
+                for seg in &segments {
+                    push_component(&mut key, seg);
+                }
+            } else {
+                push_component(&mut key, req.uri().path());
+            }
         }
         if self.use_query
             && let Some(query) = req.uri().query()
         {
-            component(query);
+            push_component(&mut key, query);
         }
         if self.use_method {
-            component(req.method().as_str());
+            push_component(&mut key, req.method().as_str());
         }
         Some(key)
     }
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.contains('%') {
+        return (!raw.contains('\0')).then_some(Cow::Borrowed(raw));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            idx += 3;
+        } else {
+            if bytes[idx] == 0 {
+                return None;
+            }
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// Store cache.
@@ -589,6 +671,19 @@ pub enum CachedBody {
     /// Chunks body.
     Chunks(VecDeque<Bytes>),
 }
+impl CachedBody {
+    /// Returns the total byte length of the buffered response body.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Once(bytes) => bytes.len(),
+            Self::Chunks(chunks) => chunks
+                .iter()
+                .fold(0usize, |acc, chunk| acc.saturating_add(chunk.len())),
+        }
+    }
+}
 impl TryFrom<&ResBody> for CachedBody {
     type Error = Error;
     fn try_from(body: &ResBody) -> Result<Self, Self::Error> {
@@ -735,6 +830,7 @@ where
     /// Skipper.
     pub skipper: Box<dyn Skipper>,
     cache_private: bool,
+    max_body_bytes: Option<usize>,
     in_flight: Arc<InFlight<S::Key>>,
 }
 impl<S, I> Debug for Cache<S, I>
@@ -746,6 +842,8 @@ where
         f.debug_struct("Cache")
             .field("store", &self.store)
             .field("issuer", &self.issuer)
+            .field("cache_private", &self.cache_private)
+            .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
 }
@@ -764,6 +862,7 @@ where
             issuer,
             skipper: Box::new(skipper),
             cache_private: false,
+            max_body_bytes: None,
             in_flight: Arc::new(InFlight::default()),
         }
     }
@@ -782,10 +881,33 @@ where
     /// lifts those privacy restrictions. Responses with pending cookie jar changes,
     /// `Vary`, or `Cache-Control: no-store`/`no-cache` are never cached. Range requests
     /// and partial responses are also excluded regardless of this setting.
+    ///
+    /// # Security Warning
+    ///
+    /// **Never** enable `cache_private(true)` on a shared store (such as [`MokaStore`])
+    /// while using [`RequestIssuer`] alone! Because `RequestIssuer` keys entries only by
+    /// request URI and method, enabling `cache_private(true)` without isolating keys per
+    /// authenticated user/session will replay one user's private response (or raw
+    /// `Set-Cookie` headers) to other users requesting the same URL. Always pair
+    /// `cache_private(true)` with a custom user- or session-scoped [`CacheIssuer`].
     #[inline]
     #[must_use]
     pub fn cache_private(mut self, cache_private: bool) -> Self {
         self.cache_private = cache_private;
+        self
+    }
+
+    /// Sets an upper bound (in bytes) on individual buffered response bodies admitted into
+    /// the cache.
+    ///
+    /// Responses whose buffered body exceeds `max_body_bytes` are still served normally to
+    /// the caller (and do not fail the request), but are skipped by the cache store so
+    /// oversized payloads cannot exhaust in-memory cache capacity. Pair with
+    /// [`moka_store::Builder::max_byte_capacity`] to bound aggregate store memory as well.
+    #[inline]
+    #[must_use]
+    pub fn max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = Some(max_body_bytes);
         self
     }
 
@@ -810,10 +932,16 @@ fn response_is_server_error(res: &Response) -> bool {
     effective_status.is_server_error()
 }
 
+#[derive(Clone, Copy)]
+struct CacheAdmissionPolicy {
+    cache_private: bool,
+    max_body_bytes: Option<usize>,
+}
+
 async fn call_next_and_cache<S>(
     store: &S,
     key: S::Key,
-    cache_private: bool,
+    policy: CacheAdmissionPolicy,
     req: &mut Request,
     depot: &mut Depot,
     res: &mut Response,
@@ -833,7 +961,12 @@ where
     if response_is_server_error(res) {
         return (FlightOutcome::ServerError, None);
     }
-    let Some(cached_data) = cached_response(res, headers_before, cache_private) else {
+    let Some(cached_data) = cached_response_with_limit(
+        res,
+        headers_before,
+        policy.cache_private,
+        policy.max_body_bytes,
+    ) else {
         return (FlightOutcome::Finished, None);
     };
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
@@ -842,15 +975,41 @@ where
     (FlightOutcome::Finished, Some(cached_data))
 }
 
+#[cfg(test)]
 fn cached_response(
     res: &Response,
     headers_before: HeaderMap,
     cache_private: bool,
 ) -> Option<CachedEntry> {
+    cached_response_with_limit(res, headers_before, cache_private, None)
+}
+
+fn cached_response_with_limit(
+    res: &Response,
+    headers_before: HeaderMap,
+    cache_private: bool,
+    max_body_bytes: Option<usize>,
+) -> Option<CachedEntry> {
     // Cookie jar changes are serialized into headers only after middleware returns.
     // Entries cannot replay the jar, so skip these responses even in private mode.
     if res.body.is_stream() || res.body.is_error() || res.has_cookie_changes() {
         return None;
+    }
+    if let Some(max_bytes) = max_body_bytes {
+        let exceeds = match res.body.as_buffered() {
+            Some(BufferedBody::None) => false,
+            Some(BufferedBody::Once(bytes)) => bytes.len() > max_bytes,
+            Some(BufferedBody::Chunks(chunks)) => chunks
+                .iter()
+                .try_fold(0usize, |acc, chunk| {
+                    acc.checked_add(chunk.len()).filter(|&len| len <= max_bytes)
+                })
+                .is_none(),
+            None => true,
+        };
+        if exceeds {
+            return None;
+        }
     }
     // Only cache successful responses. Use the *effective* status: a missing
     // status code is sent as `200 OK` when a body is present but as `404` when
@@ -1067,9 +1226,19 @@ where
                 }
                 FlightPermit::Bypass => None,
             };
-            let (outcome, cached_data) =
-                call_next_and_cache(&self.store, key, self.cache_private, req, depot, res, ctrl)
-                    .await;
+            let (outcome, cached_data) = call_next_and_cache(
+                &self.store,
+                key,
+                CacheAdmissionPolicy {
+                    cache_private: self.cache_private,
+                    max_body_bytes: self.max_body_bytes,
+                },
+                req,
+                depot,
+                res,
+                ctrl,
+            )
+            .await;
             if let Some(guard) = guard {
                 guard.finish(outcome, cached_data);
             }
@@ -2815,5 +2984,223 @@ mod tests {
         release.notify_one();
         assert_eq!(leader.await.unwrap(), "private-1");
         assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn request_issuer_default_preserves_raw_paths_and_normalize_path_is_collision_free() {
+        #[handler]
+        async fn item_echo(req: &mut Request, res: &mut Response) {
+            let id = req.param::<String>("id").unwrap_or_default();
+            res.render(format!("id={id}"));
+        }
+
+        #[handler]
+        async fn dir_handler(req: &mut Request, res: &mut Response) {
+            if req.uri().path().ends_with('/') {
+                res.render("dir-index");
+            } else {
+                res.status_code(StatusCode::MOVED_PERMANENTLY);
+                res.headers_mut()
+                    .insert("location", "/dir/".parse().unwrap());
+            }
+        }
+
+        #[handler]
+        async fn tail_echo(req: &mut Request, res: &mut Response) {
+            let rest = req.param::<String>("rest").unwrap_or_default();
+            res.render(format!("rest={rest}"));
+        }
+
+        fn raw_get(raw_path: &str) -> Request {
+            let mut req = Request::new();
+            *req.uri_mut() = raw_path.parse().unwrap();
+            req.add_header("host", "localhost", true).unwrap();
+            req
+        }
+
+        // 1. Default `RequestIssuer::new()` preserves raw `req.uri().path()`, keeping
+        // `/items/%2F` vs `/items/%252F` and `/dir` vs `/dir/` completely distinct.
+        let default_issuer = RequestIssuer::new();
+        assert!(!default_issuer.normalize_path);
+        let depot = Depot::new();
+
+        let mut slash_param = raw_get("/items/%2F");
+        let mut pct_param = raw_get("/items/%252F");
+        assert_ne!(
+            default_issuer.issue(&mut slash_param, &depot).await,
+            default_issuer.issue(&mut pct_param, &depot).await
+        );
+
+        let mut no_slash_dir = raw_get("/dir");
+        let mut slash_dir = raw_get("/dir/");
+        assert_ne!(
+            default_issuer.issue(&mut no_slash_dir, &depot).await,
+            default_issuer.issue(&mut slash_dir, &depot).await
+        );
+
+        // End-to-end Router + Cache verification for both default and `.normalize_path(true)`.
+        for normalize in [false, true] {
+            let cache = Cache::new(
+                RecordingStore::default(),
+                RequestIssuer::new().normalize_path(normalize),
+            );
+            let router = Router::new()
+                .hoop(cache)
+                .push(Router::with_path("items/{id}").get(item_echo))
+                .push(Router::with_path("files/{**rest}").get(tail_echo))
+                .push(Router::with_path("dir").get(dir_handler));
+            let service = Service::new(router);
+
+            let mut r1 = service.handle(raw_get("/items/%2F")).await;
+            assert_eq!(r1.take_string().await.unwrap(), "id=/");
+
+            let mut r2 = service.handle(raw_get("/items/%252F")).await;
+            assert_eq!(
+                r2.take_string().await.unwrap(),
+                "id=%2F",
+                "normalize={normalize}"
+            );
+
+            // Wire paths `/files/a/.` and `/files/a/%2e` capture `rest = "a"` (no trailing slash),
+            // whereas `/files/a/` and `/files/a/./` capture `rest = "a/"`. They must never replay
+            // across the trailing-slash boundary.
+            let mut r_dot = service.handle(raw_get("/files/a/.")).await;
+            assert_eq!(
+                r_dot.take_string().await.unwrap(),
+                "rest=a",
+                "normalize={normalize}"
+            );
+
+            let mut r_enc_dot = service.handle(raw_get("/files/a/%2e")).await;
+            assert_eq!(
+                r_enc_dot.take_string().await.unwrap(),
+                "rest=a",
+                "normalize={normalize}"
+            );
+
+            let mut r_slash = service.handle(raw_get("/files/a/")).await;
+            assert_eq!(
+                r_slash.take_string().await.unwrap(),
+                "rest=a/",
+                "normalize={normalize}"
+            );
+
+            let mut r_dot_slash = service.handle(raw_get("/files/a/./")).await;
+            assert_eq!(
+                r_dot_slash.take_string().await.unwrap(),
+                "rest=a/",
+                "normalize={normalize}"
+            );
+
+            let r_dir = service.handle(raw_get("/dir")).await;
+            assert_eq!(r_dir.status_code, Some(StatusCode::MOVED_PERMANENTLY));
+
+            let mut r_dir_slash = service.handle(raw_get("/dir/")).await;
+            assert_eq!(r_dir_slash.status_code, Some(StatusCode::OK));
+            assert_eq!(r_dir_slash.take_string().await.unwrap(), "dir-index");
+        }
+
+        // 2. Opt-in `RequestIssuer::new().normalize_path(true)` folds equivalent segment
+        // representations without colliding `%2F` vs `%252F`, `/dir` vs `/dir/`, or
+        // `/files/a/.` vs `/files/a/`.
+        let norm_issuer = RequestIssuer::new().normalize_path(true);
+        assert!(norm_issuer.normalize_path);
+
+        let mut base_item = raw_get("/items/%2F");
+        let base_item_key = norm_issuer
+            .issue(&mut base_item, &depot)
+            .await
+            .expect("normalized item key");
+
+        for equivalent in [
+            "/a/../items/%2F",
+            "//items//%2F",
+            "/%69tems/%2f",
+            "/./items/%2F",
+            "/items/%2F/.",
+        ] {
+            let mut req = raw_get(equivalent);
+            assert_eq!(
+                norm_issuer.issue(&mut req, &depot).await.as_deref(),
+                Some(base_item_key.as_str()),
+                "equivalent={equivalent}"
+            );
+        }
+
+        let mut item_trailing_slash = raw_get("/items/%2F/");
+        assert_ne!(
+            norm_issuer
+                .issue(&mut item_trailing_slash, &depot)
+                .await
+                .as_deref(),
+            Some(base_item_key.as_str())
+        );
+
+        let mut double_encoded = raw_get("/items/%252F");
+        assert_ne!(
+            norm_issuer
+                .issue(&mut double_encoded, &depot)
+                .await
+                .as_deref(),
+            Some(base_item_key.as_str())
+        );
+
+        let mut root_a = raw_get("/");
+        let mut root_b = raw_get("///");
+        assert_eq!(
+            norm_issuer.issue(&mut root_a, &depot).await,
+            norm_issuer.issue(&mut root_b, &depot).await
+        );
+
+        let mut dir_no_slash = raw_get("/dir");
+        let mut dir_with_slash = raw_get("/dir/");
+        assert_ne!(
+            norm_issuer.issue(&mut dir_no_slash, &depot).await,
+            norm_issuer.issue(&mut dir_with_slash, &depot).await
+        );
+
+        for invalid in ["/%00/page", "/%ff/page"] {
+            let mut req = Request::new();
+            *req.uri_mut() = invalid.parse().unwrap();
+            req.add_header("host", "localhost", true).unwrap();
+            assert!(
+                norm_issuer.issue(&mut req, &depot).await.is_none(),
+                "invalid path {invalid} must never be cached"
+            );
+        }
+        // Raw backslash in path (constructed via PathAndQuery / URI if parsed or checked directly):
+        assert!(percent_decode_path_segment("%00").is_none());
+        assert!(percent_decode_path_segment("%ff").is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_max_body_bytes_skips_oversized_responses_while_caching_smaller_ones() {
+        #[handler]
+        async fn sized_handler(req: &mut Request, res: &mut Response) {
+            let len: usize = req.query("len").unwrap_or(8);
+            res.render("x".repeat(len));
+        }
+
+        let store = RecordingStore::default();
+        let cache = Cache::new(store.clone(), RequestIssuer::new()).max_body_bytes(16);
+        let service = Service::new(Router::with_path("data").hoop(cache).get(sized_handler));
+
+        // 16-byte body fits `max_body_bytes(16)` and is admitted into the store.
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/data?len=16")
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(res.take_string().await.unwrap().len(), 16);
+        }
+        assert_eq!(store.saves(), 1);
+
+        // 17-byte body exceeds `max_body_bytes(16)`: served intact, not stored.
+        let mut big = TestClient::get("http://localhost/data?len=17")
+            .send(&service)
+            .await;
+        assert_eq!(big.status_code, Some(StatusCode::OK));
+        assert_eq!(big.take_string().await.unwrap().len(), 17);
+        assert_eq!(store.saves(), 1);
     }
 }
