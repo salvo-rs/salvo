@@ -345,10 +345,11 @@ impl FlashStore for CookieStore {
             .http_only(self.http_only)
             .build();
         let signed = self.sign_cookie(cookie);
-        if signed.to_string().len() > MAX_FLASH_COOKIE_BYTES {
+        let encoded_bytes = signed.encoded().to_string().len();
+        if encoded_bytes > MAX_FLASH_COOKIE_BYTES {
             tracing::warn!(
                 cookie_name = %self.name,
-                cookie_bytes = signed.to_string().len(),
+                cookie_bytes = encoded_bytes,
                 max_bytes = MAX_FLASH_COOKIE_BYTES,
                 "flash cookie exceeds maximum browser cookie size; clearing cookie instead"
             );
@@ -746,6 +747,64 @@ mod tests {
         assert_eq!(cookie.value(), "");
         assert_eq!(cookie.max_age(), Some(Duration::seconds(0)));
         assert_eq!(cookie.secure(), Some(true));
-        assert!(cookie.to_string().len() <= MAX_FLASH_COOKIE_BYTES);
+        assert!(cookie.encoded().to_string().len() <= MAX_FLASH_COOKIE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_expansion_over_4kb_clears_cookie_in_flushed_set_cookie_header() {
+        use salvo_core::http::header::SET_COOKIE;
+        use salvo_core::prelude::*;
+
+        use crate::FlashDepotExt;
+
+        let key = Key::generate();
+        let probe_store = CookieStore::new().key(key.clone());
+        let msg = "中 ".repeat(750);
+        let mut probe_flash = Flash::default();
+        probe_flash.error(msg.clone());
+        let probe_cookie = probe_store.sign_cookie(
+            Cookie::build((
+                probe_store.name.clone(),
+                probe_store.encode_payload(&probe_flash, probe_store.compute_expires_at_unix()),
+            ))
+            .max_age(probe_store.max_age)
+            .path(probe_store.cookie_path())
+            .same_site(probe_store.same_site)
+            .secure(true)
+            .http_only(probe_store.http_only)
+            .build(),
+        );
+        assert!(
+            probe_cookie.to_string().len() < MAX_FLASH_COOKIE_BYTES,
+            "unencoded length {} should be below 4096",
+            probe_cookie.to_string().len()
+        );
+        assert!(
+            probe_cookie.encoded().to_string().len() > MAX_FLASH_COOKIE_BYTES,
+            "wire percent-encoded length {} should exceed 4096",
+            probe_cookie.encoded().to_string().len()
+        );
+
+        #[handler]
+        async fn write_expanding_flash(depot: &mut Depot) {
+            depot.outgoing_flash_mut().error("中 ".repeat(750));
+        }
+
+        let service = Service::new(
+            Router::new()
+                .hoop(CookieStore::new().key(key).into_handler())
+                .get(write_expanding_flash),
+        );
+        let res = TestClient::get("https://example.com/").send(&service).await;
+        let set_cookies: Vec<&str> = res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(set_cookies.len(), 1);
+        assert!(set_cookies[0].starts_with("salvo.flash=;"));
+        assert!(set_cookies[0].contains("Max-Age=0"));
+        assert!(set_cookies[0].len() <= MAX_FLASH_COOKIE_BYTES);
     }
 }
