@@ -94,22 +94,32 @@ async fn check_transport(client: impl Client + Clone) {
             value
         );
     }
-    for (svc, connection_header) in [(&service, Some("authorization")), (&stripped, None)] {
-        let mut req = request();
-        req.headers_mut()
-            .insert(AUTHORIZATION, HeaderValue::from_static("Negotiate token"));
-        if let Some(value) = connection_header {
-            req.headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static(value));
-        }
-        let mut response = svc.handle(req).await;
-        assert_eq!(response.status_code, Some(StatusCode::OK));
-        assert_eq!(
-            response.take_string().await.expect("origin response"),
-            "anonymous"
-        );
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    // `Connection: authorization` must not strip protected `Authorization` headers,
+    // so connection-bound `Negotiate` credentials are still rejected locally.
+    let mut conn_nominated = request();
+    conn_nominated
+        .headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Negotiate token"));
+    conn_nominated
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("authorization"));
+    assert_eq!(
+        service.handle(conn_nominated).await.status_code,
+        Some(StatusCode::BAD_REQUEST)
+    );
+
+    // Explicit `Proxy::strip_authorization_header(true)` still removes `Authorization`
+    // before forwarding so the upstream sees an anonymous request.
+    let mut req = request();
+    req.headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Negotiate token"));
+    let mut response = stripped.handle(req).await;
+    assert_eq!(response.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        response.take_string().await.expect("origin response"),
+        "anonymous"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     server.abort();
 }
 

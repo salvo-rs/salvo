@@ -883,6 +883,7 @@ where
     pub strip_authorization_header_enabled: bool,
     /// Flag to forward sanitized HTTP trailers (`TE: trailers`, `Trailer`, and trailer frames).
     pub forward_trailers_enabled: bool,
+    protected_headers: Vec<HeaderName>,
     url_path_prefix: Option<String>,
     response_timeout: Option<std::time::Duration>,
 }
@@ -909,6 +910,7 @@ where
                 &self.strip_authorization_header_enabled,
             )
             .field("forward_trailers_enabled", &self.forward_trailers_enabled)
+            .field("protected_headers", &self.protected_headers)
             .finish_non_exhaustive()
     }
 }
@@ -938,6 +940,7 @@ where
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
             forward_trailers_enabled: false,
+            protected_headers: Vec::new(),
             url_path_prefix: None,
             response_timeout: None,
         }
@@ -959,6 +962,7 @@ where
             path_parameters_allowed: false,
             strip_authorization_header_enabled: false,
             forward_trailers_enabled: false,
+            protected_headers: Vec::new(),
             url_path_prefix: None,
             response_timeout: None,
         }
@@ -1121,6 +1125,36 @@ where
         self
     }
 
+    /// Protect additional custom end-to-end headers (such as middleware-injected identity headers
+    /// like `x-auth-user` or `x-tenant-id`) from being stripped if a client or upstream server
+    /// names them as `Connection` header tokens.
+    ///
+    /// Standard hop-by-hop headers (`connection`, `keep-alive`, `proxy-authenticate`,
+    /// `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `http2-settings`)
+    /// remain hop-by-hop and cannot be marked as protected.
+    #[must_use]
+    pub fn protect_headers<I, H>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = H>,
+        H: TryInto<HeaderName>,
+    {
+        for header in headers {
+            match header.try_into() {
+                Ok(name) => {
+                    if !is_standard_hop_by_hop_header(&name)
+                        && !self.protected_headers.contains(&name)
+                    {
+                        self.protected_headers.push(name);
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!("ignoring invalid header name in Proxy::protect_headers");
+                }
+            }
+        }
+        self
+    }
+
     #[cfg(test)]
     async fn build_proxied_request(
         &self,
@@ -1241,7 +1275,7 @@ where
         for (key, value) in req.headers() {
             if key == HOST
                 || key == CONTENT_LENGTH
-                || is_hop_by_hop_header(key, &connection_headers)
+                || is_hop_by_hop_header(key, &connection_headers, &self.protected_headers)
                 || key == "forwarded"
                 || key == "x-real-ip"
                 || key.as_str().starts_with("x-forwarded-")
@@ -1489,6 +1523,7 @@ where
                             status,
                             self.forward_trailers_enabled,
                             body_can_carry_trailers,
+                            &self.protected_headers,
                         );
                         let mut wrapped_body = wrap_res_body_for_trailers(
                             body,
@@ -1613,11 +1648,155 @@ fn connection_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
         .collect()
 }
 
-fn is_hop_by_hop_header(name: &HeaderName, connection_headers: &[HeaderName]) -> bool {
+#[inline]
+fn is_standard_hop_by_hop_header(name: &HeaderName) -> bool {
     HOP_BY_HOP_HEADERS
         .iter()
         .any(|hop_header| name.as_str().eq_ignore_ascii_case(hop_header))
-        || connection_headers.iter().any(|header| header == name)
+}
+
+/// Returns `true` if `name` is a standard end-to-end, authentication, cookie, security, caching,
+/// framing, CORS, or distributed-tracing header that must never be stripped solely because a peer
+/// listed it in a `Connection` header option.
+#[must_use]
+pub fn is_protected_end_to_end_header(name: &HeaderName) -> bool {
+    let lower = name.as_str();
+    if lower.starts_with("content-")
+        || lower.starts_with("access-control-")
+        || lower.starts_with("cross-origin-")
+        || lower.starts_with("sec-")
+    {
+        return true;
+    }
+    matches!(
+        lower,
+        "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "host"
+            | "origin"
+            | "referer"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
+            | "expires"
+            | "etag"
+            | "last-modified"
+            | "age"
+            | "vary"
+            | "range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+            | "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "accept-ranges"
+            | "location"
+            | "www-authenticate"
+            | "retry-after"
+            | "strict-transport-security"
+            | "x-frame-options"
+            | "x-content-type-options"
+            | "referrer-policy"
+            | "permissions-policy"
+            | "x-xss-protection"
+            | "x-request-id"
+            | "x-correlation-id"
+            | "traceparent"
+            | "tracestate"
+            | "baggage"
+    )
+}
+
+/// Sanitize client `Connection` header tokens in place by immediately removing nominated
+/// non-protected hop-by-hop headers while preserving protected end-to-end headers (see
+/// [`is_protected_end_to_end_header`]) as well as valid `Upgrade` and `TE` declarations.
+///
+/// Running this before authentication or request-enrichment middleware prevents an attacker from
+/// sending `Connection: x-auth-user` to strip identity headers added later by middleware.
+pub fn sanitize_connection_headers(headers: &mut HeaderMap) {
+    if !headers.contains_key(CONNECTION) {
+        return;
+    }
+    let connection_headers = connection_header_names(headers);
+    let keep_upgrade = connection_headers.contains(&UPGRADE) && headers.contains_key(UPGRADE);
+    let keep_te = connection_headers.contains(&TE) && headers.contains_key(TE);
+
+    for name in &connection_headers {
+        if *name == CONNECTION
+            || (*name == UPGRADE && keep_upgrade)
+            || (*name == TE && keep_te)
+            || is_protected_end_to_end_header(name)
+        {
+            continue;
+        }
+        let _ = headers.remove(name);
+    }
+
+    match (keep_upgrade, keep_te) {
+        (true, true) => {
+            headers.insert(CONNECTION, HeaderValue::from_static("upgrade, TE"));
+        }
+        (true, false) => {
+            headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        }
+        (false, true) => {
+            headers.insert(CONNECTION, HeaderValue::from_static("TE"));
+        }
+        (false, false) => {
+            let _ = headers.remove(CONNECTION);
+        }
+    }
+}
+
+/// Pre-authentication middleware that strips client `Connection`-nominated hop-by-hop headers
+/// upon request ingress.
+///
+/// Place `StripConnectionHeaders` as an outer `hoop` **before** authentication or metadata
+/// `hoop`s that inject upstream headers (such as `x-auth-user` or `x-tenant-id`) so client
+/// `Connection` tokens cannot strip headers written afterwards by trusted middleware.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StripConnectionHeaders;
+
+impl StripConnectionHeaders {
+    /// Creates a new `StripConnectionHeaders` middleware.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Handler for StripConnectionHeaders {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        _depot: &mut Depot,
+        _res: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        sanitize_connection_headers(&mut req.headers_mut());
+    }
+}
+
+fn is_hop_by_hop_header(
+    name: &HeaderName,
+    connection_headers: &[HeaderName],
+    protected_headers: &[HeaderName],
+) -> bool {
+    if is_standard_hop_by_hop_header(name) {
+        return true;
+    }
+    if is_protected_end_to_end_header(name)
+        || protected_headers.iter().any(|protected| protected == name)
+    {
+        return false;
+    }
+    connection_headers.iter().any(|header| header == name)
 }
 
 /// Returns `true` if `name` is prohibited from appearing in HTTP trailers per RFC 9110 §6.5.1
@@ -1626,7 +1805,8 @@ pub(crate) fn is_forbidden_trailer_field(
     name: &HeaderName,
     connection_headers: &[HeaderName],
 ) -> bool {
-    if is_hop_by_hop_header(name, connection_headers) {
+    if is_standard_hop_by_hop_header(name) || connection_headers.iter().any(|header| header == name)
+    {
         return true;
     }
     let lower = name.as_str();
@@ -2453,7 +2633,7 @@ fn res_body_can_carry_trailers(body: &ResBody) -> bool {
 
 #[cfg(test)]
 fn append_end_to_end_headers(destination: &mut HeaderMap, source: &HeaderMap, status: StatusCode) {
-    let _ = append_end_to_end_headers_with_trailers(destination, source, status, false, false);
+    let _ = append_end_to_end_headers_with_trailers(destination, source, status, false, false, &[]);
 }
 
 fn append_end_to_end_headers_with_trailers(
@@ -2462,6 +2642,7 @@ fn append_end_to_end_headers_with_trailers(
     status: StatusCode,
     forward_trailers_enabled: bool,
     body_can_carry_trailers: bool,
+    protected_headers: &[HeaderName],
 ) -> Vec<HeaderName> {
     // The upstream body replaces any prepared body. Its representation metadata
     // is authoritative, even when an old field is absent from the new response.
@@ -2491,7 +2672,7 @@ fn append_end_to_end_headers_with_trailers(
         None
     };
     for name in source.keys() {
-        if is_hop_by_hop_header(name, &connection_headers) {
+        if is_hop_by_hop_header(name, &connection_headers, protected_headers) {
             continue;
         }
         // Set-Cookie remains additive and Vary preserves outer negotiation.
@@ -4048,5 +4229,280 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             assert_eq!(sock_path, expected_sock);
             assert_eq!(target_path, expected_target);
         }
+    }
+
+    #[tokio::test]
+    async fn connection_header_cannot_strip_protected_end_to_end_request_headers() {
+        let proxy = Proxy::new("http://example.com", HyperClient::default());
+        let mut request = salvo_core::test::TestClient::post("http://local.example/api")
+            .add_header(
+                "connection",
+                "x-remove, authorization, cookie, origin, x-request-id, content-type, sec-fetch-site, traceparent, proxy-authorization",
+                true,
+            )
+            .add_header("x-remove", "drop-me", true)
+            .add_header("authorization", "Bearer user-token", true)
+            .add_header("cookie", "sid=abc", true)
+            .add_header("origin", "https://app.example", true)
+            .add_header("x-request-id", "req-123", true)
+            .add_header("content-type", "application/json", true)
+            .add_header("sec-fetch-site", "same-origin", true)
+            .add_header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                true,
+            )
+            .add_header("proxy-authorization", "Basic cHJveHk6c2VjcmV0", true)
+            .body("{}")
+            .build();
+
+        let proxied = proxy
+            .build_proxied_request(&mut request, &Depot::new())
+            .await
+            .unwrap();
+        let headers = proxied.headers();
+
+        assert!(!headers.contains_key(CONNECTION));
+        assert!(!headers.contains_key("x-remove"));
+        assert!(!headers.contains_key("proxy-authorization"));
+        assert_eq!(
+            headers.get(AUTHORIZATION),
+            Some(&HeaderValue::from_static("Bearer user-token"))
+        );
+        assert_eq!(
+            headers.get("cookie"),
+            Some(&HeaderValue::from_static("sid=abc"))
+        );
+        assert_eq!(
+            headers.get("origin"),
+            Some(&HeaderValue::from_static("https://app.example"))
+        );
+        assert_eq!(
+            headers.get("x-request-id"),
+            Some(&HeaderValue::from_static("req-123"))
+        );
+        assert_eq!(
+            headers.get(CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        assert_eq!(
+            headers.get("sec-fetch-site"),
+            Some(&HeaderValue::from_static("same-origin"))
+        );
+        assert_eq!(
+            headers.get("traceparent"),
+            Some(&HeaderValue::from_static(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            ))
+        );
+    }
+
+    #[test]
+    fn upstream_connection_header_cannot_strip_protected_response_security_headers() {
+        let mut upstream_headers = HeaderMap::new();
+        upstream_headers.insert(
+            CONNECTION,
+            HeaderValue::from_static(
+                "content-security-policy, set-cookie, x-frame-options, strict-transport-security, access-control-allow-origin, x-hop-only",
+            ),
+        );
+        upstream_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'"),
+        );
+        upstream_headers.insert(
+            SET_COOKIE,
+            HeaderValue::from_static("session=xyz; HttpOnly; Secure"),
+        );
+        upstream_headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+        upstream_headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=63072000"),
+        );
+        upstream_headers.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static("https://app.example"),
+        );
+        upstream_headers.insert("x-hop-only", HeaderValue::from_static("remove-me"));
+
+        let mut dest = HeaderMap::new();
+        let conn_names = append_end_to_end_headers_with_trailers(
+            &mut dest,
+            &upstream_headers,
+            StatusCode::OK,
+            false,
+            false,
+            &[],
+        );
+
+        // `connection_header_names` still records all nominated tokens for trailer checks.
+        assert!(conn_names.contains(&HeaderName::from_static("content-security-policy")));
+        assert!(is_forbidden_trailer_field(
+            &HeaderName::from_static("x-request-id"),
+            &[HeaderName::from_static("x-request-id")],
+        ));
+
+        assert!(!dest.contains_key(CONNECTION));
+        assert!(!dest.contains_key("x-hop-only"));
+        assert_eq!(
+            dest.get("content-security-policy"),
+            Some(&HeaderValue::from_static("default-src 'self'"))
+        );
+        assert_eq!(
+            dest.get(SET_COOKIE),
+            Some(&HeaderValue::from_static("session=xyz; HttpOnly; Secure"))
+        );
+        assert_eq!(
+            dest.get("x-frame-options"),
+            Some(&HeaderValue::from_static("DENY"))
+        );
+        assert_eq!(
+            dest.get("strict-transport-security"),
+            Some(&HeaderValue::from_static("max-age=63072000"))
+        );
+        assert_eq!(
+            dest.get("access-control-allow-origin"),
+            Some(&HeaderValue::from_static("https://app.example"))
+        );
+    }
+
+    #[tokio::test]
+    async fn protect_headers_and_strip_connection_headers_preserve_auth_injected_headers() {
+        #[derive(Clone)]
+        struct CaptureClient {
+            captured: Arc<Mutex<Option<HeaderMap>>>,
+        }
+        impl Client for CaptureClient {
+            type Error = Infallible;
+            async fn execute(
+                &self,
+                req: HyperRequest,
+                _upgraded: Option<OnUpgrade>,
+            ) -> Result<HyperResponse, Self::Error> {
+                *self.captured.lock().unwrap() = Some(req.headers().clone());
+                let mut res = HyperResponse::new(ResBody::None);
+                res.headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("x-upstream-audit"));
+                res.headers_mut()
+                    .insert("x-upstream-audit", HeaderValue::from_static("kept"));
+                Ok(res)
+            }
+        }
+
+        // Case 1: `Proxy::protect_headers(["x-auth-user", "x-upstream-audit"])`
+        let captured = Arc::new(Mutex::new(None));
+        let proxy = Proxy::new(
+            "http://backend.example",
+            CaptureClient {
+                captured: Arc::clone(&captured),
+            },
+        )
+        .protect_headers(["x-auth-user", "x-upstream-audit", "keep-alive"]);
+
+        let mut req = salvo_core::test::TestClient::get("http://local.example/private")
+            .add_header("connection", "x-auth-user, keep-alive", true)
+            .add_header("keep-alive", "timeout=5", true)
+            .add_header("x-auth-user", "alice", true)
+            .build();
+        let mut res = Response::new();
+        proxy
+            .handle(
+                &mut req,
+                &mut Depot::new(),
+                &mut res,
+                &mut FlowCtrl::new(vec![]),
+            )
+            .await;
+
+        let forwarded = captured.lock().unwrap().take().unwrap();
+        assert_eq!(
+            forwarded.get("x-auth-user"),
+            Some(&HeaderValue::from_static("alice"))
+        );
+        assert!(!forwarded.contains_key("keep-alive"));
+        assert_eq!(
+            res.headers().get("x-upstream-audit"),
+            Some(&HeaderValue::from_static("kept"))
+        );
+
+        // Case 2: `StripConnectionHeaders` placed before an auth hoop in a Router pipeline
+        struct InjectAuthHeader;
+        #[async_trait]
+        impl Handler for InjectAuthHeader {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                _res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                assert!(
+                    !req.headers().contains_key("x-auth-user"),
+                    "spoofed client x-auth-user nominated in Connection must be stripped before auth hoop"
+                );
+                assert_eq!(
+                    req.headers().get(AUTHORIZATION),
+                    Some(&HeaderValue::from_static("Bearer token"))
+                );
+                req.headers_mut()
+                    .insert("x-auth-user", HeaderValue::from_static("verified-alice"));
+            }
+        }
+
+        let captured_pipeline = Arc::new(Mutex::new(None));
+        let router = salvo_core::Router::with_path("{**rest}")
+            .hoop(StripConnectionHeaders::new())
+            .hoop(InjectAuthHeader)
+            .goal(Proxy::new(
+                "http://backend.example",
+                CaptureClient {
+                    captured: Arc::clone(&captured_pipeline),
+                },
+            ));
+        let service = salvo_core::Service::new(router);
+
+        let response = salvo_core::test::TestClient::get("http://local.example/secure")
+            .add_header(
+                "connection",
+                "x-auth-user, authorization, x-remove, TE",
+                true,
+            )
+            .add_header("x-auth-user", "spoofed-admin", true)
+            .add_header("x-remove", "gone", true)
+            .add_header("authorization", "Bearer token", true)
+            .add_header("te", "trailers", true)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        let pipeline_headers = captured_pipeline.lock().unwrap().take().unwrap();
+        assert_eq!(
+            pipeline_headers.get("x-auth-user"),
+            Some(&HeaderValue::from_static("verified-alice"))
+        );
+        assert_eq!(
+            pipeline_headers.get(AUTHORIZATION),
+            Some(&HeaderValue::from_static("Bearer token"))
+        );
+        assert!(!pipeline_headers.contains_key("x-remove"));
+
+        // Also verify `sanitize_connection_headers` preserves `Connection: upgrade` when `Upgrade`
+        // is present.
+        let mut upgrade_headers = HeaderMap::new();
+        upgrade_headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade, x-auth-user"),
+        );
+        upgrade_headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        upgrade_headers.insert("x-auth-user", HeaderValue::from_static("spoofed"));
+        sanitize_connection_headers(&mut upgrade_headers);
+        assert_eq!(
+            upgrade_headers.get(CONNECTION),
+            Some(&HeaderValue::from_static("upgrade"))
+        );
+        assert_eq!(
+            upgrade_headers.get(UPGRADE),
+            Some(&HeaderValue::from_static("websocket"))
+        );
+        assert!(!upgrade_headers.contains_key("x-auth-user"));
     }
 }
