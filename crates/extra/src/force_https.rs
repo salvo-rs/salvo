@@ -560,8 +560,9 @@ mod tests {
             assert_eq!(ok_res.headers()[LOCATION], expected_loc, "uri={uri}");
         }
 
-        // 3. Passing through a no-op Tower layer (`Identity`) preserves `ambiguous_authority`
-        //    across `strip_to_hyper` / `merge_hyper` so `ForceHttps` still fails closed with 400.
+        // 3. Passing through a no-op Tower layer (`Identity`) or a path/query-rewriting
+        //    Tower layer preserves `ambiguous_authority` across `strip_to_hyper` / `merge_hyper`
+        //    so `ForceHttps` still fails closed with 400.
         #[cfg(feature = "tower-compat")]
         {
             use crate::tower_compat::TowerLayerCompat as _;
@@ -589,6 +590,79 @@ mod tests {
             let tower_res = tower_handler.call(tower_conflict).await.unwrap();
             assert_eq!(tower_res.status(), StatusCode::BAD_REQUEST);
             assert!(!tower_res.headers().contains_key(LOCATION));
+
+            // Path/query rewrite keeping existing URI authority (`http://evil.example/legacy` ->
+            // `http://evil.example/hello?rewritten=1`).
+            let preserve_authority_rewrite = tower::util::MapRequestLayer::new(
+                |mut req: salvo_core::hyper::Request<ReqBody>| {
+                    let mut parts = req.uri().clone().into_parts();
+                    parts.path_and_query = Some("/hello?rewritten=1".parse().unwrap());
+                    *req.uri_mut() = salvo_core::http::uri::Uri::from_parts(parts).unwrap();
+                    req
+                },
+            );
+            let rewrite_service = Service::new(
+                Router::new()
+                    .hoop(preserve_authority_rewrite.compat())
+                    .push(
+                        Router::with_path("hello")
+                            .hoop(leak_plaintext)
+                            .hoop(ForceHttps::new().trust_host_header(true))
+                            .get(hello),
+                    ),
+            );
+            let rewrite_handler = rewrite_service.hyper_handler(
+                SocketAddr::Unknown,
+                SocketAddr::Unknown,
+                Scheme::HTTP,
+                None,
+                ConnCtrl::new(),
+                None,
+            );
+            let rewrite_conflict = salvo_core::hyper::Request::builder()
+                .uri("http://evil.example/legacy?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let rewrite_res = rewrite_handler.call(rewrite_conflict).await.unwrap();
+            assert_eq!(rewrite_res.status(), StatusCode::BAD_REQUEST);
+            assert!(!rewrite_res.headers().contains_key(LOCATION));
+
+            // Origin-form path rewrite (`*req.uri_mut() = "/hello?origin=1".parse()`) where the
+            // Tower layer strips URI authority without replacing `Host`.
+            let origin_form_rewrite = tower::util::MapRequestLayer::new(
+                |mut req: salvo_core::hyper::Request<ReqBody>| {
+                    *req.uri_mut() = "/hello?origin=1".parse().unwrap();
+                    req
+                },
+            );
+            let origin_rewrite_service = Service::new(
+                Router::new().hoop(origin_form_rewrite.compat()).push(
+                    Router::with_path("hello")
+                        .hoop(leak_plaintext)
+                        .hoop(ForceHttps::new().trust_host_header(true))
+                        .get(hello),
+                ),
+            );
+            let origin_rewrite_handler = origin_rewrite_service.hyper_handler(
+                SocketAddr::Unknown,
+                SocketAddr::Unknown,
+                Scheme::HTTP,
+                None,
+                ConnCtrl::new(),
+                None,
+            );
+            let origin_rewrite_conflict = salvo_core::hyper::Request::builder()
+                .uri("http://evil.example/legacy?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let origin_rewrite_res = origin_rewrite_handler
+                .call(origin_rewrite_conflict)
+                .await
+                .unwrap();
+            assert_eq!(origin_rewrite_res.status(), StatusCode::BAD_REQUEST);
+            assert!(!origin_rewrite_res.headers().contains_key(LOCATION));
         }
     }
 

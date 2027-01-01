@@ -630,9 +630,12 @@ impl Request {
             body,
         ) = hyper_req.into_parts();
 
-        let authority_inputs_unchanged = self.uri() == &uri
-            && self.headers.get_all(http::header::HOST) == headers.get_all(http::header::HOST);
-        let preserved_ambiguity = self.ambiguous_authority;
+        let host_unchanged =
+            self.headers.get_all(http::header::HOST) == headers.get_all(http::header::HOST);
+        let authority_replaced =
+            uri.authority().is_some() && self.uri().authority() != uri.authority();
+        let preserve_existing_ambiguity =
+            self.ambiguous_authority && host_unchanged && !authority_replaced;
         if self.raw_uri().query() != uri.query() {
             self.queries = OnceLock::new();
         }
@@ -649,11 +652,8 @@ impl Request {
             self.pending_http1_host = None;
         }
         self.refresh_header_caches(&before);
-        self.ambiguous_authority = if authority_inputs_unchanged {
-            preserved_ambiguity
-        } else {
-            uri_and_host_conflict(&self.uri, &self.headers)
-        };
+        self.ambiguous_authority =
+            preserve_existing_ambiguity || uri_and_host_conflict(&self.uri, &self.headers);
         self.version = version;
         self.extensions = extensions;
         self.body = body;
@@ -747,6 +747,9 @@ impl Request {
     /// **Note**: `params` will not be reset.
     #[inline]
     pub fn set_uri(&mut self, uri: Uri) {
+        let authority_replaced =
+            uri.authority().is_some() && self.uri().authority() != uri.authority();
+        let preserve_existing_ambiguity = self.ambiguous_authority && !authority_replaced;
         self.uri = uri;
         #[cfg(feature = "fix-http1-request-uri")]
         {
@@ -754,7 +757,8 @@ impl Request {
             self.pending_http1_host = None;
         }
         self.queries = OnceLock::new();
-        self.ambiguous_authority = uri_and_host_conflict(&self.uri, &self.headers);
+        self.ambiguous_authority =
+            preserve_existing_ambiguity || uri_and_host_conflict(&self.uri, &self.headers);
     }
 
     /// Returns the request path normalized with the same segment-decoding and
