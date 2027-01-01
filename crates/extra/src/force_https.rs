@@ -689,6 +689,51 @@ mod tests {
                 .unwrap();
             assert_eq!(origin_rewrite_res.status(), StatusCode::BAD_REQUEST);
             assert!(!origin_rewrite_res.headers().contains_key(LOCATION));
+
+            // Case-only normalization of `Host` and/or URI authority (`EVIL.example` ->
+            // `evil.example`) must also preserve `ambiguous_authority`.
+            let lowercase_host_layer = tower::util::MapRequestLayer::new(
+                |mut req: salvo_core::hyper::Request<ReqBody>| {
+                    if let Some(val) = req
+                        .headers()
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_ascii_lowercase)
+                    {
+                        req.headers_mut().insert(HOST, val.parse().unwrap());
+                    }
+                    let mut parts = req.uri().clone().into_parts();
+                    if let Some(auth) = parts.authority.as_ref() {
+                        parts.authority =
+                            Some(auth.as_str().to_ascii_lowercase().parse().unwrap());
+                    }
+                    *req.uri_mut() = salvo_core::http::uri::Uri::from_parts(parts).unwrap();
+                    req
+                },
+            );
+            let lowercase_service = Service::new(
+                Router::with_path("hello")
+                    .hoop(lowercase_host_layer.compat())
+                    .hoop(leak_plaintext)
+                    .hoop(ForceHttps::new().trust_host_header(true))
+                    .get(hello),
+            );
+            let lowercase_handler = lowercase_service.hyper_handler(
+                SocketAddr::Unknown,
+                SocketAddr::Unknown,
+                Scheme::HTTP,
+                None,
+                ConnCtrl::new(),
+                None,
+            );
+            let lowercase_conflict = salvo_core::hyper::Request::builder()
+                .uri("http://EVIL.example/hello?x=1")
+                .header(HOST, "public.example")
+                .body(ReqBody::None)
+                .unwrap();
+            let lowercase_res = lowercase_handler.call(lowercase_conflict).await.unwrap();
+            assert_eq!(lowercase_res.status(), StatusCode::BAD_REQUEST);
+            assert!(!lowercase_res.headers().contains_key(LOCATION));
         }
     }
 

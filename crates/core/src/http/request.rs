@@ -426,6 +426,29 @@ pub(crate) fn uri_and_host_conflict(uri: &Uri, headers: &HeaderMap) -> bool {
     false
 }
 
+fn host_headers_eq_ignore_ascii_case(a: &HeaderMap, b: &HeaderMap) -> bool {
+    let mut a_iter = a.get_all(http::header::HOST).iter();
+    let mut b_iter = b.get_all(http::header::HOST).iter();
+    loop {
+        match (a_iter.next(), b_iter.next()) {
+            (Some(va), Some(vb)) if va.as_bytes().eq_ignore_ascii_case(vb.as_bytes()) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn authorities_eq_ignore_ascii_case(
+    a: Option<&http::uri::Authority>,
+    b: Option<&http::uri::Authority>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.as_str().eq_ignore_ascii_case(b.as_str()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl std::ops::Deref for HeaderEdit<'_> {
     type Target = HeaderMap;
 
@@ -630,10 +653,9 @@ impl Request {
             body,
         ) = hyper_req.into_parts();
 
-        let host_unchanged =
-            self.headers.get_all(http::header::HOST) == headers.get_all(http::header::HOST);
-        let authority_replaced =
-            uri.authority().is_some() && self.uri().authority() != uri.authority();
+        let host_unchanged = host_headers_eq_ignore_ascii_case(&self.headers, &headers);
+        let authority_replaced = uri.authority().is_some()
+            && !authorities_eq_ignore_ascii_case(self.uri().authority(), uri.authority());
         let preserve_existing_ambiguity =
             self.ambiguous_authority && host_unchanged && !authority_replaced;
         if self.raw_uri().query() != uri.query() {
@@ -747,8 +769,8 @@ impl Request {
     /// **Note**: `params` will not be reset.
     #[inline]
     pub fn set_uri(&mut self, uri: Uri) {
-        let authority_replaced =
-            uri.authority().is_some() && self.uri().authority() != uri.authority();
+        let authority_replaced = uri.authority().is_some()
+            && !authorities_eq_ignore_ascii_case(self.uri().authority(), uri.authority());
         let preserve_existing_ambiguity = self.ambiguous_authority && !authority_replaced;
         self.uri = uri;
         #[cfg(feature = "fix-http1-request-uri")]
@@ -978,7 +1000,7 @@ impl Request {
     }
 
     fn refresh_header_caches(&mut self, before: &HeaderMap) {
-        if self.headers.get_all(http::header::HOST) != before.get_all(http::header::HOST) {
+        if !host_headers_eq_ignore_ascii_case(&self.headers, before) {
             self.ambiguous_authority = uri_and_host_conflict(&self.uri, &self.headers);
         }
         if self.form_data.get().is_some()
