@@ -115,6 +115,9 @@ where
     ///
     /// Prefer [`MokaStore::new`] or [`MokaStore::with_max_capacity`] for public services where
     /// attackers can create high-cardinality identifiers.
+    #[deprecated(
+        note = "unbounded rate-limiter stores grow without limit under spoofed or rotating keys and risk OOM; use MokaStore::new() or MokaStore::with_max_capacity(...)"
+    )]
     #[must_use]
     pub fn unbounded() -> Self {
         Self {
@@ -192,6 +195,7 @@ mod tests {
     use crate::{BasicQuota, FixedGuard};
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn unbounded_store_enforces_quota_without_querying_reset() {
         #[derive(Clone)]
         struct CountingGuard {

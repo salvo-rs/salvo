@@ -54,9 +54,10 @@
 //!     type Key = String;
 //!
 //!     async fn issue(&self, req: &mut Request, depot: &Depot) -> Option<Self::Key> {
-//!         // Cache per user + path
+//!         // Cache per user + canonical normalized path
 //!         let user_id = depot.get::<String>("user_id").ok()?;
-//!         Some(format!("{}:{}", user_id, req.uri().path()))
+//!         let path = req.normalized_path()?;
+//!         Some(format!("{user_id}:{path}"))
 //!     }
 //! }
 //! ```
@@ -66,8 +67,10 @@
 //! By default, only GET requests are cached. Use the `skipper` method to customize:
 //!
 //! ```ignore
-//! let cache = Cache::new(store, issuer)
-//!     .skipper(|req, _depot| req.uri().path().starts_with("/api/"));
+//! let cache = Cache::new(store, issuer).skipper(|req, _depot| {
+//!     req.normalized_path()
+//!         .is_none_or(|path| path.starts_with("/api/"))
+//! });
 //! ```
 //!
 //! # Concurrent Misses
@@ -297,7 +300,8 @@ impl CacheIssuer for RequestIssuer {
             component(&normalized_authority);
         }
         if self.use_path {
-            component(req.uri().path());
+            let normalized_path = req.normalized_path()?;
+            component(normalized_path.as_ref());
         }
         if self.use_query
             && let Some(query) = req.uri().query()
@@ -589,6 +593,19 @@ pub enum CachedBody {
     /// Chunks body.
     Chunks(VecDeque<Bytes>),
 }
+impl CachedBody {
+    /// Returns the total byte length of the buffered response body.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Once(bytes) => bytes.len(),
+            Self::Chunks(chunks) => chunks
+                .iter()
+                .fold(0usize, |acc, chunk| acc.saturating_add(chunk.len())),
+        }
+    }
+}
 impl TryFrom<&ResBody> for CachedBody {
     type Error = Error;
     fn try_from(body: &ResBody) -> Result<Self, Self::Error> {
@@ -735,6 +752,7 @@ where
     /// Skipper.
     pub skipper: Box<dyn Skipper>,
     cache_private: bool,
+    max_body_bytes: Option<usize>,
     in_flight: Arc<InFlight<S::Key>>,
 }
 impl<S, I> Debug for Cache<S, I>
@@ -746,6 +764,8 @@ where
         f.debug_struct("Cache")
             .field("store", &self.store)
             .field("issuer", &self.issuer)
+            .field("cache_private", &self.cache_private)
+            .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
 }
@@ -764,6 +784,7 @@ where
             issuer,
             skipper: Box::new(skipper),
             cache_private: false,
+            max_body_bytes: None,
             in_flight: Arc::new(InFlight::default()),
         }
     }
@@ -782,10 +803,33 @@ where
     /// lifts those privacy restrictions. Responses with pending cookie jar changes,
     /// `Vary`, or `Cache-Control: no-store`/`no-cache` are never cached. Range requests
     /// and partial responses are also excluded regardless of this setting.
+    ///
+    /// # Security Warning
+    ///
+    /// **Never** enable `cache_private(true)` on a shared store (such as [`MokaStore`])
+    /// while using [`RequestIssuer`] alone! Because `RequestIssuer` keys entries only by
+    /// request URI and method, enabling `cache_private(true)` without isolating keys per
+    /// authenticated user/session will replay one user's private response (or raw
+    /// `Set-Cookie` headers) to other users requesting the same URL. Always pair
+    /// `cache_private(true)` with a custom user- or session-scoped [`CacheIssuer`].
     #[inline]
     #[must_use]
     pub fn cache_private(mut self, cache_private: bool) -> Self {
         self.cache_private = cache_private;
+        self
+    }
+
+    /// Sets an upper bound (in bytes) on individual buffered response bodies admitted into
+    /// the cache.
+    ///
+    /// Responses whose buffered body exceeds `max_body_bytes` are still served normally to
+    /// the caller (and do not fail the request), but are skipped by the cache store so
+    /// oversized payloads cannot exhaust in-memory cache capacity. Pair with
+    /// [`moka_store::Builder::max_byte_capacity`] to bound aggregate store memory as well.
+    #[inline]
+    #[must_use]
+    pub fn max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = Some(max_body_bytes);
         self
     }
 
@@ -810,10 +854,16 @@ fn response_is_server_error(res: &Response) -> bool {
     effective_status.is_server_error()
 }
 
+#[derive(Clone, Copy)]
+struct CacheAdmissionPolicy {
+    cache_private: bool,
+    max_body_bytes: Option<usize>,
+}
+
 async fn call_next_and_cache<S>(
     store: &S,
     key: S::Key,
-    cache_private: bool,
+    policy: CacheAdmissionPolicy,
     req: &mut Request,
     depot: &mut Depot,
     res: &mut Response,
@@ -833,7 +883,12 @@ where
     if response_is_server_error(res) {
         return (FlightOutcome::ServerError, None);
     }
-    let Some(cached_data) = cached_response(res, headers_before, cache_private) else {
+    let Some(cached_data) = cached_response_with_limit(
+        res,
+        headers_before,
+        policy.cache_private,
+        policy.max_body_bytes,
+    ) else {
         return (FlightOutcome::Finished, None);
     };
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
@@ -842,15 +897,41 @@ where
     (FlightOutcome::Finished, Some(cached_data))
 }
 
+#[cfg(test)]
 fn cached_response(
     res: &Response,
     headers_before: HeaderMap,
     cache_private: bool,
 ) -> Option<CachedEntry> {
+    cached_response_with_limit(res, headers_before, cache_private, None)
+}
+
+fn cached_response_with_limit(
+    res: &Response,
+    headers_before: HeaderMap,
+    cache_private: bool,
+    max_body_bytes: Option<usize>,
+) -> Option<CachedEntry> {
     // Cookie jar changes are serialized into headers only after middleware returns.
     // Entries cannot replay the jar, so skip these responses even in private mode.
     if res.body.is_stream() || res.body.is_error() || res.has_cookie_changes() {
         return None;
+    }
+    if let Some(max_bytes) = max_body_bytes {
+        let exceeds = match res.body.as_buffered() {
+            Some(BufferedBody::None) => false,
+            Some(BufferedBody::Once(bytes)) => bytes.len() > max_bytes,
+            Some(BufferedBody::Chunks(chunks)) => chunks
+                .iter()
+                .try_fold(0usize, |acc, chunk| {
+                    acc.checked_add(chunk.len()).filter(|&len| len <= max_bytes)
+                })
+                .is_none(),
+            None => true,
+        };
+        if exceeds {
+            return None;
+        }
     }
     // Only cache successful responses. Use the *effective* status: a missing
     // status code is sent as `200 OK` when a body is present but as `404` when
@@ -1067,9 +1148,19 @@ where
                 }
                 FlightPermit::Bypass => None,
             };
-            let (outcome, cached_data) =
-                call_next_and_cache(&self.store, key, self.cache_private, req, depot, res, ctrl)
-                    .await;
+            let (outcome, cached_data) = call_next_and_cache(
+                &self.store,
+                key,
+                CacheAdmissionPolicy {
+                    cache_private: self.cache_private,
+                    max_body_bytes: self.max_body_bytes,
+                },
+                req,
+                depot,
+                res,
+                ctrl,
+            )
+            .await;
             if let Some(guard) = guard {
                 guard.finish(outcome, cached_data);
             }
@@ -2815,5 +2906,73 @@ mod tests {
         release.notify_one();
         assert_eq!(leader.await.unwrap(), "private-1");
         assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn request_issuer_canonicalizes_equivalent_paths_and_declines_invalid_paths() {
+        let issuer = RequestIssuer::new();
+        let depot = Depot::new();
+
+        let mut canonical_req = TestClient::get("http://localhost/page").build();
+        let canonical_key = issuer
+            .issue(&mut canonical_req, &depot)
+            .await
+            .expect("canonical path key");
+
+        for equivalent in [
+            "http://localhost/page/",
+            "http://localhost//page",
+            "http://localhost/a/../page",
+            "http://localhost/%70age",
+            "http://localhost/./page//",
+        ] {
+            let mut req = TestClient::get(equivalent).build();
+            assert_eq!(
+                issuer.issue(&mut req, &depot).await.as_deref(),
+                Some(canonical_key.as_str()),
+                "equivalent={equivalent}"
+            );
+        }
+
+        for invalid in ["/%00/page", "/%ff/page"] {
+            let mut req = Request::new();
+            *req.uri_mut() = invalid.parse().unwrap();
+            req.add_header("host", "localhost", true).unwrap();
+            assert!(
+                issuer.issue(&mut req, &depot).await.is_none(),
+                "invalid path {invalid} must never be cached"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_max_body_bytes_skips_oversized_responses_while_caching_smaller_ones() {
+        #[handler]
+        async fn sized_handler(req: &mut Request, res: &mut Response) {
+            let len: usize = req.query("len").unwrap_or(8);
+            res.render("x".repeat(len));
+        }
+
+        let store = RecordingStore::default();
+        let cache = Cache::new(store.clone(), RequestIssuer::new()).max_body_bytes(16);
+        let service = Service::new(Router::with_path("data").hoop(cache).get(sized_handler));
+
+        // 16-byte body fits `max_body_bytes(16)` and is admitted into the store.
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/data?len=16")
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(res.take_string().await.unwrap().len(), 16);
+        }
+        assert_eq!(store.saves(), 1);
+
+        // 17-byte body exceeds `max_body_bytes(16)`: served intact, not stored.
+        let mut big = TestClient::get("http://localhost/data?len=17")
+            .send(&service)
+            .await;
+        assert_eq!(big.status_code, Some(StatusCode::OK));
+        assert_eq!(big.take_string().await.unwrap().len(), 17);
+        assert_eq!(store.saves(), 1);
     }
 }

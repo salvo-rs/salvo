@@ -65,6 +65,26 @@ where
         self
     }
 
+    /// Bounds the cache by approximate total cached payload and header bytes
+    /// rather than entry count, configuring both [`Self::max_capacity`] and a
+    /// byte-level [`Self::weigher`].
+    ///
+    /// Each entry is weighed by its [`CachedBody::byte_len`](crate::CachedBody::byte_len)
+    /// plus its stored header names and values (with a minimum weight of `1` so
+    /// empty responses still consume capacity).
+    #[must_use]
+    pub fn max_byte_capacity(self, max_bytes: u64) -> Self {
+        self.weigher(|_key, entry| {
+            let header_bytes = entry.headers.iter().fold(0usize, |acc, (name, val)| {
+                acc.saturating_add(name.as_str().len())
+                    .saturating_add(val.as_bytes().len())
+            });
+            let total = entry.body.byte_len().saturating_add(header_bytes).max(1);
+            u32::try_from(total).unwrap_or(u32::MAX)
+        })
+        .max_capacity(max_bytes)
+    }
+
     /// Sets the time to idle of the cache.
     ///
     /// A cached entry will expire after the specified duration has passed since `get`
@@ -316,6 +336,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        assert!(evicted.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_max_byte_capacity_bounds_total_cached_bytes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_clone = evicted.clone();
+        let store = MokaStore::<String>::builder()
+            .max_byte_capacity(16)
+            .eviction_listener(move |_, _, _| {
+                evicted_clone.store(true, Ordering::SeqCst);
+            })
+            .build();
+        let entry = CachedEntry {
+            status: Some(StatusCode::OK),
+            headers: HeaderMap::new(),
+            body: CachedBody::Once("0123456789".into()),
+            outer_headers: None,
+        };
+        store
+            .save_entry("k1".to_owned(), entry.clone())
+            .await
+            .unwrap();
+        store.save_entry("k2".to_owned(), entry).await.unwrap();
+
+        for _ in 0..10 {
+            let _ = store.load_entry(&"k1".to_owned()).await;
+            let _ = store.load_entry(&"k2".to_owned()).await;
+            if evicted.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(evicted.load(Ordering::SeqCst));
     }
 }
