@@ -1262,6 +1262,14 @@ where
             .extension(trusted_unix_socket);
         let had_content_length = req.headers().contains_key(CONTENT_LENGTH);
         let connection_headers = connection_header_names(req.headers());
+        let mut trailer_connection_headers = connection_headers.clone();
+        if let Some(ingress) = req.extensions().get::<IngressConnectionNominations>() {
+            for name in &ingress.0 {
+                if !trailer_connection_headers.contains(name) {
+                    trailer_connection_headers.push(name.clone());
+                }
+            }
+        }
         let upgrade_type = get_upgrade_type(req.headers());
         // An h2c tunnel would let subsequent HTTP requests bypass proxy middleware.
         if upgrade_type.as_deref().is_some_and(|offers| {
@@ -1308,7 +1316,7 @@ where
             }
             if body_can_carry_trailers {
                 declared_request_trailer =
-                    sanitize_trailer_header_value(req.headers(), &connection_headers);
+                    sanitize_trailer_header_value(req.headers(), &trailer_connection_headers);
             }
         }
         if let Some(upgrade_type) = upgrade_type {
@@ -1365,7 +1373,7 @@ where
         let mut body = wrap_req_body_for_trailers(
             raw_body,
             self.forward_trailers_enabled && body_can_carry_trailers,
-            connection_headers,
+            trailer_connection_headers,
         );
         let mut has_forwarded_trailer_header = false;
         let should_discover_req_trailers = self.forward_trailers_enabled
@@ -1711,12 +1719,19 @@ pub fn is_protected_end_to_end_header(name: &HeaderName) -> bool {
     )
 }
 
+#[derive(Clone, Debug, Default)]
+struct IngressConnectionNominations(Vec<HeaderName>);
+
 /// Sanitize client `Connection` header tokens in place by immediately removing nominated
 /// non-protected hop-by-hop headers while preserving protected end-to-end headers (see
 /// [`is_protected_end_to_end_header`]) as well as valid `Upgrade` and `TE` declarations.
 ///
 /// Running this before authentication or request-enrichment middleware prevents an attacker from
 /// sending `Connection: x-auth-user` to strip identity headers added later by middleware.
+///
+/// When [`Proxy::forward_trailers`] is enabled, prefer [`sanitize_request_connection_headers`] or
+/// [`StripConnectionHeaders`] so the original client `Connection` nominations are retained on the
+/// [`Request`] for trailer filtering.
 pub fn sanitize_connection_headers(headers: &mut HeaderMap) {
     if !headers.contains_key(CONNECTION) {
         return;
@@ -1752,6 +1767,26 @@ pub fn sanitize_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// Sanitize client `Connection` header tokens on `req` while recording the original client
+/// `Connection` nominations in `req.extensions()` so [`Proxy::forward_trailers`] continues to
+/// filter trailers nominated in the original `Connection` header.
+pub fn sanitize_request_connection_headers(req: &mut Request) {
+    let nominated = connection_header_names(req.headers());
+    if !nominated.is_empty() {
+        let mut stored = req
+            .extensions_mut()
+            .remove::<IngressConnectionNominations>()
+            .unwrap_or_default();
+        for name in nominated {
+            if !stored.0.contains(&name) {
+                stored.0.push(name);
+            }
+        }
+        req.extensions_mut().insert(stored);
+    }
+    sanitize_connection_headers(&mut req.headers_mut());
+}
+
 /// Pre-authentication middleware that strips client `Connection`-nominated hop-by-hop headers
 /// upon request ingress.
 ///
@@ -1779,7 +1814,7 @@ impl Handler for StripConnectionHeaders {
         _res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        sanitize_connection_headers(&mut req.headers_mut());
+        sanitize_request_connection_headers(req);
     }
 }
 
@@ -4504,5 +4539,118 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             Some(&HeaderValue::from_static("websocket"))
         );
         assert!(!upgrade_headers.contains_key("x-auth-user"));
+    }
+
+    #[tokio::test]
+    async fn strip_connection_headers_retains_nominations_for_forwarded_trailer_filtering() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use hyper::body::{Body, Bytes, Frame};
+
+        struct StreamWithTrailers {
+            sent_data: bool,
+            trailers: Option<HeaderMap>,
+        }
+        impl Body for StreamWithTrailers {
+            type Data = Bytes;
+            type Error = BoxedError;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if !self.sent_data {
+                    self.sent_data = true;
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"payload")))));
+                }
+                if let Some(trailers) = self.trailers.take() {
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
+                Poll::Ready(None)
+            }
+        }
+
+        #[derive(Clone)]
+        struct CaptureTrailersClient {
+            captured: Arc<Mutex<Option<(HeaderMap, Vec<u8>, Option<HeaderMap>)>>>,
+        }
+        impl Client for CaptureTrailersClient {
+            type Error = Infallible;
+            async fn execute(
+                &self,
+                req: HyperRequest,
+                _upgraded: Option<OnUpgrade>,
+            ) -> Result<HyperResponse, Self::Error> {
+                let (parts, mut body) = req.into_parts();
+                let mut bytes = Vec::new();
+                let mut trailers: Option<HeaderMap> = None;
+                while let Some(frame) =
+                    std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                {
+                    let frame = frame.unwrap();
+                    match frame.into_data() {
+                        Ok(data) => bytes.extend_from_slice(&data),
+                        Err(frame) => {
+                            if let Ok(tr) = frame.into_trailers() {
+                                trailers.get_or_insert_with(HeaderMap::new).extend(tr);
+                            }
+                        }
+                    }
+                }
+                *self.captured.lock().unwrap() = Some((parts.headers, bytes, trailers));
+                Ok(HyperResponse::new(ResBody::None))
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let router = salvo_core::Router::with_path("{**rest}")
+            .hoop(StripConnectionHeaders::new())
+            .goal(
+                Proxy::new(
+                    "http://backend.example",
+                    CaptureTrailersClient {
+                        captured: Arc::clone(&captured),
+                    },
+                )
+                .forward_trailers(true),
+            );
+        let service = salvo_core::Service::new(router);
+
+        let mut req = salvo_core::test::TestClient::post("http://local.example/upload")
+            .add_header("connection", "x-outer-hop, TE", true)
+            .add_header("te", "trailers", true)
+            .add_header("trailer", "x-outer-hop, x-checksum", true)
+            .build();
+        let mut body_trailers = HeaderMap::new();
+        body_trailers.insert("x-outer-hop", HeaderValue::from_static("smuggled"));
+        body_trailers.insert("x-checksum", HeaderValue::from_static("sha256=ok"));
+        req.replace_body(ReqBody::Boxed {
+            inner: Box::pin(StreamWithTrailers {
+                sent_data: false,
+                trailers: Some(body_trailers),
+            }),
+            fuse_config: None,
+        });
+
+        let res = service.handle(req).await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+
+        let (forwarded_headers, forwarded_body, forwarded_trailers) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("captured upstream request");
+        assert_eq!(forwarded_body.as_slice(), b"payload");
+        assert_eq!(
+            forwarded_headers.get(TRAILER),
+            Some(&HeaderValue::from_static("x-checksum"))
+        );
+        let trailers = forwarded_trailers.expect("expected forwarded trailers");
+        assert!(!trailers.contains_key("x-outer-hop"));
+        assert_eq!(
+            trailers.get("x-checksum"),
+            Some(&HeaderValue::from_static("sha256=ok"))
+        );
     }
 }
