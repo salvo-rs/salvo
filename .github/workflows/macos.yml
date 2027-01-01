@@ -26,7 +26,10 @@ concurrency:
 jobs:
   test:
     name: Check stable - macOS
-    runs-on: macos-15
+    runs-on: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          vars.MACOS_ARM64_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
