@@ -225,6 +225,7 @@ fn reject_connection_bound_auth(headers: &HeaderMap) -> Option<HyperResponse> {
 const X_FORWARDED_FOR_HEADER_NAME: &str = "x-forwarded-for";
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
+    "http2-settings",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
@@ -1228,6 +1229,15 @@ where
         let had_content_length = req.headers().contains_key(CONTENT_LENGTH);
         let connection_headers = connection_header_names(req.headers());
         let upgrade_type = get_upgrade_type(req.headers());
+        // An h2c tunnel would let subsequent HTTP requests bypass proxy middleware.
+        if upgrade_type.as_deref().is_some_and(|offers| {
+            offers.split(',').any(|offer| {
+                let name = offer.split_once('/').map_or(offer, |(name, _)| name);
+                name.trim().eq_ignore_ascii_case("h2c")
+            })
+        }) {
+            return Err(Error::other("h2c upgrades are not supported"));
+        }
         for (key, value) in req.headers() {
             if key == HOST
                 || key == CONTENT_LENGTH
@@ -1625,9 +1635,8 @@ pub(crate) fn is_forbidden_trailer_field(
     }
     matches!(
         lower,
-        // Legacy hop-by-hop / HTTP/2 upgrade settings
+        // Legacy hop-by-hop field
         "proxy-connection"
-            | "http2-settings"
             // Message framing & routing (RFC 9110 section 6.5.1)
             | "content-length"
             | "host"
@@ -3052,6 +3061,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_h2c_in_any_upgrade_offer() {
+        let proxy = Proxy::new(vec!["http://example.com"], HyperClient::default());
+        for offers in [
+            &["h2c"][..],
+            &["WebSocket, H2C, chat"],
+            &["websocket", "h2C"],
+            &["h2c/1"],
+        ] {
+            let mut request = Request::new();
+            {
+                let mut headers = request.headers_mut();
+                headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+                for &offer in offers {
+                    headers.append(UPGRADE, HeaderValue::from_static(offer));
+                }
+            }
+            let err = proxy
+                .build_proxied_request(&mut request, &Depot::new())
+                .await
+                .expect_err("h2c must be rejected before forwarding");
+            assert_eq!(
+                err.to_string(),
+                "h2c upgrades are not supported",
+                "offers: {offers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_build_proxied_request_regenerates_upgrade_headers() {
         let proxy = Proxy::new(vec!["http://example.com"], HyperClient::default());
         let mut request = Request::new();
@@ -3063,6 +3101,9 @@ mod tests {
         request
             .headers_mut()
             .insert(UPGRADE, HeaderValue::from_static("websocket"));
+        request
+            .headers_mut()
+            .insert("http2-settings", HeaderValue::from_static("ignored"));
         request.headers_mut().insert(
             HeaderName::from_static("x-remove"),
             HeaderValue::from_static("secret"),
@@ -3073,6 +3114,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(!proxied.headers().contains_key("http2-settings"));
         assert_eq!(
             proxied.headers().get(CONNECTION),
             Some(&HeaderValue::from_static("upgrade"))
