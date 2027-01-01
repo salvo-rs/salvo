@@ -1,14 +1,40 @@
 use std::fmt::{self, Debug, Formatter};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use salvo_core::http::SecureCookiePolicy;
 use salvo_core::http::cookie::time::Duration;
 use salvo_core::http::cookie::{Cookie, CookieJar, Key, SameSite};
 use salvo_core::{Depot, Request, Response};
+use serde::{Deserialize, Serialize};
 
 use super::{Flash, FlashHandler, FlashStore};
 
+const MAX_FLASH_COOKIE_BYTES: usize = 4096;
+
+#[derive(Serialize)]
+struct SignedFlashPayloadRef<'a> {
+    name: &'a str,
+    flash: &'a Flash,
+    expires_at_unix: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SignedFlashPayload {
+    name: String,
+    flash: Flash,
+    expires_at_unix: Option<i64>,
+}
+
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// Stores flash messages in a signed cookie. The signature covers the cookie
-/// name and the messages. Older cookies without a name binding are ignored.
+/// name, the messages, and a server-verified expiration timestamp when
+/// `max_age` is positive. Older cookies without this envelope are ignored.
 /// Signing does not hide the contents from the client.
 #[non_exhaustive]
 pub struct CookieStore {
@@ -165,12 +191,50 @@ impl CookieStore {
             .build()
     }
 
+    fn compute_expires_at_unix(&self) -> Option<i64> {
+        if !self.max_age.is_positive() {
+            return None;
+        }
+        let ttl = std::time::Duration::try_from(self.max_age).ok()?;
+        let deadline = SystemTime::now().checked_add(ttl)?;
+        let since_epoch = deadline.duration_since(UNIX_EPOCH).ok()?;
+        let secs = since_epoch
+            .as_secs()
+            .saturating_add(u64::from(since_epoch.subsec_nanos() > 0));
+        Some(i64::try_from(secs).unwrap_or(i64::MAX))
+    }
+
+    fn encode_payload(&self, flash: &Flash, expires_at_unix: Option<i64>) -> String {
+        serde_json::to_string(&SignedFlashPayloadRef {
+            name: &self.name,
+            flash,
+            expires_at_unix,
+        })
+        .unwrap_or_default()
+    }
+
     fn verify_and_parse_value(&self, value: &str) -> Option<Flash> {
+        self.verify_and_parse_value_at(value, current_unix_timestamp())
+    }
+
+    fn verify_and_parse_value_at(&self, value: &str, now_unix: i64) -> Option<Flash> {
         let mut jar = CookieJar::new();
         jar.add_original(Cookie::new(self.name.clone(), value.to_owned()));
         let cookie = jar.signed(&self.key).get(&self.name)?;
-        match serde_json::from_str::<(String, Flash)>(cookie.value()) {
-            Ok((name, flash)) if name == self.name => Some(flash),
+        match serde_json::from_str::<SignedFlashPayload>(cookie.value()) {
+            Ok(payload) if payload.name == self.name => {
+                if self.max_age.is_positive() {
+                    let expires_at = payload.expires_at_unix?;
+                    if now_unix > expires_at {
+                        return None;
+                    }
+                } else if let Some(expires_at) = payload.expires_at_unix
+                    && now_unix > expires_at
+                {
+                    return None;
+                }
+                Some(payload.flash)
+            }
             Ok(_) => None,
             Err(e) => {
                 tracing::error!(error = ?e, "deserialize flash cookie failed");
@@ -272,7 +336,7 @@ impl FlashStore for CookieStore {
         flash: Flash,
     ) {
         let secure = self.secure_for_request(req);
-        let value = serde_json::to_string(&(&self.name, &flash)).unwrap_or_default();
+        let value = self.encode_payload(&flash, self.compute_expires_at_unix());
         let cookie = Cookie::build((self.name.clone(), value))
             .max_age(self.max_age)
             .path(self.cookie_path())
@@ -280,7 +344,19 @@ impl FlashStore for CookieStore {
             .secure(secure)
             .http_only(self.http_only)
             .build();
-        res.add_cookie(self.sign_cookie(cookie));
+        let signed = self.sign_cookie(cookie);
+        let encoded_bytes = signed.encoded().to_string().len();
+        if encoded_bytes > MAX_FLASH_COOKIE_BYTES {
+            tracing::warn!(
+                cookie_name = %self.name,
+                cookie_bytes = encoded_bytes,
+                max_bytes = MAX_FLASH_COOKIE_BYTES,
+                "flash cookie exceeds maximum browser cookie size; clearing cookie instead"
+            );
+            res.add_cookie(self.clear_cookie(secure));
+            return;
+        }
+        res.add_cookie(signed);
     }
     async fn clear_flash(&self, req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         res.add_cookie(self.clear_cookie(self.secure_for_request(req)));
@@ -596,7 +672,7 @@ mod tests {
         let make_signed_value = |msg: &'static str| {
             let mut flash = Flash::default();
             flash.info(msg);
-            let value = serde_json::to_string(&(&store.name, &flash)).unwrap();
+            let value = store.encode_payload(&flash, store.compute_expires_at_unix());
             store
                 .sign_cookie(Cookie::new(store.name.clone(), value))
                 .value()
@@ -629,5 +705,106 @@ mod tests {
             let loaded = store.load_flash(&mut req, &mut depot).await;
             assert!(loaded.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn expired_or_untimestamped_replayed_signed_cookies_are_rejected_server_side() {
+        let key = Key::generate();
+        let store = CookieStore::new().key(key);
+        let mut depot = Depot::new();
+        let mut flash = Flash::default();
+        flash.warning("stale-replay");
+
+        let past_exp = current_unix_timestamp() - 1;
+        for expires_at in [Some(past_exp), None] {
+            let signed = store.sign_cookie(Cookie::new(
+                store.name.clone(),
+                store.encode_payload(&flash, expires_at),
+            ));
+            let mut req = Request::new();
+            req.cookies_mut().add(signed);
+            assert!(
+                store.load_flash(&mut req, &mut depot).await.is_none(),
+                "expires_at={expires_at:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_flash_cookie_emits_clear_cookie_instead_of_over_4kb_set_cookie() {
+        let store = CookieStore::new().key(Key::generate());
+        let mut req = TestClient::get("https://example.com/").build();
+        let mut depot = Depot::new();
+        let mut res = Response::new();
+        let mut flash = Flash::default();
+        flash.error("x".repeat(MAX_FLASH_COOKIE_BYTES));
+
+        store
+            .save_flash(&mut req, &mut depot, &mut res, flash)
+            .await;
+
+        let cookie = res.cookie(&store.name).unwrap();
+        assert_eq!(cookie.value(), "");
+        assert_eq!(cookie.max_age(), Some(Duration::seconds(0)));
+        assert_eq!(cookie.secure(), Some(true));
+        assert!(cookie.encoded().to_string().len() <= MAX_FLASH_COOKIE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_expansion_over_4kb_clears_cookie_in_flushed_set_cookie_header() {
+        use salvo_core::http::header::SET_COOKIE;
+        use salvo_core::prelude::*;
+
+        use crate::FlashDepotExt;
+
+        let key = Key::generate();
+        let probe_store = CookieStore::new().key(key.clone());
+        let msg = "中 ".repeat(750);
+        let mut probe_flash = Flash::default();
+        probe_flash.error(msg.clone());
+        let probe_cookie = probe_store.sign_cookie(
+            Cookie::build((
+                probe_store.name.clone(),
+                probe_store.encode_payload(&probe_flash, probe_store.compute_expires_at_unix()),
+            ))
+            .max_age(probe_store.max_age)
+            .path(probe_store.cookie_path())
+            .same_site(probe_store.same_site)
+            .secure(true)
+            .http_only(probe_store.http_only)
+            .build(),
+        );
+        assert!(
+            probe_cookie.to_string().len() < MAX_FLASH_COOKIE_BYTES,
+            "unencoded length {} should be below 4096",
+            probe_cookie.to_string().len()
+        );
+        assert!(
+            probe_cookie.encoded().to_string().len() > MAX_FLASH_COOKIE_BYTES,
+            "wire percent-encoded length {} should exceed 4096",
+            probe_cookie.encoded().to_string().len()
+        );
+
+        #[handler]
+        async fn write_expanding_flash(depot: &mut Depot) {
+            depot.outgoing_flash_mut().error("中 ".repeat(750));
+        }
+
+        let service = Service::new(
+            Router::new()
+                .hoop(CookieStore::new().key(key).into_handler())
+                .get(write_expanding_flash),
+        );
+        let res = TestClient::get("https://example.com/").send(&service).await;
+        let set_cookies: Vec<&str> = res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(set_cookies.len(), 1);
+        assert!(set_cookies[0].starts_with("salvo.flash=;"));
+        assert!(set_cookies[0].contains("Max-Age=0"));
+        assert!(set_cookies[0].len() <= MAX_FLASH_COOKIE_BYTES);
     }
 }

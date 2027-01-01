@@ -29,7 +29,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation};
 use salvo_core::Depot;
 use salvo_core::http::header::{AGE, CACHE_CONTROL};
 use salvo_core::http::headers::{Date, HeaderMapExt};
-use salvo_core::http::uri::Uri;
+use salvo_core::http::uri::{Scheme, Uri};
 use salvo_core::http::{HeaderMap, HeaderValue, StatusCode};
 use salvo_core::hyper::Request as HyperRequest;
 use serde::Deserialize;
@@ -243,6 +243,7 @@ where
             allow_symmetric_jwks,
         } = self;
         let raw_issuer = issuer.as_ref();
+        let _ = parse_validated_oidc_uri(raw_issuer, false)?;
 
         // Create an empty JWKS to initialize our Cache
         let jwks = JwkSet { keys: Vec::new() };
@@ -309,12 +310,10 @@ impl OidcDecoder {
         )
     }
     async fn get_config(&self) -> Result<OidcConfig, JwtAuthError> {
-        let res = timeout(
-            OIDC_HTTP_TIMEOUT,
-            self.http_client.get(self.config_url().parse::<Uri>()?),
-        )
-        .await
-        .map_err(|_| JwtAuthError::OidcHttpTimeout)??;
+        let config_uri = parse_validated_oidc_uri(&self.config_url(), false)?;
+        let res = timeout(OIDC_HTTP_TIMEOUT, self.http_client.get(config_uri))
+            .await
+            .map_err(|_| JwtAuthError::OidcHttpTimeout)??;
         if !res.status().is_success() {
             return Err(JwtAuthError::OidcHttpStatus(res.status()));
         }
@@ -328,7 +327,8 @@ impl OidcDecoder {
         Ok(config)
     }
     async fn discover_jwks_uri(&self) -> Result<Uri, JwtAuthError> {
-        let uri = self.get_config().await?.jwks_uri.parse::<Uri>()?;
+        let config = self.get_config().await?;
+        let uri = validate_discovered_jwks_uri(&self.issuer, &config.jwks_uri)?;
         *self.jwks_uri.write().await = Some((uri.clone(), Instant::now()));
         Ok(uri)
     }
@@ -729,6 +729,32 @@ pub(crate) struct JwkSetFetch {
 struct OidcConfig {
     issuer: String,
     jwks_uri: String,
+}
+
+fn parse_validated_oidc_uri(raw: &str, require_https: bool) -> Result<Uri, JwtAuthError> {
+    let uri = raw.parse::<Uri>()?;
+    let Some(scheme) = uri.scheme() else {
+        return Err(JwtAuthError::DiscoverError);
+    };
+    if scheme != &Scheme::HTTPS && scheme != &Scheme::HTTP {
+        return Err(JwtAuthError::DiscoverError);
+    }
+    if require_https && scheme != &Scheme::HTTPS {
+        return Err(JwtAuthError::DiscoverError);
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(JwtAuthError::DiscoverError);
+    };
+    if authority.as_str().contains('@') {
+        return Err(JwtAuthError::DiscoverError);
+    }
+    Ok(uri)
+}
+
+fn validate_discovered_jwks_uri(issuer: &str, jwks_uri: &str) -> Result<Uri, JwtAuthError> {
+    let issuer_uri = parse_validated_oidc_uri(issuer, false)?;
+    let require_https = issuer_uri.scheme() == Some(&Scheme::HTTPS);
+    parse_validated_oidc_uri(jwks_uri, require_https)
 }
 
 async fn collect_limited_body(
@@ -1775,5 +1801,103 @@ mod tests {
         assert!(!res.headers().contains_key("www-authenticate"));
 
         server.abort();
+    }
+
+    #[test]
+    fn https_issuer_rejects_downgraded_or_userinfo_jwks_uri() {
+        assert!(matches!(
+            validate_discovered_jwks_uri(
+                "https://issuer.example",
+                "https://issuer.example/.well-known/jwks.json"
+            ),
+            Ok(uri) if uri == "https://issuer.example/.well-known/jwks.json"
+        ));
+        assert!(matches!(
+            validate_discovered_jwks_uri("http://127.0.0.1:8080", "http://127.0.0.1:8080/jwks"),
+            Ok(uri) if uri == "http://127.0.0.1:8080/jwks"
+        ));
+
+        for (issuer, jwks_uri) in [
+            ("https://issuer.example", "http://issuer.example/jwks"),
+            ("https://issuer.example", "ftp://issuer.example/jwks"),
+            ("https://issuer.example", "https://user@issuer.example/jwks"),
+            ("https://user@issuer.example", "https://issuer.example/jwks"),
+            ("http://user@127.0.0.1:8080", "http://127.0.0.1:8080/jwks"),
+            ("http://127.0.0.1:8080", "http://user@127.0.0.1:8080/jwks"),
+            ("ftp://issuer.example", "https://issuer.example/jwks"),
+        ] {
+            assert!(
+                matches!(
+                    validate_discovered_jwks_uri(issuer, jwks_uri),
+                    Err(JwtAuthError::DiscoverError)
+                ),
+                "issuer={issuer} jwks_uri={jwks_uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_and_discovery_reject_userinfo_and_disallowed_schemes_before_fetching_jwks() {
+        let _ = crate::install_crypto_provider();
+        let bad_issuer_err = OidcDecoder::builder("https://user@issuer.example")
+            .audience("test-client")
+            .http_client(test_http_client())
+            .build()
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_issuer_err, JwtAuthError::DiscoverError));
+
+        for bad_jwks in ["userinfo", "non-http-scheme"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let issuer = format!("http://{addr}");
+            let jwks_uri = match bad_jwks {
+                "userinfo" => format!("http://user@{addr}/jwks"),
+                _ => format!("ftp://{addr}/jwks"),
+            };
+            let metadata = json!({
+                "issuer": issuer,
+                "jwks_uri": jwks_uri,
+            })
+            .to_string();
+            let jwks_fetches = Arc::new(AtomicUsize::new(0));
+            let srv_fetches = Arc::clone(&jwks_fetches);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let metadata = metadata.clone();
+                    let fetches = Arc::clone(&srv_fetches);
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: salvo_core::hyper::Request<_>| {
+                            let body = if req.uri().path() == "/jwks" {
+                                fetches.fetch_add(1, Ordering::SeqCst);
+                                r#"{"keys":[]}"#.to_owned()
+                            } else {
+                                metadata.clone()
+                            };
+                            async move {
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let err = OidcDecoder::builder(&issuer)
+                .audience("test-client")
+                .http_client(test_http_client())
+                .build()
+                .await
+                .unwrap_err();
+            server.abort();
+            assert!(
+                matches!(err, JwtAuthError::DiscoverError),
+                "case={bad_jwks} err={err:?}"
+            );
+            assert_eq!(jwks_fetches.load(Ordering::SeqCst), 0, "case={bad_jwks}");
+        }
     }
 }
