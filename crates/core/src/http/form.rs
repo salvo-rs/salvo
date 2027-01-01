@@ -37,20 +37,25 @@ use crate::http::header::{CONTENT_TYPE, HeaderMap};
 use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 
 const DEFAULT_MAX_PART_HEADERS: usize = 32;
+const DEFAULT_MAX_FIELD_SIZE: usize = 1024 * 1024;
+const DEFAULT_MAX_FIELDS_SIZE: usize = 2 * 1024 * 1024;
 
-/// Limits on the number of multipart parts, files, and per-part headers parsed by
-/// [`Request::form_data`].
+/// Limits on the number of multipart parts, files, per-part headers, and in-memory
+/// text-field byte sizes parsed by [`Request::form_data`].
 ///
-/// Defaults to 128 parts in total (including unnamed parts), 32 file parts, and
-/// 32 raw header lines per part. Setting `max_parts` or `max_files` to zero rejects
+/// Defaults to 128 parts in total (including unnamed parts), 32 file parts,
+/// 32 raw header lines per part, 1 MiB per non-file text field, and 2 MiB across
+/// all non-file text fields combined. Setting `max_parts` or `max_files` to zero rejects
 /// every part of that kind; setting `max_part_headers` to zero rejects any part
-/// carrying one or more header lines (allowing headerless anonymous parts only).
-/// These counts supplement the request's byte limit; URL-encoded forms are governed
-/// by the byte limit only.
+/// carrying one or more header lines (allowing headerless anonymous parts only);
+/// setting `max_field_size` or `max_fields_size` to zero allows empty text fields only.
+/// Disk-streamed file parts (`filename="..."`) are governed by the overall request body
+/// byte limit rather than `max_field_size` / `max_fields_size`. URL-encoded forms are
+/// governed by the request byte limit only.
 ///
 /// This type also implements [`Handler`]. Install it before the first form read
 /// to customize a route, or use [`Request::set_form_limits`] inside a handler.
-/// Cached forms are checked against the current limits. Direct calls to
+/// Cached forms are checked against the current count limits. Direct calls to
 /// [`FilePart::create`] are outside these request-level limits.
 ///
 /// ```
@@ -61,7 +66,9 @@ const DEFAULT_MAX_PART_HEADERS: usize = 32;
 ///     FormLimits::new()
 ///         .max_parts(256)
 ///         .max_files(64)
-///         .max_part_headers(16),
+///         .max_part_headers(16)
+///         .max_field_size(512 * 1024)
+///         .max_fields_size(2 * 1024 * 1024),
 /// );
 /// # let _ = uploads;
 /// ```
@@ -74,6 +81,12 @@ pub struct FormLimits {
     pub max_files: usize,
     /// Maximum number of raw HTTP header lines permitted on any individual multipart part.
     pub max_part_headers: usize,
+    /// Maximum byte size (both raw wire bytes and decoded UTF-8 bytes) of any single
+    /// non-file multipart text field.
+    pub max_field_size: usize,
+    /// Maximum cumulative byte size (both raw wire bytes and decoded UTF-8 bytes)
+    /// across all non-file multipart text fields in a request.
+    pub max_fields_size: usize,
 }
 
 impl Default for FormLimits {
@@ -83,13 +96,16 @@ impl Default for FormLimits {
 }
 
 impl FormLimits {
-    /// Creates the default limits: 128 parts, 32 files, and 32 headers per part.
+    /// Creates the default limits: 128 parts, 32 files, 32 headers per part,
+    /// 1 MiB per text field, and 2 MiB total text fields.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             max_parts: 128,
             max_files: 32,
             max_part_headers: DEFAULT_MAX_PART_HEADERS,
+            max_field_size: DEFAULT_MAX_FIELD_SIZE,
+            max_fields_size: DEFAULT_MAX_FIELDS_SIZE,
         }
     }
 
@@ -117,6 +133,29 @@ impl FormLimits {
     #[must_use]
     pub const fn max_part_headers(mut self, max_part_headers: usize) -> Self {
         self.max_part_headers = max_part_headers;
+        self
+    }
+
+    /// Sets the maximum byte size permitted for any single non-file multipart text
+    /// field (enforced on both raw wire bytes and decoded UTF-8 string length).
+    ///
+    /// File parts (`filename="..."`) are streamed to disk and are unaffected by this
+    /// bound. Use `usize::MAX` to remove this per-field bound.
+    #[must_use]
+    pub const fn max_field_size(mut self, max_field_size: usize) -> Self {
+        self.max_field_size = max_field_size;
+        self
+    }
+
+    /// Sets the maximum cumulative byte size permitted across all non-file multipart
+    /// text fields in a single request (enforced on both raw wire bytes and decoded
+    /// UTF-8 string length).
+    ///
+    /// File parts (`filename="..."`) are streamed to disk and are unaffected by this
+    /// bound. Use `usize::MAX` to remove this cumulative bound.
+    #[must_use]
+    pub const fn max_fields_size(mut self, max_fields_size: usize) -> Self {
+        self.max_fields_size = max_fields_size;
         self
     }
 }
@@ -238,6 +277,7 @@ impl FormData {
         });
         let mut multipart = Multipart::with_constraints(body, boundary, constraints)
             .map_err(|_| ParseError::InvalidContentType)?;
+        let mut text_fields_bytes: usize = 0;
         while let Some(mut field) = multipart.next_field().await? {
             let part_headers = field.raw_header_count();
             if part_headers > limits.max_part_headers {
@@ -272,7 +312,28 @@ impl FormData {
                     }
                     form_data.files.insert(name, file_part);
                 } else {
-                    form_data.fields.insert(name, field.text().await?);
+                    let remaining_budget = if limits.max_fields_size == usize::MAX {
+                        usize::MAX
+                    } else {
+                        limits.max_fields_size.saturating_sub(text_fields_bytes)
+                    };
+                    let field_budget = limits.max_field_size.min(remaining_budget);
+                    let collection_limit = if field_budget == usize::MAX {
+                        u64::MAX
+                    } else {
+                        u64::try_from(field_budget).unwrap_or(u64::MAX)
+                    };
+                    let text = field.with_collection_limit(collection_limit).text().await?;
+                    if limits.max_field_size != usize::MAX && text.len() > limits.max_field_size {
+                        return Err(ParseError::PayloadTooLarge);
+                    }
+                    text_fields_bytes = text_fields_bytes.saturating_add(text.len());
+                    if limits.max_fields_size != usize::MAX
+                        && text_fields_bytes > limits.max_fields_size
+                    {
+                        return Err(ParseError::PayloadTooLarge);
+                    }
+                    form_data.fields.insert(name, text);
                 }
             }
         }
@@ -1753,5 +1814,181 @@ mod tests {
         assert_eq!(std::fs::read(&path_b).unwrap(), b"keep-me");
         std::fs::remove_file(&path_b).unwrap();
         std::fs::remove_dir(path_b.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn multipart_text_field_bounds_prevent_ram_exhaustion_while_allowing_large_file_uploads()
+    {
+        use http_body_util::StreamBody;
+
+        use crate::http::body::{Frame, ReqBody};
+        use crate::test::TestClient;
+
+        assert_eq!(FormLimits::new().max_field_size, 1024 * 1024);
+        assert_eq!(FormLimits::new().max_fields_size, 2 * 1024 * 1024);
+
+        // 1. Single text field exceeding `max_field_size` returns `PayloadTooLarge` even when the
+        //    route's overall `max_size` permits much larger uploads.
+        let single_exceed_body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{}\r\n--b--\r\n",
+            "a".repeat(129)
+        );
+        let mut req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(single_exceed_body.clone())
+            .build();
+        req.set_form_limits(FormLimits::new().max_field_size(128).max_fields_size(1024));
+        assert!(matches!(
+            req.form_data_max_size(10 * 1024 * 1024).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        // Exact `max_field_size` succeeds, and `usize::MAX` removes the bound.
+        let single_exact_body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{}\r\n--b--\r\n",
+            "a".repeat(128)
+        );
+        let mut exact_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(single_exact_body)
+            .build();
+        exact_req.set_form_limits(FormLimits::new().max_field_size(128).max_fields_size(1024));
+        assert_eq!(
+            exact_req
+                .form_data_max_size(10 * 1024 * 1024)
+                .await
+                .unwrap()
+                .fields
+                .get("bio")
+                .map(String::len),
+            Some(128)
+        );
+
+        let mut unlimited_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(single_exceed_body)
+            .build();
+        unlimited_req.set_form_limits(
+            FormLimits::new()
+                .max_field_size(usize::MAX)
+                .max_fields_size(usize::MAX),
+        );
+        assert_eq!(
+            unlimited_req
+                .form_data_max_size(10 * 1024 * 1024)
+                .await
+                .unwrap()
+                .fields
+                .get("bio")
+                .map(String::len),
+            Some(129)
+        );
+
+        // 2. Cumulative text fields exceeding `max_fields_size` return `PayloadTooLarge`.
+        let cumulative_body = format!(
+            concat!(
+                "--b\r\nContent-Disposition: form-data; name=\"f1\"\r\n\r\n{}\r\n",
+                "--b\r\nContent-Disposition: form-data; name=\"f2\"\r\n\r\n{}\r\n",
+                "--b\r\nContent-Disposition: form-data; name=\"f3\"\r\n\r\n{}\r\n",
+                "--b--\r\n",
+            ),
+            "x".repeat(100),
+            "y".repeat(100),
+            "z".repeat(57),
+        );
+        let mut cum_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(cumulative_body)
+            .build();
+        cum_req.set_form_limits(FormLimits::new().max_field_size(128).max_fields_size(256));
+        assert!(matches!(
+            cum_req.form_data_max_size(10 * 1024 * 1024).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        // 3. Invalid UTF-8 `0xFF` bytes (each expanding 3x to 3-byte U+FFFD) cannot exceed either
+        //    `max_field_size` or `max_fields_size` after lossy UTF-8 decoding.
+        let mut single_utf8_expansion =
+            b"--b\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n".to_vec();
+        // 50 raw `0xFF` bytes <= 100 wire limit, but 150 decoded UTF-8 bytes > 100 limit.
+        single_utf8_expansion.extend(std::iter::repeat_n(0xFFu8, 50));
+        single_utf8_expansion.extend_from_slice(b"\r\n--b--\r\n");
+
+        let mut utf8_field_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(single_utf8_expansion)
+            .build();
+        utf8_field_req.set_form_limits(FormLimits::new().max_field_size(100).max_fields_size(500));
+        assert!(matches!(
+            utf8_field_req.form_data_max_size(10 * 1024 * 1024).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        let mut cumulative_utf8_expansion = Vec::new();
+        for idx in 0..3 {
+            cumulative_utf8_expansion.extend_from_slice(
+                format!("--b\r\nContent-Disposition: form-data; name=\"u{idx}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            // Each field: 30 raw bytes -> 90 decoded bytes (<= 100 per-field cap),
+            // 3 fields combined: 90 raw bytes (<= 200), but 270 decoded bytes (> 200 cap).
+            cumulative_utf8_expansion.extend(std::iter::repeat_n(0xFFu8, 30));
+            cumulative_utf8_expansion.extend_from_slice(b"\r\n");
+        }
+        cumulative_utf8_expansion.extend_from_slice(b"--b--\r\n");
+
+        let mut utf8_total_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(cumulative_utf8_expansion)
+            .build();
+        utf8_total_req.set_form_limits(FormLimits::new().max_field_size(100).max_fields_size(200));
+        assert!(matches!(
+            utf8_total_req.form_data_max_size(10 * 1024 * 1024).await,
+            Err(ParseError::PayloadTooLarge)
+        ));
+
+        // 4. Large disk-streamed file upload (> `max_fields_size` = 2 MiB) succeeds with default
+        //    `FormLimits` alongside ordinary text fields.
+        let file_chunk = Bytes::from(vec![b'F'; 1024 * 1024]);
+        let frames = [
+            Bytes::from_static(
+                b"--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nquarterly-report\r\n",
+            ),
+            Bytes::from_static(
+                b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"report.bin\"\r\n\r\n",
+            ),
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(file_chunk, 3))
+        .chain([
+            Bytes::from_static(
+                b"\r\n--b\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nfinance\r\n--b--\r\n",
+            ),
+        ])
+        .map(|bytes| Ok::<_, crate::BoxedError>(Frame::data(bytes)));
+
+        let body = ReqBody::Boxed {
+            inner: Box::pin(StreamBody::new(futures_util::stream::iter(frames))),
+            fuse_config: None,
+        };
+        let mut large_file_req = TestClient::post("http://localhost/")
+            .add_header("content-type", "multipart/form-data; boundary=b", true)
+            .body(body)
+            .build();
+        let form = large_file_req
+            .form_data_max_size(5 * 1024 * 1024)
+            .await
+            .expect(
+                "default FormLimits must allow disk-streamed files larger than max_fields_size",
+            );
+        assert_eq!(
+            form.fields.get("title").map(String::as_str),
+            Some("quarterly-report")
+        );
+        assert_eq!(form.fields.get("tag").map(String::as_str), Some("finance"));
+        assert_eq!(
+            form.files.get("upload").map(FilePart::size),
+            Some(3 * 1024 * 1024)
+        );
     }
 }
