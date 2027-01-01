@@ -70,15 +70,24 @@ where
     /// byte-level [`Self::weigher`].
     ///
     /// Each entry is weighed by its [`CachedBody::byte_len`](crate::CachedBody::byte_len)
-    /// plus its stored header names and values (with a minimum weight of `1` so
-    /// empty responses still consume capacity).
+    /// plus both its stored response headers and [`CachedEntry::outer_header_context`]
+    /// header names and values (with a minimum weight of `1` so empty responses
+    /// still consume capacity).
     #[must_use]
     pub fn max_byte_capacity(self, max_bytes: u64) -> Self {
-        self.weigher(|_key, entry| {
-            let header_bytes = entry.headers.iter().fold(0usize, |acc, (name, val)| {
+        fn header_map_bytes(headers: &salvo_core::http::HeaderMap) -> usize {
+            headers.iter().fold(0usize, |acc, (name, val)| {
                 acc.saturating_add(name.as_str().len())
                     .saturating_add(val.as_bytes().len())
-            });
+            })
+        }
+
+        self.weigher(|_key, entry| {
+            let header_bytes = header_map_bytes(&entry.headers).saturating_add(
+                entry
+                    .outer_header_context()
+                    .map_or(0, header_map_bytes),
+            );
             let total = entry.body.byte_len().saturating_add(header_bytes).max(1);
             u32::try_from(total).unwrap_or(u32::MAX)
         })
@@ -372,5 +381,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(evicted.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_max_byte_capacity_weighs_outer_headers_set_by_pre_cache_middleware() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use salvo_core::prelude::*;
+        use salvo_core::test::TestClient;
+
+        use crate::{Cache, RequestIssuer};
+
+        #[handler]
+        async fn large_outer_header(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-outer-context", "O".repeat(256).parse().unwrap());
+        }
+
+        #[handler]
+        async fn tiny_inner_body() -> &'static str {
+            "1"
+        }
+
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_clone = evicted.clone();
+        // Body is only 1 byte, so two entries would easily fit inside 320 bytes unless
+        // `outer_headers` (~271 bytes each) are included in `max_byte_capacity`.
+        let store = MokaStore::<String>::builder()
+            .max_byte_capacity(320)
+            .eviction_listener(move |_, _, _| {
+                evicted_clone.store(true, Ordering::SeqCst);
+            })
+            .build();
+        let service = Service::new(
+            Router::new()
+                .hoop(large_outer_header)
+                .hoop(Cache::new(store, RequestIssuer::new()))
+                .push(Router::with_path("a").get(tiny_inner_body))
+                .push(Router::with_path("b").get(tiny_inner_body)),
+        );
+
+        let _ = TestClient::get("http://localhost/a").send(&service).await;
+        let _ = TestClient::get("http://localhost/b").send(&service).await;
+
+        for _ in 0..10 {
+            let _ = TestClient::get("http://localhost/a").send(&service).await;
+            if evicted.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            evicted.load(Ordering::SeqCst),
+            "outer_headers must be counted toward max_byte_capacity"
+        );
     }
 }

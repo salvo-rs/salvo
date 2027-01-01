@@ -108,7 +108,7 @@
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter, Write};
@@ -185,6 +185,7 @@ pub struct RequestIssuer {
     use_scheme: bool,
     use_authority: bool,
     use_path: bool,
+    normalize_path: bool,
     use_query: bool,
     use_method: bool,
 }
@@ -201,6 +202,7 @@ impl RequestIssuer {
             use_scheme: true,
             use_authority: true,
             use_path: true,
+            normalize_path: false,
             use_query: true,
             use_method: true,
         }
@@ -228,6 +230,21 @@ impl RequestIssuer {
         self.use_path = value;
         self
     }
+    /// Whether to canonicalize the URI path into a collision-free decoded segment sequence
+    /// when generating the cache key.
+    ///
+    /// Defaults to `false` (keying on the raw `req.uri().path()`).
+    ///
+    /// When enabled (`true`), redundant slashes (`//`), `.` / `..` dot-segments, and
+    /// percent-encoded characters are canonicalized into length-prefixed decoded segments
+    /// while preserving encoded segment boundaries (so `/items/%2F` and `/items/%252F`
+    /// never collide) and trailing-slash distinctions (`/dir` vs `/dir/`), and declining
+    /// caching (`None`) on paths containing `\`, NUL bytes, or invalid UTF-8 percent-escapes.
+    #[must_use]
+    pub fn normalize_path(mut self, value: bool) -> Self {
+        self.normalize_path = value;
+        self
+    }
     /// Whether to use the request's URI query when generating the key.
     #[must_use]
     pub fn use_query(mut self, value: bool) -> Self {
@@ -245,12 +262,13 @@ impl RequestIssuer {
 impl CacheIssuer for RequestIssuer {
     type Key = String;
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
-        let mut key = String::with_capacity(req.uri().path().len() + 16);
         // Prefix every component with its byte length. Neither methods nor URI
         // components are safe to concatenate with an unescaped delimiter.
-        let mut component = |value: &str| {
+        fn push_component(key: &mut String, value: &str) {
             let _ = write!(key, "{}:{value}", value.len());
-        };
+        }
+
+        let mut key = String::with_capacity(req.uri().path().len() + 16);
         if self.use_scheme {
             let scheme = if req.has_explicit_scheme() {
                 // An absolute-form target may name another scheme than the
@@ -267,7 +285,7 @@ impl CacheIssuer for RequestIssuer {
             } else {
                 req.uri().scheme_str().unwrap_or(req.scheme().as_str())
             };
-            component(scheme);
+            push_component(&mut key, scheme);
         }
         if self.use_authority {
             let authority = if let Some(authority) = req.uri().authority() {
@@ -297,22 +315,82 @@ impl CacheIssuer for RequestIssuer {
                 host.parse::<salvo_core::http::uri::Authority>().ok()?
             };
             let normalized_authority = authority.as_str().to_ascii_lowercase();
-            component(&normalized_authority);
+            push_component(&mut key, &normalized_authority);
         }
         if self.use_path {
-            let normalized_path = req.normalized_path()?;
-            component(normalized_path.as_ref());
+            if self.normalize_path {
+                let raw_path = req.uri().path();
+                if raw_path.contains('\\') || raw_path.contains('\0') {
+                    return None;
+                }
+                let mut segments: Vec<Cow<'_, str>> = Vec::new();
+                for raw_seg in raw_path.split('/') {
+                    if raw_seg.is_empty() {
+                        continue;
+                    }
+                    let decoded = percent_decode_path_segment(raw_seg)?;
+                    match decoded.as_ref() {
+                        "." => {}
+                        ".." => {
+                            let _ = segments.pop();
+                        }
+                        _ => segments.push(decoded),
+                    }
+                }
+                let has_trailing_slash = !segments.is_empty()
+                    && (raw_path.ends_with('/')
+                        || raw_path.ends_with("/.")
+                        || raw_path.ends_with("/.."));
+                push_component(&mut key, if has_trailing_slash { "/" } else { "" });
+                let _ = write!(key, "{}:", segments.len());
+                for seg in &segments {
+                    push_component(&mut key, seg);
+                }
+            } else {
+                push_component(&mut key, req.uri().path());
+            }
         }
         if self.use_query
             && let Some(query) = req.uri().query()
         {
-            component(query);
+            push_component(&mut key, query);
         }
         if self.use_method {
-            component(req.method().as_str());
+            push_component(&mut key, req.method().as_str());
         }
         Some(key)
     }
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.contains('%') {
+        return (!raw.contains('\0')).then_some(Cow::Borrowed(raw));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            idx += 3;
+        } else {
+            if bytes[idx] == 0 {
+                return None;
+            }
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// Store cache.
@@ -2909,40 +2987,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_issuer_canonicalizes_equivalent_paths_and_declines_invalid_paths() {
-        let issuer = RequestIssuer::new();
+    async fn request_issuer_default_preserves_raw_paths_and_normalize_path_is_collision_free() {
+        #[handler]
+        async fn item_echo(req: &mut Request, res: &mut Response) {
+            let id = req.param::<String>("id").unwrap_or_default();
+            res.render(format!("id={id}"));
+        }
+
+        #[handler]
+        async fn dir_handler(req: &mut Request, res: &mut Response) {
+            if req.uri().path().ends_with('/') {
+                res.render("dir-index");
+            } else {
+                res.status_code(StatusCode::MOVED_PERMANENTLY);
+                res.headers_mut()
+                    .insert("location", "/dir/".parse().unwrap());
+            }
+        }
+
+        // 1. Default `RequestIssuer::new()` preserves raw `req.uri().path()`, keeping
+        // `/items/%2F` vs `/items/%252F` and `/dir` vs `/dir/` completely distinct.
+        let default_issuer = RequestIssuer::new();
+        assert!(!default_issuer.normalize_path);
         let depot = Depot::new();
 
-        let mut canonical_req = TestClient::get("http://localhost/page").build();
-        let canonical_key = issuer
-            .issue(&mut canonical_req, &depot)
+        let mut slash_param = TestClient::get("http://localhost/items/%2F").build();
+        let mut pct_param = TestClient::get("http://localhost/items/%252F").build();
+        assert_ne!(
+            default_issuer.issue(&mut slash_param, &depot).await,
+            default_issuer.issue(&mut pct_param, &depot).await
+        );
+
+        let mut no_slash_dir = TestClient::get("http://localhost/dir").build();
+        let mut slash_dir = TestClient::get("http://localhost/dir/").build();
+        assert_ne!(
+            default_issuer.issue(&mut no_slash_dir, &depot).await,
+            default_issuer.issue(&mut slash_dir, &depot).await
+        );
+
+        // End-to-end Router + Cache verification for both default and `.normalize_path(true)`.
+        for normalize in [false, true] {
+            let cache = Cache::new(
+                RecordingStore::default(),
+                RequestIssuer::new().normalize_path(normalize),
+            );
+            let router = Router::new()
+                .hoop(cache)
+                .push(Router::with_path("items/{id}").get(item_echo))
+                .push(Router::with_path("dir").get(dir_handler));
+            let service = Service::new(router);
+
+            let mut r1 = TestClient::get("http://localhost/items/%2F")
+                .send(&service)
+                .await;
+            assert_eq!(r1.take_string().await.unwrap(), "id=/");
+
+            let mut r2 = TestClient::get("http://localhost/items/%252F")
+                .send(&service)
+                .await;
+            assert_eq!(
+                r2.take_string().await.unwrap(),
+                "id=%2F",
+                "normalize={normalize}"
+            );
+
+            let r_dir = TestClient::get("http://localhost/dir").send(&service).await;
+            assert_eq!(r_dir.status_code, Some(StatusCode::MOVED_PERMANENTLY));
+
+            let mut r_dir_slash = TestClient::get("http://localhost/dir/")
+                .send(&service)
+                .await;
+            assert_eq!(r_dir_slash.status_code, Some(StatusCode::OK));
+            assert_eq!(r_dir_slash.take_string().await.unwrap(), "dir-index");
+        }
+
+        // 2. Opt-in `RequestIssuer::new().normalize_path(true)` folds equivalent segment
+        // representations without colliding `%2F` vs `%252F` or `/dir` vs `/dir/`.
+        let norm_issuer = RequestIssuer::new().normalize_path(true);
+        assert!(norm_issuer.normalize_path);
+
+        let mut base_item = TestClient::get("http://localhost/items/%2F").build();
+        let base_item_key = norm_issuer
+            .issue(&mut base_item, &depot)
             .await
-            .expect("canonical path key");
+            .expect("normalized item key");
 
         for equivalent in [
-            "http://localhost/page/",
-            "http://localhost//page",
-            "http://localhost/a/../page",
-            "http://localhost/%70age",
-            "http://localhost/./page//",
+            "http://localhost/a/../items/%2F",
+            "http://localhost//items//%2F",
+            "http://localhost/%69tems/%2f",
+            "http://localhost/./items/%2F",
         ] {
             let mut req = TestClient::get(equivalent).build();
             assert_eq!(
-                issuer.issue(&mut req, &depot).await.as_deref(),
-                Some(canonical_key.as_str()),
+                norm_issuer.issue(&mut req, &depot).await.as_deref(),
+                Some(base_item_key.as_str()),
                 "equivalent={equivalent}"
             );
         }
+
+        let mut double_encoded = TestClient::get("http://localhost/items/%252F").build();
+        assert_ne!(
+            norm_issuer
+                .issue(&mut double_encoded, &depot)
+                .await
+                .as_deref(),
+            Some(base_item_key.as_str())
+        );
+
+        let mut root_a = TestClient::get("http://localhost/").build();
+        let mut root_b = TestClient::get("http://localhost///").build();
+        assert_eq!(
+            norm_issuer.issue(&mut root_a, &depot).await,
+            norm_issuer.issue(&mut root_b, &depot).await
+        );
+
+        let mut dir_no_slash = TestClient::get("http://localhost/dir").build();
+        let mut dir_with_slash = TestClient::get("http://localhost/dir/").build();
+        assert_ne!(
+            norm_issuer.issue(&mut dir_no_slash, &depot).await,
+            norm_issuer.issue(&mut dir_with_slash, &depot).await
+        );
 
         for invalid in ["/%00/page", "/%ff/page"] {
             let mut req = Request::new();
             *req.uri_mut() = invalid.parse().unwrap();
             req.add_header("host", "localhost", true).unwrap();
             assert!(
-                issuer.issue(&mut req, &depot).await.is_none(),
+                norm_issuer.issue(&mut req, &depot).await.is_none(),
                 "invalid path {invalid} must never be cached"
             );
         }
+        // Raw backslash in path (constructed via PathAndQuery / URI if parsed or checked directly):
+        assert!(percent_decode_path_segment("%00").is_none());
+        assert!(percent_decode_path_segment("%ff").is_none());
     }
 
     #[tokio::test]
