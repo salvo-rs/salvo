@@ -218,6 +218,10 @@ pub struct StaticDir {
     pub disposition_type: Option<String>,
     /// Whether to send `X-Content-Type-Options: nosniff`
     pub use_content_type_options: bool,
+    /// Harden file delivery for untrusted/user-uploaded content by forcing
+    /// `Content-Disposition: attachment`, `Content-Security-Policy: sandbox`,
+    /// `X-Content-Type-Options: nosniff`, and disabling directory default index files.
+    pub untrusted_files: bool,
 }
 impl Debug for StaticDir {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -237,6 +241,7 @@ impl Debug for StaticDir {
             .field("fallback", &self.fallback)
             .field("disposition_type", &self.disposition_type)
             .field("use_content_type_options", &self.use_content_type_options)
+            .field("untrusted_files", &self.untrusted_files)
             .finish()
     }
 }
@@ -267,6 +272,7 @@ impl StaticDir {
             fallback: None,
             disposition_type: None,
             use_content_type_options: true,
+            untrusted_files: false,
         }
     }
 
@@ -295,6 +301,20 @@ impl StaticDir {
     #[must_use]
     pub fn use_content_type_options(mut self, value: bool) -> Self {
         self.use_content_type_options = value;
+        self
+    }
+
+    /// Harden delivery for directories that may contain untrusted or user-uploaded files.
+    ///
+    /// When enabled (`true`):
+    /// - Every served file carries `Content-Disposition: attachment` (never `inline`),
+    ///   `Content-Security-Policy: sandbox`, and `X-Content-Type-Options: nosniff`, preventing
+    ///   uploaded `.html` / `.svg` files from executing scripts in the application's origin.
+    /// - Directory [`defaults`](Self::defaults) (such as `index.html`) are not auto-resolved.
+    #[inline]
+    #[must_use]
+    pub fn untrusted_files(mut self, enabled: bool) -> Self {
+        self.untrusted_files = enabled;
         self
     }
 
@@ -861,31 +881,33 @@ impl Handler for StaticDir {
                             return;
                         }
 
-                        for default_file in &self.defaults {
-                            let default_path = path.logical_path.join(default_file);
-                            let Ok(candidate) = self
-                                .resolve_in_canonical_dir(
-                                    &path.configured_root,
-                                    &path.canonical_root,
-                                    &path.path,
-                                    default_path,
-                                    Path::new(default_file),
-                                )
-                                .await
-                            else {
-                                res.render(StatusError::not_found());
-                                return;
-                            };
-                            let Some(mut default_path) = candidate else {
-                                continue;
-                            };
-                            if default_path.metadata.is_file() {
-                                if !self.authorize_path(req, depot, &mut default_path).await {
+                        if !self.untrusted_files {
+                            for default_file in &self.defaults {
+                                let default_path = path.logical_path.join(default_file);
+                                let Ok(candidate) = self
+                                    .resolve_in_canonical_dir(
+                                        &path.configured_root,
+                                        &path.canonical_root,
+                                        &path.path,
+                                        default_path,
+                                        Path::new(default_file),
+                                    )
+                                    .await
+                                else {
                                     res.render(StatusError::not_found());
                                     return;
+                                };
+                                let Some(mut default_path) = candidate else {
+                                    continue;
+                                };
+                                if default_path.metadata.is_file() {
+                                    if !self.authorize_path(req, depot, &mut default_path).await {
+                                        res.render(StatusError::not_found());
+                                        return;
+                                    }
+                                    abs_path = Some(default_path);
+                                    break;
                                 }
-                                abs_path = Some(default_path);
-                                break;
                             }
                         }
 
@@ -1134,16 +1156,28 @@ impl Handler for StaticDir {
                 if let Some(requested_name) = requested_name {
                     builder = builder.disposition_name(requested_name);
                 }
-                if let Some(disposition_type) = &self.disposition_type {
-                    builder = builder.disposition_type(disposition_type.clone());
+                if self.untrusted_files {
+                    builder = builder
+                        .disposition_type("attachment")
+                        .use_content_type_options(true);
+                } else {
+                    if let Some(disposition_type) = &self.disposition_type {
+                        builder = builder.disposition_type(disposition_type.clone());
+                    }
+                    builder = builder.use_content_type_options(self.use_content_type_options);
                 }
-                builder = builder.use_content_type_options(self.use_content_type_options);
                 (builder, varies_on_accept_encoding)
             };
             if let Ok(named_file) = builder.build().await {
                 named_file
                     .send_with_method(req.method(), req.headers(), res)
                     .await;
+                if self.untrusted_files {
+                    res.headers_mut().insert(
+                        http::header::CONTENT_SECURITY_POLICY,
+                        HeaderValue::from_static("sandbox"),
+                    );
+                }
                 if varies_on_accept_encoding {
                     append_vary_header(res.headers_mut(), "accept-encoding");
                 }
@@ -1780,5 +1814,56 @@ mod tests {
         assert!(!is_safe_relative_path("../secret.html"));
         assert!(!is_safe_relative_path("spa/../../secret.html"));
         assert!(!is_safe_relative_path("/var/www/index.html"));
+    }
+
+    #[tokio::test]
+    async fn untrusted_files_mode_forces_attachment_sandbox_csp_and_skips_index_defaults() {
+        use salvo_core::Service;
+        use salvo_core::routing::Router;
+        use salvo_core::test::TestClient;
+
+        use super::{StaticDir, StatusCode, http};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<script>alert(1)</script>").unwrap();
+
+        let static_dir = StaticDir::new(dir.path().to_path_buf())
+            .defaults("index.html")
+            .disposition_type("inline")
+            .use_content_type_options(false)
+            .untrusted_files(true);
+        let service = Service::new(Router::with_path("uploads/{**}").get(static_dir));
+
+        // Direct HTML file download is forced to `attachment` + `CSP: sandbox` + `nosniff`.
+        let file_res = TestClient::get("http://localhost/uploads/index.html")
+            .send(&service)
+            .await;
+        assert_eq!(file_res.status_code, Some(StatusCode::OK));
+        let cd = file_res
+            .headers()
+            .get(http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(cd.starts_with("attachment"), "cd={cd}");
+        assert_eq!(
+            file_res
+                .headers()
+                .get(http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            file_res
+                .headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Directory request does not auto-serve `defaults("index.html")`.
+        let dir_res = TestClient::get("http://localhost/uploads/")
+            .send(&service)
+            .await;
+        assert_eq!(dir_res.status_code, Some(StatusCode::NOT_FOUND));
     }
 }
