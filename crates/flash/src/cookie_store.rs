@@ -72,9 +72,20 @@ impl Default for CookieStore {
 }
 
 impl CookieStore {
-    /// Create a new `CookieStore`.
+    /// Create a new `CookieStore` with a randomly generated per-process signing key.
+    ///
+    /// For multi-instance / rolling-deploy production services, prefer [`Self::with_key`]
+    /// or [`Self::host_prefixed`] with a stable shared [`Key`] so flash cookies remain
+    /// verifiable across restarts and replicas.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_key(Key::generate())
+    }
+
+    /// Creates a `CookieStore` using an explicit signing [`Key`] shared across application
+    /// restarts and replicas.
+    #[must_use]
+    pub fn with_key(key: Key) -> Self {
         Self {
             max_age: Duration::seconds(60),
             same_site: SameSite::Lax,
@@ -82,8 +93,22 @@ impl CookieStore {
             http_only: true,
             path: "/".into(),
             name: "salvo.flash".into(),
-            key: Key::generate(),
+            key,
         }
+    }
+
+    /// Creates a hardened host-prefixed `CookieStore` (`__Host-salvo.flash`, `Path=/`,
+    /// `SecureCookiePolicy::Always`, `HttpOnly`, `SameSite=Lax`) using an explicit [`Key`].
+    ///
+    /// Recommended for HTTPS deployments (including behind TLS-terminating reverse proxies
+    /// that forward plain HTTP to Salvo): always emits the `Secure` attribute and prevents
+    /// sibling subdomains from tossing forged flash cookies.
+    #[must_use]
+    pub fn host_prefixed(key: Key) -> Self {
+        Self::with_key(key)
+            .name("__Host-salvo.flash")
+            .path("/")
+            .secure_cookie_policy(SecureCookiePolicy::Always)
     }
 
     /// Sets cookie name. `__Host-` forces the root path. Both `__Host-`
@@ -806,5 +831,58 @@ mod tests {
         assert!(set_cookies[0].starts_with("salvo.flash=;"));
         assert!(set_cookies[0].contains("Max-Age=0"));
         assert!(set_cookies[0].len() <= MAX_FLASH_COOKIE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn host_prefixed_and_with_key_share_verification_across_instances_and_force_secure() {
+        use salvo_core::http::header::SET_COOKIE;
+        use salvo_core::prelude::*;
+        use salvo_core::test::{ResponseExt, TestClient};
+
+        use crate::FlashDepotExt;
+
+        #[handler]
+        async fn set_msg(depot: &mut Depot) {
+            depot.outgoing_flash_mut().info("saved");
+        }
+        #[handler]
+        async fn read_msg(depot: &mut Depot, res: &mut Response) {
+            let msg = depot
+                .incoming_flash()
+                .and_then(|f| f.first())
+                .map(|m| m.value.clone())
+                .unwrap_or_default();
+            res.render(msg);
+        }
+
+        let shared_key = Key::generate();
+        let writer_service = Service::new(
+            Router::new()
+                .hoop(CookieStore::host_prefixed(shared_key.clone()).into_handler())
+                .get(set_msg),
+        );
+        let reader_service = Service::new(
+            Router::new()
+                .hoop(CookieStore::host_prefixed(shared_key).into_handler())
+                .get(read_msg),
+        );
+
+        // Even over plain internal `http://` behind a TLS-offloading proxy, `host_prefixed`
+        // emits `__Host-salvo.flash`, `Path=/`, and `Secure`.
+        let set_res = TestClient::get("http://internal-upstream.local/")
+            .send(&writer_service)
+            .await;
+        let raw_set_cookie = set_res.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(raw_set_cookie.starts_with("__Host-salvo.flash="));
+        assert!(raw_set_cookie.contains("Secure"));
+        assert!(raw_set_cookie.contains("HttpOnly"));
+        assert!(raw_set_cookie.contains("Path=/"));
+
+        let cookie_pair = raw_set_cookie.split(';').next().unwrap();
+        let mut get_res = TestClient::get("https://app.example.com/")
+            .add_header(salvo_core::http::header::COOKIE, cookie_pair, true)
+            .send(&reader_service)
+            .await;
+        assert_eq!(get_res.take_string().await.unwrap(), "saved");
     }
 }
