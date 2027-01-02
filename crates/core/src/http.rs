@@ -76,7 +76,7 @@ pub use headers;
 pub use http::method::Method;
 pub use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, method, uri};
 pub use range::HttpRange;
-pub use request::Request;
+pub use request::{DEFAULT_MAX_QUERY_FIELDS, MaxQueryFields, Request};
 pub use secure_cookie::SecureCookiePolicy;
 pub mod body;
 pub use body::{Body, BufferedBody, ReqBody, ResBody};

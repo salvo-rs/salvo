@@ -44,6 +44,8 @@ pub struct Service {
     reject_dot_segments: bool,
     reject_encoded_backslashes: bool,
     enforce_sni_host_match: bool,
+    require_tls_sni: bool,
+    max_query_fields: usize,
     compiled_state: OnceLock<Arc<HyperHandlerState>>,
 }
 
@@ -60,6 +62,8 @@ impl Debug for Service {
                 &self.reject_encoded_backslashes,
             )
             .field("enforce_sni_host_match", &self.enforce_sni_host_match)
+            .field("require_tls_sni", &self.require_tls_sni)
+            .field("max_query_fields", &self.max_query_fields)
             .finish()
     }
 }
@@ -83,6 +87,8 @@ impl Service {
             reject_dot_segments: true,
             reject_encoded_backslashes: true,
             enforce_sni_host_match: true,
+            require_tls_sni: false,
+            max_query_fields: crate::http::request::DEFAULT_MAX_QUERY_FIELDS,
             compiled_state: OnceLock::new(),
         }
     }
@@ -246,6 +252,38 @@ impl Service {
         self
     }
 
+    /// Rejects TLS requests targeting a DNS hostname with `421 Misdirected Request` when the
+    /// client omitted the TLS SNI `server_name` extension on an SNI-capable listener (for
+    /// example when hitting a fallback certificate on a multi-tenant listener).
+    ///
+    /// RFC 6066 §3 IP-literal authorities (`127.0.0.1`, `[::1]`) and `native-tls` listeners
+    /// (which do not expose negotiated SNI) remain permitted. Disabled (`false`) by default
+    /// so single-certificate TLS listeners accept SNI-less clients unless opted in.
+    #[inline]
+    #[must_use]
+    pub fn require_tls_sni(mut self, require: bool) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.require_tls_sni = require;
+        self
+    }
+
+    /// Sets the maximum number of query key-value pairs accepted per request at service
+    /// ingress (defaults to [`DEFAULT_MAX_QUERY_FIELDS`](crate::http::DEFAULT_MAX_QUERY_FIELDS),
+    /// `2_048`).
+    ///
+    /// Requests whose query string contains more than `max_query_fields` pairs are rejected
+    /// upfront with `400 Bad Request` instead of truncating trailing parameters, ensuring
+    /// middleware, handlers, and downstream proxies never observe divergent views of the
+    /// query string. Pass `usize::MAX` to disable this service-wide limit (individual routes
+    /// can still enforce tighter bounds via [`MaxQueryFields`](crate::http::MaxQueryFields)).
+    #[inline]
+    #[must_use]
+    pub fn max_query_fields(mut self, max_query_fields: usize) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.max_query_fields = max_query_fields;
+        self
+    }
+
     /// Enables strict ingress validation across path normalization and TLS SNI alignment
     /// (already active by default on [`Self::new`]):
     ///
@@ -277,6 +315,7 @@ impl Service {
         self.reject_dot_segments(false)
             .reject_encoded_backslashes(false)
             .enforce_sni_host_match(false)
+            .require_tls_sni(false)
     }
 
     /// Initialize the cached routing plan if necessary and report its coverage.
@@ -299,6 +338,8 @@ impl Service {
                     reject_dot_segments: self.reject_dot_segments,
                     reject_encoded_backslashes: self.reject_encoded_backslashes,
                     enforce_sni_host_match: self.enforce_sni_host_match,
+                    require_tls_sni: self.require_tls_sni,
+                    max_query_fields: self.max_query_fields,
                 })
             })
             .clone()
@@ -364,12 +405,15 @@ pub(crate) struct HyperHandlerState {
     pub(crate) reject_dot_segments: bool,
     pub(crate) reject_encoded_backslashes: bool,
     pub(crate) enforce_sni_host_match: bool,
+    pub(crate) require_tls_sni: bool,
+    pub(crate) max_query_fields: usize,
 }
 
 enum RouteMiss {
     InvalidAuthority,
     MisdirectedRequest,
     InvalidPath,
+    TooManyQueryFields,
     NotFound,
     MethodNotAllowed(Vec<Method>),
 }
@@ -408,17 +452,10 @@ fn has_invalid_authority(req: &Request) -> bool {
     false
 }
 
-fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl) -> bool {
+fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl, require_tls_sni: bool) -> bool {
     let Some(tls_info) = req.tls_info().or_else(|| conn.tls_info()) else {
         return false;
     };
-    let Some(sni) = tls_info.server_name() else {
-        return false;
-    };
-    let sni_host = sni.trim_end_matches('.');
-    if sni_host.is_empty() || req.has_ambiguous_authority() {
-        return true;
-    }
 
     let uri_host = req.raw_uri().authority().map(|auth| {
         auth.host()
@@ -445,6 +482,33 @@ fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl) -> bool {
         None => None,
     };
 
+    let Some(sni) = tls_info.server_name() else {
+        if !require_tls_sni || !tls_info.sni_supported {
+            return false;
+        }
+        // RFC 6066 §3 forbids sending DNS `HostName` SNI for IPv4/IPv6 literals, so an
+        // SNI-less handshake is valid only when the request targets an unambiguous IP
+        // literal authority rather than a DNS virtual host.
+        if req.has_ambiguous_authority() || (uri_host.is_none() && header_host.is_none()) {
+            return true;
+        }
+        if let Some(uh) = uri_host
+            && uh.parse::<std::net::IpAddr>().is_err()
+        {
+            return true;
+        }
+        if let Some(ref hh) = header_host
+            && hh.parse::<std::net::IpAddr>().is_err()
+        {
+            return true;
+        }
+        return false;
+    };
+    let sni_host = sni.trim_end_matches('.');
+    if sni_host.is_empty() || req.has_ambiguous_authority() {
+        return true;
+    }
+
     if uri_host.is_none() && header_host.is_none() {
         return true;
     }
@@ -466,8 +530,14 @@ impl HyperHandlerState {
         if has_invalid_authority(req) {
             return Err(RouteMiss::InvalidAuthority);
         }
-        if self.enforce_sni_host_match && has_sni_host_mismatch(req, conn) {
+        if (self.enforce_sni_host_match || self.require_tls_sni)
+            && has_sni_host_mismatch(req, conn, self.require_tls_sni)
+        {
             return Err(RouteMiss::MisdirectedRequest);
+        }
+        if crate::http::request::query_fields_exceed(req.raw_uri().query(), req.max_query_fields())
+        {
+            return Err(RouteMiss::TooManyQueryFields);
         }
         let (result, mut params) = match &self.compiled_router {
             RoutingPlan::Full(compiled) => {
@@ -660,6 +730,9 @@ impl HyperHandler {
         let conn_ctrl = self.conn_ctrl.clone();
         req.local_addr = self.local_addr.clone();
         req.remote_addr = self.remote_addr.clone();
+        if req.max_query_fields.is_none() {
+            req.max_query_fields = Some(state.max_query_fields);
+        }
         // Expose the connection control inline on the request so protocol-upgrade handlers
         // (e.g. WebSocket) and `Request::tls_info` can inspect it without allocating an
         // `http::Extensions` map on every request.
@@ -698,6 +771,9 @@ impl HyperHandler {
                             "request host does not match TLS SNI",
                         ),
                         RouteMiss::InvalidPath => (StatusCode::BAD_REQUEST, "invalid request path"),
+                        RouteMiss::TooManyQueryFields => {
+                            (StatusCode::BAD_REQUEST, "too many query parameters")
+                        }
                         RouteMiss::NotFound => (StatusCode::NOT_FOUND, ""),
                         RouteMiss::MethodNotAllowed(methods) => {
                             allowed = methods;
@@ -2280,14 +2356,16 @@ mod tests {
             res.render(format!("sni={sni}"));
         }
 
-        let service =
-            Service::new(Router::with_path("api").get(tenant_handler)).enforce_sni_host_match(true);
+        let service = Service::new(Router::with_path("api").get(tenant_handler))
+            .enforce_sni_host_match(true)
+            .require_tls_sni(true);
 
         let tls_conn = ConnCtrl::new();
         tls_conn.set_tls_info(crate::conn::TlsInfo {
             peer_certificates: Vec::new(),
             server_name: Some("tenant-a.example.com".into()),
             alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
         });
 
         let handler = service.hyper_handler(
@@ -2346,6 +2424,45 @@ mod tests {
             .unwrap();
         let res = handler.call(missing_host).await.unwrap();
         assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // Omitting SNI on an SNI-capable TLS listener must reject DNS virtual-host
+        // requests with 421 while allowing RFC 6066 IP-literal authorities.
+        let no_sni_conn = ConnCtrl::new();
+        no_sni_conn.set_tls_info(crate::conn::TlsInfo {
+            peer_certificates: Vec::new(),
+            server_name: None,
+            alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
+        });
+        let no_sni_handler = service.hyper_handler(
+            SocketAddr::Unknown,
+            SocketAddr::Unknown,
+            Scheme::HTTPS,
+            None,
+            no_sni_conn,
+            None,
+        );
+        let no_sni_dns = hyper::Request::builder()
+            .uri("/api")
+            .header(http::header::HOST, "tenant-a.example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        assert_eq!(
+            no_sni_handler.call(no_sni_dns).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        for ip_host in ["127.0.0.1:8443", "[::1]:8443"] {
+            let no_sni_ip = hyper::Request::builder()
+                .uri("/api")
+                .header(http::header::HOST, ip_host)
+                .body(ReqBody::None)
+                .unwrap();
+            assert_eq!(
+                no_sni_handler.call(no_sni_ip).await.unwrap().status(),
+                StatusCode::OK,
+                "ip_host={ip_host}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2426,6 +2543,7 @@ mod tests {
                 peer_certificates: Vec::new(),
                 server_name: Some("a.example.com".into()),
                 alpn_protocol: Some(b"h2".to_vec()),
+                sni_supported: true,
             });
             let mut sni_mismatch = Request::new();
             *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
@@ -2458,6 +2576,7 @@ mod tests {
             peer_certificates: Vec::new(),
             server_name: Some("a.example.com".into()),
             alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
         });
         let mut sni_mismatch = Request::new();
         *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
@@ -2466,5 +2585,230 @@ mod tests {
             permissive.handle(sni_mismatch).await.status_code,
             Some(StatusCode::OK)
         );
+    }
+
+    #[tokio::test]
+    async fn query_field_limits_reject_excess_and_honor_service_and_route_overrides() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use serde::Deserialize;
+
+        use crate::extract::{Extractible as _, QueryParam};
+        use crate::http::{DEFAULT_MAX_QUERY_FIELDS, MaxQueryFields, ParseError};
+        use crate::prelude::Extractible;
+        use crate::test::{ResponseExt, TestClient};
+
+        fn build_query(count: usize) -> String {
+            (0..count)
+                .map(|idx| format!("k{idx}=v{idx}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        }
+
+        let handler_executed = Arc::new(AtomicBool::new(false));
+        let flag = handler_executed.clone();
+        struct TailProbe(Arc<AtomicBool>);
+        #[crate::async_trait]
+        impl Handler for TailProbe {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                self.0.store(true, Ordering::SeqCst);
+                let total = req.queries().len();
+                let last_key = format!("k{}", total.saturating_sub(1));
+                let last = req.query::<String>(&last_key).unwrap_or_default();
+                res.render(format!("{total}:{last}"));
+            }
+        }
+
+        // 1. Default Service limit (2_048): exact boundary succeeds without truncating the last
+        //    parameter; 2_049 is rejected upfront with 400 Bad Request before handlers execute.
+        let default_service = Service::new(Router::with_path("search").get(TailProbe(flag)));
+        let exact_query = build_query(DEFAULT_MAX_QUERY_FIELDS);
+        let mut exact_res = TestClient::get(format!("http://localhost/search?{exact_query}"))
+            .send(&default_service)
+            .await;
+        assert_eq!(exact_res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            exact_res.take_string().await.unwrap(),
+            format!(
+                "{DEFAULT_MAX_QUERY_FIELDS}:v{}",
+                DEFAULT_MAX_QUERY_FIELDS - 1
+            )
+        );
+
+        handler_executed.store(false, Ordering::SeqCst);
+        let over_query = build_query(DEFAULT_MAX_QUERY_FIELDS + 1);
+        let over_res = TestClient::get(format!("http://localhost/search?{over_query}"))
+            .send(&default_service)
+            .await;
+        assert_eq!(over_res.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(
+            !handler_executed.load(Ordering::SeqCst),
+            "over-limit query must be rejected before route/proxy handlers execute"
+        );
+
+        // 2. Custom `Service::max_query_fields`: 0 rejects non-empty queries, custom raised limit
+        //    accepts > 2_048, and `MaxQueryFields` middleware can tighten a specific route.
+        #[handler]
+        async fn echo_count(req: &mut Request) -> String {
+            req.queries().len().to_string()
+        }
+
+        let zero_service = Service::new(Router::new().get(echo_count)).max_query_fields(0);
+        for empty_url in ["http://localhost/", "http://localhost/?"] {
+            let mut ok = TestClient::get(empty_url).send(&zero_service).await;
+            assert_eq!(ok.status_code, Some(StatusCode::OK));
+            assert_eq!(ok.take_string().await.unwrap(), "0");
+        }
+        let non_empty = TestClient::get("http://localhost/?a=1")
+            .send(&zero_service)
+            .await;
+        assert_eq!(non_empty.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let raised_service = Service::new(
+            Router::new()
+                .push(Router::with_path("wide").get(echo_count))
+                .push(
+                    Router::with_path("strict")
+                        .hoop(MaxQueryFields::new(2))
+                        .get(echo_count),
+                ),
+        )
+        .max_query_fields(2_500);
+
+        let wide_ok = TestClient::get(format!("http://localhost/wide?{}", build_query(2_500)))
+            .send(&raised_service)
+            .await;
+        assert_eq!(wide_ok.status_code, Some(StatusCode::OK));
+        let wide_over = TestClient::get(format!("http://localhost/wide?{}", build_query(2_501)))
+            .send(&raised_service)
+            .await;
+        assert_eq!(wide_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let strict_ok = TestClient::get("http://localhost/strict?a=1&b=2")
+            .send(&raised_service)
+            .await;
+        assert_eq!(strict_ok.status_code, Some(StatusCode::OK));
+        let strict_over = TestClient::get("http://localhost/strict?a=1&b=2&c=3")
+            .send(&raised_service)
+            .await;
+        assert_eq!(strict_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        // 2b. Upstream middleware calling `queries_mut()` (even without modifying anything, or
+        //     after mutating fields) must NOT bypass a downstream `MaxQueryFields` route bound.
+        #[handler]
+        async fn touch_queries_mut_noop(req: &mut Request) {
+            let _ = req.queries_mut();
+        }
+
+        #[handler]
+        async fn touch_queries_mut_insert(req: &mut Request) {
+            req.queries_mut().insert("extra".into(), "1".into());
+        }
+
+        #[handler]
+        async fn touch_queries_mut_remove(req: &mut Request) {
+            let _ = req.queries_mut().remove("b");
+        }
+
+        let after_mut_service = Service::new(
+            Router::new()
+                .push(
+                    Router::with_path("noop")
+                        .hoop(touch_queries_mut_noop)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                )
+                .push(
+                    Router::with_path("insert")
+                        .hoop(touch_queries_mut_insert)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                )
+                .push(
+                    Router::with_path("remove")
+                        .hoop(touch_queries_mut_remove)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                ),
+        );
+
+        let noop_within = TestClient::get("http://localhost/noop?a=1")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(noop_within.status_code, Some(StatusCode::OK));
+        let noop_over = TestClient::get("http://localhost/noop?a=1&b=2")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(
+            noop_over.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "upstream queries_mut() without edits must not bypass MaxQueryFields(1)"
+        );
+
+        let insert_over = TestClient::get("http://localhost/insert?a=1")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(insert_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let remove_wire_over = TestClient::get("http://localhost/remove?a=1&b=2")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(remove_wire_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        // 3. Direct Request extraction APIs (`try_queries`, `try_query`, `QueryParam`,
+        //    `Option<QueryParam>`, `Extractible`, `Option<Extractible>`) fail explicitly instead of
+        //    silently truncating or collapsing to `None`.
+        #[derive(Debug, Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "query")))]
+        struct FilterQuery {
+            k0: String,
+        }
+
+        let mut req = TestClient::get("http://localhost/items?k0=v0&k1=v1&k2=v2").build();
+        req.set_max_query_fields(2);
+        assert!(matches!(
+            req.try_queries(),
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            req.try_query::<String>("k0"),
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(req.queries().is_empty());
+
+        let mut depot = Depot::new();
+        assert!(matches!(
+            QueryParam::<String, true>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            QueryParam::<String, false>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            Option::<QueryParam<String>>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            req.extract::<FilterQuery>(&mut depot).await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            Option::<FilterQuery>::extract(&mut req, &mut depot).await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+
+        // Raising the per-request limit clears the earlier limit failure cleanly.
+        req.set_max_query_fields(3);
+        let parsed: FilterQuery = req.extract(&mut depot).await.unwrap();
+        assert_eq!(parsed.k0, "v0");
+        assert_eq!(req.try_query::<String>("k2").unwrap(), "v2");
     }
 }

@@ -97,6 +97,7 @@ impl Builder {
     pub fn new() -> Self {
         let mut builder = salvo_http3::server::builder();
         builder
+            .max_field_section_size(256 * 1024)
             .enable_webtransport(true)
             .enable_extended_connect(true)
             .enable_datagram(true)
@@ -431,7 +432,10 @@ impl Builder {
                 }
                 Err(error) => {
                     if is_benign_stream_close(&error) {
-                        tracing::debug!(?error, "HTTP/3 request stream closed before headers completed");
+                        tracing::debug!(
+                            ?error,
+                            "HTTP/3 request stream closed before headers completed"
+                        );
                     } else {
                         tracing::error!("error resolving request: {error:?}");
                     }
@@ -978,8 +982,11 @@ mod tests {
     #[tracing_test::traced_test]
     fn setup_and_shutdown_preserve_protocol_errors_but_accept_idle_close() {
         finish_connection("setup", ConnectionError::Timeout).expect("idle close");
-        finish_connection("shutdown", ConnectionError::Remote(ConnectionErrorIncoming::Timeout))
-            .expect("peer timeout");
+        finish_connection(
+            "shutdown",
+            ConnectionError::Remote(ConnectionErrorIncoming::Timeout),
+        )
+        .expect("peer timeout");
         assert!(logs_contain("HTTP/3 connection closed"));
 
         let error = finish_connection(
@@ -987,7 +994,8 @@ mod tests {
             ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
                 error_code: Code::H3_INTERNAL_ERROR.value(),
             }),
-        ).expect_err("protocol failure");
+        )
+        .expect_err("protocol failure");
         assert!(error.to_string().starts_with("shutdown: "));
     }
 
@@ -1108,7 +1116,10 @@ mod tests {
             builder.effective_web_transport_handshake_timeout(Some(FuseConfig::disabled())),
             None
         );
-        assert_eq!(builder.effective_web_transport_handshake_timeout(None), None);
+        assert_eq!(
+            builder.effective_web_transport_handshake_timeout(None),
+            None
+        );
 
         let mut custom = Builder::new();
         custom.web_transport_handshake_timeout(Duration::from_millis(200));

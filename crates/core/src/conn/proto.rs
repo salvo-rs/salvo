@@ -129,6 +129,13 @@ impl HttpBuilder {
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // RFC 8737 §4: TLS-ALPN-01 (`acme-tls/1`) validation handshakes carry no
+        // application-layer HTTP data and must close immediately upon completion
+        // instead of waiting in `read_version` for the header timeout.
+        if conn_ctrl.tls_info().and_then(|info| info.alpn_protocol()) == Some(b"acme-tls/1") {
+            return Ok(());
+        }
+
         // Consume only enough bytes to
         // distinguish the HTTP/2 prior-knowledge preface. `Rewind` preserves
         // those bytes so the selected Hyper connection receives the full input.

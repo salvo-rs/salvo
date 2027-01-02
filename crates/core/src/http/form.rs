@@ -39,6 +39,7 @@ use crate::{Depot, FlowCtrl, Handler, Request, Response, async_trait};
 const DEFAULT_MAX_PART_HEADERS: usize = 32;
 const DEFAULT_MAX_FIELD_SIZE: usize = 1024 * 1024;
 const DEFAULT_MAX_FIELDS_SIZE: usize = 2 * 1024 * 1024;
+const DEFAULT_MAX_URLENCODED_FIELDS: usize = 2_048;
 
 /// Limits on the number of multipart parts, files, per-part headers, and in-memory
 /// text-field byte sizes parsed by [`Request::form_data`].
@@ -87,6 +88,9 @@ pub struct FormLimits {
     /// Maximum cumulative byte size (both raw wire bytes and decoded UTF-8 bytes)
     /// across all non-file multipart text fields in a request.
     pub max_fields_size: usize,
+    /// Maximum number of key-value pairs parsed from an `application/x-www-form-urlencoded`
+    /// request body.
+    pub max_urlencoded_fields: usize,
 }
 
 impl Default for FormLimits {
@@ -106,6 +110,7 @@ impl FormLimits {
             max_part_headers: DEFAULT_MAX_PART_HEADERS,
             max_field_size: DEFAULT_MAX_FIELD_SIZE,
             max_fields_size: DEFAULT_MAX_FIELDS_SIZE,
+            max_urlencoded_fields: DEFAULT_MAX_URLENCODED_FIELDS,
         }
     }
 
@@ -158,6 +163,16 @@ impl FormLimits {
         self.max_fields_size = max_fields_size;
         self
     }
+
+    /// Sets the maximum number of key-value pairs permitted in an
+    /// `application/x-www-form-urlencoded` request body (defaults to `2_048`).
+    ///
+    /// Use `usize::MAX` to remove this count bound.
+    #[must_use]
+    pub const fn max_urlencoded_fields(mut self, max_urlencoded_fields: usize) -> Self {
+        self.max_urlencoded_fields = max_urlencoded_fields;
+        self
+    }
 }
 
 #[async_trait]
@@ -182,6 +197,7 @@ pub struct FormData {
     pub(crate) parts: usize,
     pub(crate) file_parts: usize,
     pub(crate) max_part_headers: usize,
+    pub(crate) urlencoded_fields: usize,
     /// Name-value pairs for plain text fields. Technically, these are form data parts with no
     /// filename specified in the part's `Content-Disposition`.
     pub fields: MultiMap<String, String>,
@@ -208,6 +224,7 @@ impl FormData {
             parts: 0,
             file_parts: 0,
             max_part_headers: 0,
+            urlencoded_fields: 0,
             fields: MultiMap::new(),
             #[cfg(feature = "multipart")]
             files: MultiMap::new(),
@@ -216,12 +233,25 @@ impl FormData {
         }
     }
 
-    pub(crate) fn from_urlencoded(bytes: &[u8]) -> Self {
-        Self {
-            fields: form_urlencoded::parse(bytes).into_owned().collect(),
-            input_bytes: bytes.len(),
-            ..Self::new()
+    pub(crate) fn from_urlencoded(
+        bytes: &[u8],
+        max_fields: usize,
+    ) -> Result<Self, crate::http::ParseError> {
+        let mut fields = MultiMap::new();
+        let mut count = 0usize;
+        for (k, v) in form_urlencoded::parse(bytes) {
+            count = count.saturating_add(1);
+            if count > max_fields {
+                return Err(crate::http::ParseError::PayloadTooLarge);
+            }
+            fields.insert(k.into_owned(), v.into_owned());
         }
+        Ok(Self {
+            fields,
+            input_bytes: bytes.len(),
+            urlencoded_fields: count,
+            ..Self::new()
+        })
     }
 
     #[cfg(feature = "multipart")]
@@ -701,22 +731,51 @@ impl FilePart {
 }
 
 fn sanitize_upload_name(raw: &str) -> String {
-    let name: String = raw
+    const MAX_UPLOAD_FILENAME_BYTES: usize = 255;
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let filtered: String = leaf
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         .collect();
-    let name = name.trim_end_matches([' ', '.']);
-    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
-    if name.is_empty() {
+    let name = filtered.trim_end_matches([' ', '.']);
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    let mut sanitized = if name.is_empty() {
         "upload".to_owned()
-    } else if reserved {
+    } else if reserved || name.starts_with('.') {
         format!("_{name}")
     } else {
         name.to_owned()
+    };
+    if sanitized.len() > MAX_UPLOAD_FILENAME_BYTES {
+        let mut end = MAX_UPLOAD_FILENAME_BYTES;
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized.truncate(end);
+        let trimmed_len = sanitized.trim_end_matches([' ', '.']).len();
+        sanitized.truncate(trimmed_len);
+        if sanitized.is_empty() {
+            return "upload".to_owned();
+        }
     }
+    sanitized
 }
 
 fn upload_extension(name: Option<&str>) -> &str {
@@ -881,6 +940,13 @@ mod tests {
         assert_eq!(sanitize_upload_name("coN.txt"), "_coN.txt");
         assert_eq!(sanitize_upload_name("lpt1.log"), "_lpt1.log");
         assert_eq!(sanitize_upload_name("compact.txt"), "compact.txt");
+        assert_eq!(sanitize_upload_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_upload_name(".env"), "_.env");
+        assert_eq!(sanitize_upload_name("/.htaccess"), "_.htaccess");
+        let long_raw = format!("{}.txt", "字".repeat(200));
+        let capped = sanitize_upload_name(&long_raw);
+        assert!(capped.len() <= 255);
+        assert!(!capped.is_empty());
         assert_eq!(upload_extension(Some("photo.jpg")), "jpg");
         let name = format!("x.{}", "字".repeat(100));
         assert_eq!(upload_extension(Some(&name)), "unknown");
