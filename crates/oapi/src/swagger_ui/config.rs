@@ -716,16 +716,16 @@ impl<'a> Config<'a> {
     /// This can also be set to use locally deployed validator for example see
     /// [Validator Badge](https://github.com/swagger-api/validator-badge) for more details.
     ///
-    /// By default swagger.io's online validator _**`(https://validator.swagger.io/validator)`**_ will be used.
-    /// Setting this to `none` will disable the validator.
+    /// By default external validation is disabled (`"none"`) so internal specification URLs
+    /// are not automatically sent to `https://validator.swagger.io/validator`.
     ///
     /// # Examples
     ///
-    /// Disable the validator.
+    /// Point to a self-hosted validator.
     /// ```rust
     /// # use salvo_oapi::swagger_ui::Config;
     /// let config = Config::new(["/api-docs/openapi.json"])
-    ///     .validator_url("none");
+    ///     .validator_url("https://validator.internal.example/validator");
     /// ```
     #[must_use]
     pub fn validator_url<S: Into<String>>(mut self, validator_url: S) -> Self {
@@ -803,7 +803,7 @@ impl Default for Config<'_> {
             oauth2_redirect_url: Default::default(),
             show_mutated_request: Default::default(),
             supported_submit_methods: Default::default(),
-            validator_url: Default::default(),
+            validator_url: Some("none".to_owned()),
             with_credentials: Default::default(),
             persist_authorization: Default::default(),
             oauth: Default::default(),
@@ -821,5 +821,24 @@ impl<'a> From<&'a str> for Config<'a> {
 impl From<String> for Config<'_> {
     fn from(s: String) -> Self {
         Self::new([s])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_disables_external_swagger_validator_and_allows_override() {
+        let default_cfg = Config::new(["/api-docs/openapi.json"]);
+        let json = serde_json::to_value(&default_cfg).unwrap();
+        assert_eq!(json["validatorUrl"], "none");
+
+        let custom_cfg = default_cfg.validator_url("https://validator.internal.example/validator");
+        let custom_json = serde_json::to_value(&custom_cfg).unwrap();
+        assert_eq!(
+            custom_json["validatorUrl"],
+            "https://validator.internal.example/validator"
+        );
     }
 }

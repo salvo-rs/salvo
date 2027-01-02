@@ -35,6 +35,10 @@ const INDEX_TMPL: &str = r#"
 </html>
 "#;
 
+const DEFAULT_LIB_URL: &str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0";
+const DEFAULT_LIB_INTEGRITY: &str =
+    "sha384-VPR3QD7bdyIR9EHf6dRrFXz7NO0yJV7/UCVTLQ6e7a0wgzot5WaxvciVrrYOKEpU";
+
 /// Implements [`Handler`] for serving Scalar.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -53,6 +57,7 @@ pub struct Scalar {
     pub lib_url: Cow<'static, str>,
     /// Optional Subresource Integrity hash (e.g. `"sha384-..."`) for `lib_url`.
     pub integrity: Option<Cow<'static, str>>,
+    custom_integrity: bool,
     /// The spec url path.
     pub spec_url: Cow<'static, str>,
 }
@@ -76,8 +81,9 @@ impl Scalar {
             description: None,
             style: Some(Cow::from(DEFAULT_STYLE)),
             header: None,
-            lib_url: "https://cdn.jsdelivr.net/npm/@scalar/api-reference".into(),
-            integrity: None,
+            lib_url: DEFAULT_LIB_URL.into(),
+            integrity: Some(DEFAULT_LIB_INTEGRITY.into()),
+            custom_integrity: false,
             spec_url: spec_url.into(),
         }
     }
@@ -104,9 +110,16 @@ impl Scalar {
     }
 
     /// Set the lib url path.
+    ///
+    /// Setting a custom `lib_url` clears the built-in default Subresource Integrity hash unless
+    /// a custom hash was explicitly configured via [`Self::integrity`].
     #[must_use]
     pub fn lib_url(mut self, lib_url: impl Into<Cow<'static, str>>) -> Self {
-        self.lib_url = lib_url.into();
+        let lib_url = lib_url.into();
+        if !self.custom_integrity {
+            self.integrity = (lib_url == DEFAULT_LIB_URL).then_some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+        }
+        self.lib_url = lib_url;
         self
     }
 
@@ -117,6 +130,15 @@ impl Scalar {
     #[must_use]
     pub fn integrity(mut self, integrity: impl Into<Cow<'static, str>>) -> Self {
         self.integrity = Some(integrity.into());
+        self.custom_integrity = true;
+        self
+    }
+
+    /// Disable Subresource Integrity (`integrity`) verification on the external `lib_url` script.
+    #[must_use]
+    pub fn without_integrity(mut self) -> Self {
+        self.integrity = None;
+        self.custom_integrity = true;
         self
     }
 
@@ -144,10 +166,17 @@ impl Handler for Scalar {
             .map(|s| style_text(s))
             .unwrap_or_default();
         let header = self.header.as_deref().map(escape_html).unwrap_or_default();
-        let sri = sri_attrs(self.integrity.as_deref());
+        let sanitized_lib_url = sanitize_ui_url(&self.lib_url);
+        let effective_integrity = self.integrity.as_deref().filter(|&hash| {
+            sanitized_lib_url != "about:blank"
+                && (self.custom_integrity
+                    || hash != DEFAULT_LIB_INTEGRITY
+                    || self.lib_url == DEFAULT_LIB_URL)
+        });
+        let sri = sri_attrs(effective_integrity);
         let title = escape_html(&self.title);
         let spec_url = escape_html(sanitize_ui_url(&self.spec_url));
-        let lib_url = escape_html(sanitize_ui_url(&self.lib_url));
+        let lib_url = escape_html(sanitized_lib_url);
         let html = render_template(
             INDEX_TMPL,
             &[
@@ -300,6 +329,40 @@ mod tests {
         assert!(html.contains("<\\/style><script>alert(1)<\\/script>"));
         assert!(!html.contains(r#"<img src=x onerror=alert(1)>"#));
         assert!(!html.contains("</style><script>alert(1)</script>"));
+        assert!(html.contains(DEFAULT_LIB_URL));
+        assert!(html.contains(DEFAULT_LIB_INTEGRITY));
+    }
+
+    #[tokio::test]
+    async fn scalar_clears_default_sri_on_custom_lib_url_and_supports_without_integrity() {
+        let custom = Scalar::new("/openapi.json").lib_url("/static/scalar.js");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(custom))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(html.contains(r#"<script src="/static/scalar.js"></script>"#));
+        assert!(!html.contains("integrity="));
+
+        let mut mutated = Scalar::new("/openapi.json");
+        mutated.lib_url = "/static/direct-mut.js".into();
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(mutated))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(html.contains(r#"<script src="/static/direct-mut.js"></script>"#));
+        assert!(!html.contains("integrity="));
+
+        let no_sri = Scalar::new("/openapi.json").without_integrity();
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(no_sri))
+            .await
+            .take_string()
+            .await
+            .unwrap();
         assert!(!html.contains("integrity="));
     }
 
