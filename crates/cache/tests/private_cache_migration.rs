@@ -12,7 +12,8 @@ use std::time::Duration;
 
 #[cfg(feature = "moka-store")]
 use salvo_cache::MokaStore;
-use salvo_cache::{Cache, CacheStore, CachedBody, CachedEntry, RequestIssuer};
+use salvo_cache::{Cache, CacheIssuer, CacheStore, CachedBody, CachedEntry, RequestIssuer};
+use salvo_core::bytes::Bytes;
 use salvo_core::http::header::AUTHORIZATION;
 use salvo_core::http::{HeaderMap, StatusCode};
 use salvo_core::prelude::*;
@@ -88,18 +89,26 @@ async fn legacy_authenticated_entry_without_private_headers_never_leaks_to_anon_
 {
     let shared_store = MokaStore::new(64);
 
-    // 1. Legacy misconfigured service caches an authenticated user's response that carries
-    // neither `Set-Cookie` nor `Cache-Control: private`.
-    let legacy_service = Service::new(
-        Router::with_path("me")
-            .hoop(Cache::new(shared_store.clone(), RequestIssuer::new()).cache_private(true))
-            .get(whoami_no_private_headers),
-    );
-    let mut seeded = TestClient::get("http://localhost/me")
-        .add_header("authorization", "fixture-user", true)
-        .send(&legacy_service)
-        .await;
-    assert_eq!(seeded.take_string().await.unwrap(), "hello:fixture-user");
+    // 1. Seed a pre-existing un-namespaced private entry (carrying neither `Set-Cookie` nor
+    // `Cache-Control: private`) into the shared store under `RequestIssuer::new()`'s key.
+    let mut seed_req = TestClient::get("http://localhost/me").build();
+    let legacy_key = RequestIssuer::new()
+        .issue(&mut seed_req, &Depot::new())
+        .await
+        .unwrap();
+    shared_store
+        .save_entry(
+            legacy_key,
+            CachedEntry::new(
+                Some(StatusCode::OK),
+                HeaderMap::new(),
+                CachedBody::Once(Bytes::from_static(b"hello:fixture-user")),
+            )
+            .with_outer_header_context(HeaderMap::new())
+            .with_private_data(true),
+        )
+        .await
+        .unwrap();
 
     // 2. Switching to unscoped `Cache::new_private` must completely bypass cache read/write,
     // returning `hello:anon` to anonymous callers instead of `hello:fixture-user`.
@@ -122,8 +131,8 @@ async fn legacy_authenticated_entry_without_private_headers_never_leaks_to_anon_
         .await;
     assert_eq!(other_user.take_string().await.unwrap(), "hello:other-user");
 
-    // 3. Switching the same shared store to public `Cache::new` (`cache_private(false)`)
-    // also refuses to replay the pre-existing `private_data` entry to anonymous users.
+    // 3. Switching the same shared store to public `Cache::new` also refuses to replay the
+    // pre-existing `private_data` entry to anonymous users.
     let public_migrated = Service::new(
         Router::with_path("me")
             .hoop(Cache::new(shared_store, RequestIssuer::new()))
@@ -140,23 +149,20 @@ async fn legacy_authenticated_entry_without_private_headers_never_leaks_to_anon_
 async fn scoped_new_private_namespace_rejects_colliding_legacy_keys_for_anonymous_requests() {
     let shared_store = MokaStore::new(64);
 
-    // Legacy cache keyed purely on raw path `/me` stores an authenticated response
-    // lacking `Cache-Control: private` and `Set-Cookie`.
-    let legacy_service = Service::new(
-        Router::with_path("me")
-            .hoop(
-                Cache::new(shared_store.clone(), |req: &mut Request, _: &Depot| {
-                    Some(req.uri().path().to_owned())
-                })
-                .cache_private(true),
+    // Pre-existing un-namespaced store entry keyed purely on raw path `"/me"` stores an
+    // authenticated response lacking `Cache-Control: private` and `Set-Cookie`.
+    shared_store
+        .save_entry(
+            "/me".to_owned(),
+            CachedEntry::new(
+                Some(StatusCode::OK),
+                HeaderMap::new(),
+                CachedBody::Once(Bytes::from_static(b"hello:fixture-user")),
             )
-            .get(whoami_no_private_headers),
-    );
-    let mut seeded = TestClient::get("http://localhost/me")
-        .add_header("authorization", "fixture-user", true)
-        .send(&legacy_service)
-        .await;
-    assert_eq!(seeded.take_string().await.unwrap(), "hello:fixture-user");
+            .with_outer_header_context(HeaderMap::new()),
+        )
+        .await
+        .unwrap();
 
     // Migrated service uses `Cache::new_private` with a custom user-scoped issuer whose
     // anonymous key (`"/me"`) collides directly with the legacy un-namespaced key!
@@ -206,21 +212,19 @@ async fn scoped_new_private_namespace_rejects_colliding_legacy_keys_for_anonymou
 async fn legacy_persisted_store_entries_without_private_scope_provenance_are_not_replayed() {
     let persisted = LegacySerializedStore::default();
 
-    let legacy_service = Service::new(
-        Router::with_path("me")
-            .hoop(
-                Cache::new(persisted.clone(), |req: &mut Request, _: &Depot| {
-                    Some(req.uri().path().to_owned())
-                })
-                .cache_private(true),
+    persisted
+        .save_entry(
+            "/me".to_owned(),
+            CachedEntry::new(
+                Some(StatusCode::OK),
+                HeaderMap::new(),
+                CachedBody::Once(Bytes::from_static(b"hello:fixture-user")),
             )
-            .get(whoami_no_private_headers),
-    );
-    let mut seeded = TestClient::get("http://localhost/me")
-        .add_header("authorization", "fixture-user", true)
-        .send(&legacy_service)
-        .await;
-    assert_eq!(seeded.take_string().await.unwrap(), "hello:fixture-user");
+            .with_outer_header_context(HeaderMap::new())
+            .with_private_scope(true),
+        )
+        .await
+        .unwrap();
     assert_eq!(persisted.saves.load(Ordering::SeqCst), 1);
 
     // `LegacySerializedStore` reconstructs entries via

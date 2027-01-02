@@ -98,7 +98,9 @@ async fn dot_segments_are_normalized_before_routing() {
     )
     .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let service = protected_service(root.path(), calls.clone());
+    let strict_service = protected_service(root.path(), calls.clone());
+    let permissive_service =
+        protected_service(root.path(), calls.clone()).reject_dot_segments(false);
     for path in [
         "/./report_note/secret.txt",
         "/%2e/report_note/secret.txt",
@@ -108,8 +110,28 @@ async fn dot_segments_are_normalized_before_routing() {
         "/public/%2E%2E/report_note/secret.txt",
         "/CON/../report_note/secret.txt",
     ] {
+        // Default `Service::new` rejects dot-segments with 400 Bad Request before routing.
         calls.store(0, Ordering::SeqCst);
-        let mut response = service.handle(request(path)).await;
+        let mut strict_res = strict_service.handle(request(path)).await;
+        assert_eq!(
+            strict_res.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "strict {path}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "strict {path}");
+        assert!(
+            !strict_res
+                .take_string()
+                .await
+                .unwrap()
+                .contains("PRIVATE_SENTINEL"),
+            "strict {path}"
+        );
+
+        // Even when `.reject_dot_segments(false)` is enabled, dot-segment folding routes through
+        // the protected guard and returns 403 Forbidden without exposing `PRIVATE_SENTINEL`.
+        calls.store(0, Ordering::SeqCst);
+        let mut response = permissive_service.handle(request(path)).await;
         assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN), "{path}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{path}");
         assert!(
