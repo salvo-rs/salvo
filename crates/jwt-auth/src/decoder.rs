@@ -192,6 +192,9 @@ impl ConstDecoder {
     pub fn require_audience(mut self, audience: impl AsRef<str>) -> Self {
         self.validation.set_audience(&[audience.as_ref()]);
         self.validation.validate_aud = true;
+        self.validation
+            .required_spec_claims
+            .insert("aud".to_owned());
         self
     }
 
@@ -209,6 +212,9 @@ impl ConstDecoder {
             .collect();
         self.validation.set_audience(&values);
         self.validation.validate_aud = true;
+        self.validation
+            .required_spec_claims
+            .insert("aud".to_owned());
         self
     }
 
@@ -217,7 +223,9 @@ impl ConstDecoder {
     #[must_use]
     pub fn require_issuer(mut self, issuer: impl AsRef<str>) -> Self {
         self.validation.set_issuer(&[issuer.as_ref()]);
-        self.validation.set_required_spec_claims(&["exp", "iss"]);
+        self.validation
+            .required_spec_claims
+            .insert("iss".to_owned());
         self
     }
 
@@ -234,7 +242,9 @@ impl ConstDecoder {
             .map(|item| item.as_ref().to_owned())
             .collect();
         self.validation.set_issuer(&values);
-        self.validation.set_required_spec_claims(&["exp", "iss"]);
+        self.validation
+            .required_spec_claims
+            .insert("iss".to_owned());
         self
     }
 }
@@ -293,16 +303,25 @@ mod tests {
         #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
         struct Claims {
             sub: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
             aud: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             iss: Option<String>,
             exp: u64,
         }
 
         let key = jsonwebtoken::EncodingKey::from_secret(b"top-secret-key").unwrap();
-        let decoder = ConstDecoder::from_secret(b"top-secret-key")
-            .unwrap()
-            .require_audience("api.example.com")
-            .require_issuer("https://auth.example.com");
+        let mut custom_validation = default_validation(Algorithm::HS256);
+        custom_validation.set_required_spec_claims(&["exp", "sub"]);
+        let decoder = ConstDecoder::with_validation(
+            DecodingKey::from_secret(b"top-secret-key").unwrap(),
+            custom_validation,
+        )
+        .require_audience("api.example.com")
+        .require_issuer("https://auth.example.com");
+        assert!(decoder.validation.required_spec_claims.contains("sub"));
+        assert!(decoder.validation.required_spec_claims.contains("aud"));
+        assert!(decoder.validation.required_spec_claims.contains("iss"));
         let mut depot = Depot::new();
 
         let valid = jsonwebtoken::encode(
@@ -319,6 +338,14 @@ mod tests {
         assert!(decoder.decode::<Claims>(&valid, &mut depot).await.is_ok());
 
         for bad in [
+            // Omitted `aud` claim must be rejected when `require_audience` is configured,
+            // even after chaining `require_issuer`.
+            Claims {
+                sub: "u1".into(),
+                aud: None,
+                iss: Some("https://auth.example.com".into()),
+                exp: 4_102_444_800,
+            },
             Claims {
                 sub: "u1".into(),
                 aud: Some("other.example.com".into()),
