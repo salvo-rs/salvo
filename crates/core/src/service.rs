@@ -44,6 +44,7 @@ pub struct Service {
     reject_dot_segments: bool,
     reject_encoded_backslashes: bool,
     enforce_sni_host_match: bool,
+    require_tls_sni: bool,
     compiled_state: OnceLock<Arc<HyperHandlerState>>,
 }
 
@@ -60,6 +61,7 @@ impl Debug for Service {
                 &self.reject_encoded_backslashes,
             )
             .field("enforce_sni_host_match", &self.enforce_sni_host_match)
+            .field("require_tls_sni", &self.require_tls_sni)
             .finish()
     }
 }
@@ -83,6 +85,7 @@ impl Service {
             reject_dot_segments: true,
             reject_encoded_backslashes: true,
             enforce_sni_host_match: true,
+            require_tls_sni: false,
             compiled_state: OnceLock::new(),
         }
     }
@@ -246,6 +249,21 @@ impl Service {
         self
     }
 
+    /// Rejects TLS requests targeting a DNS hostname with `421 Misdirected Request` when the
+    /// client omitted the TLS SNI `server_name` extension on an SNI-capable listener (for
+    /// example when hitting a fallback certificate on a multi-tenant listener).
+    ///
+    /// RFC 6066 §3 IP-literal authorities (`127.0.0.1`, `[::1]`) and `native-tls` listeners
+    /// (which do not expose negotiated SNI) remain permitted. Disabled (`false`) by default
+    /// so single-certificate TLS listeners accept SNI-less clients unless opted in.
+    #[inline]
+    #[must_use]
+    pub fn require_tls_sni(mut self, require: bool) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.require_tls_sni = require;
+        self
+    }
+
     /// Enables strict ingress validation across path normalization and TLS SNI alignment
     /// (already active by default on [`Self::new`]):
     ///
@@ -277,6 +295,7 @@ impl Service {
         self.reject_dot_segments(false)
             .reject_encoded_backslashes(false)
             .enforce_sni_host_match(false)
+            .require_tls_sni(false)
     }
 
     /// Initialize the cached routing plan if necessary and report its coverage.
@@ -299,6 +318,7 @@ impl Service {
                     reject_dot_segments: self.reject_dot_segments,
                     reject_encoded_backslashes: self.reject_encoded_backslashes,
                     enforce_sni_host_match: self.enforce_sni_host_match,
+                    require_tls_sni: self.require_tls_sni,
                 })
             })
             .clone()
@@ -364,6 +384,7 @@ pub(crate) struct HyperHandlerState {
     pub(crate) reject_dot_segments: bool,
     pub(crate) reject_encoded_backslashes: bool,
     pub(crate) enforce_sni_host_match: bool,
+    pub(crate) require_tls_sni: bool,
 }
 
 enum RouteMiss {
@@ -408,17 +429,10 @@ fn has_invalid_authority(req: &Request) -> bool {
     false
 }
 
-fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl) -> bool {
+fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl, require_tls_sni: bool) -> bool {
     let Some(tls_info) = req.tls_info().or_else(|| conn.tls_info()) else {
         return false;
     };
-    let Some(sni) = tls_info.server_name() else {
-        return false;
-    };
-    let sni_host = sni.trim_end_matches('.');
-    if sni_host.is_empty() || req.has_ambiguous_authority() {
-        return true;
-    }
 
     let uri_host = req.raw_uri().authority().map(|auth| {
         auth.host()
@@ -445,6 +459,33 @@ fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl) -> bool {
         None => None,
     };
 
+    let Some(sni) = tls_info.server_name() else {
+        if !require_tls_sni || !tls_info.sni_supported {
+            return false;
+        }
+        // RFC 6066 §3 forbids sending DNS `HostName` SNI for IPv4/IPv6 literals, so an
+        // SNI-less handshake is valid only when the request targets an unambiguous IP
+        // literal authority rather than a DNS virtual host.
+        if req.has_ambiguous_authority() || (uri_host.is_none() && header_host.is_none()) {
+            return true;
+        }
+        if let Some(uh) = uri_host
+            && uh.parse::<std::net::IpAddr>().is_err()
+        {
+            return true;
+        }
+        if let Some(ref hh) = header_host
+            && hh.parse::<std::net::IpAddr>().is_err()
+        {
+            return true;
+        }
+        return false;
+    };
+    let sni_host = sni.trim_end_matches('.');
+    if sni_host.is_empty() || req.has_ambiguous_authority() {
+        return true;
+    }
+
     if uri_host.is_none() && header_host.is_none() {
         return true;
     }
@@ -466,7 +507,9 @@ impl HyperHandlerState {
         if has_invalid_authority(req) {
             return Err(RouteMiss::InvalidAuthority);
         }
-        if self.enforce_sni_host_match && has_sni_host_mismatch(req, conn) {
+        if (self.enforce_sni_host_match || self.require_tls_sni)
+            && has_sni_host_mismatch(req, conn, self.require_tls_sni)
+        {
             return Err(RouteMiss::MisdirectedRequest);
         }
         let (result, mut params) = match &self.compiled_router {
@@ -2280,14 +2323,16 @@ mod tests {
             res.render(format!("sni={sni}"));
         }
 
-        let service =
-            Service::new(Router::with_path("api").get(tenant_handler)).enforce_sni_host_match(true);
+        let service = Service::new(Router::with_path("api").get(tenant_handler))
+            .enforce_sni_host_match(true)
+            .require_tls_sni(true);
 
         let tls_conn = ConnCtrl::new();
         tls_conn.set_tls_info(crate::conn::TlsInfo {
             peer_certificates: Vec::new(),
             server_name: Some("tenant-a.example.com".into()),
             alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
         });
 
         let handler = service.hyper_handler(
@@ -2346,6 +2391,45 @@ mod tests {
             .unwrap();
         let res = handler.call(missing_host).await.unwrap();
         assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // Omitting SNI on an SNI-capable TLS listener must reject DNS virtual-host
+        // requests with 421 while allowing RFC 6066 IP-literal authorities.
+        let no_sni_conn = ConnCtrl::new();
+        no_sni_conn.set_tls_info(crate::conn::TlsInfo {
+            peer_certificates: Vec::new(),
+            server_name: None,
+            alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
+        });
+        let no_sni_handler = service.hyper_handler(
+            SocketAddr::Unknown,
+            SocketAddr::Unknown,
+            Scheme::HTTPS,
+            None,
+            no_sni_conn,
+            None,
+        );
+        let no_sni_dns = hyper::Request::builder()
+            .uri("/api")
+            .header(http::header::HOST, "tenant-a.example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        assert_eq!(
+            no_sni_handler.call(no_sni_dns).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        for ip_host in ["127.0.0.1:8443", "[::1]:8443"] {
+            let no_sni_ip = hyper::Request::builder()
+                .uri("/api")
+                .header(http::header::HOST, ip_host)
+                .body(ReqBody::None)
+                .unwrap();
+            assert_eq!(
+                no_sni_handler.call(no_sni_ip).await.unwrap().status(),
+                StatusCode::OK,
+                "ip_host={ip_host}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2426,6 +2510,7 @@ mod tests {
                 peer_certificates: Vec::new(),
                 server_name: Some("a.example.com".into()),
                 alpn_protocol: Some(b"h2".to_vec()),
+                sni_supported: true,
             });
             let mut sni_mismatch = Request::new();
             *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
@@ -2458,6 +2543,7 @@ mod tests {
             peer_certificates: Vec::new(),
             server_name: Some("a.example.com".into()),
             alpn_protocol: Some(b"h2".to_vec()),
+            sni_supported: true,
         });
         let mut sni_mismatch = Request::new();
         *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();

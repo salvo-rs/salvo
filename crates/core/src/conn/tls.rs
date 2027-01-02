@@ -10,6 +10,7 @@ pub struct TlsInfo {
     pub(crate) peer_certificates: Vec<Vec<u8>>,
     pub(crate) server_name: Option<String>,
     pub(crate) alpn_protocol: Option<Vec<u8>>,
+    pub(crate) sni_supported: bool,
 }
 
 impl TlsInfo {
@@ -50,6 +51,7 @@ impl TlsInfo {
                 .collect(),
             server_name: connection.server_name().map(str::to_owned),
             alpn_protocol: connection.alpn_protocol().map(<[u8]>::to_vec),
+            sni_supported: true,
         }
     }
 
@@ -72,6 +74,7 @@ impl TlsInfo {
             peer_certificates: certificates,
             server_name: handshake.server_name,
             alpn_protocol: handshake.protocol,
+            sni_supported: true,
         })
     }
 
@@ -98,6 +101,7 @@ impl TlsInfo {
                 .servername(openssl::ssl::NameType::HOST_NAME)
                 .map(str::to_owned),
             alpn_protocol: ssl.selected_alpn_protocol().map(<[u8]>::to_vec),
+            sni_supported: true,
         }
     }
 
@@ -110,6 +114,7 @@ impl TlsInfo {
             peer_certificates,
             server_name: None,
             alpn_protocol,
+            sni_supported: false,
         }
     }
 }

@@ -45,6 +45,7 @@ pub struct Tracing<T> {
     known_methods: Option<KnownMethods>,
     query_fields: HashSet<String>,
     public_endpoint: bool,
+    discard_remote_context: bool,
 }
 
 impl<T> Tracing<T> {
@@ -55,7 +56,21 @@ impl<T> Tracing<T> {
             known_methods: None,
             query_fields: HashSet::new(),
             public_endpoint: false,
+            discard_remote_context: false,
         }
+    }
+
+    /// Create `Tracing` middleware hardened for internet-facing public endpoints.
+    ///
+    /// Enables both [`Self::public_endpoint`]`(true)` (attaching untrusted `traceparent`
+    /// contexts only as span [`Link`]s on a fresh root trace) and
+    /// [`Self::discard_remote_context`]`(true)` (preventing untrusted remote `Baggage` or
+    /// custom propagator entries from leaking into `Context::current()` or downstream RPCs).
+    #[must_use]
+    pub fn public(tracer: T) -> Self {
+        Self::new(tracer)
+            .public_endpoint(true)
+            .discard_remote_context(true)
     }
 
     /// Configures whether this server faces untrusted public clients.
@@ -63,10 +78,25 @@ impl<T> Tracing<T> {
     /// When enabled (`true`), extracted remote `traceparent` contexts are attached as
     /// span [`Link`]s on a fresh root server span instead of becoming its parent, so
     /// untrusted callers cannot force `ParentBased` sampling (`sampled=1`) or inject spans
-    /// into internal traces. Disabled (`false`) by default.
+    /// into internal traces. Non-span propagator entries (such as W3C `Baggage`) are still
+    /// retained unless [`Self::discard_remote_context`]`(true)` (or [`Self::public`]) is used.
+    /// Disabled (`false`) by default.
     #[must_use]
     pub fn public_endpoint(mut self, public_endpoint: bool) -> Self {
         self.public_endpoint = public_endpoint;
+        self
+    }
+
+    /// Configures whether non-span propagator context entries (such as W3C `Baggage`)
+    /// extracted from incoming request headers are discarded instead of propagated into
+    /// downstream handlers via `Context::current()`.
+    ///
+    /// Enable this on public-facing gateways or services when a global
+    /// `BaggagePropagator` is installed so external callers cannot inject untrusted
+    /// baggage keys into internal downstream requests. Disabled (`false`) by default.
+    #[must_use]
+    pub fn discard_remote_context(mut self, discard: bool) -> Self {
+        self.discard_remote_context = discard;
         self
     }
 
@@ -277,7 +307,11 @@ where
 
         span.add_event("request.started".to_owned(), vec![]);
 
-        let cx = parent_cx.with_span(span);
+        let cx = if self.discard_remote_context {
+            Context::new().with_span(span)
+        } else {
+            parent_cx.with_span(span)
+        };
         let request_method = req.method().clone();
         let finish_state = Arc::new(Mutex::new(TracingFinishState {
             awaiting_stream: false,
@@ -396,5 +430,46 @@ mod tests {
         let tracer = NoopTracerProvider::new().tracer("test");
         let handler = Tracing::new(tracer);
         assert!(format!("{handler:?}").contains("Tracing"));
+    }
+
+    #[tokio::test]
+    async fn public_preset_discards_untrusted_remote_baggage() {
+        use opentelemetry::baggage::BaggageExt as _;
+        use opentelemetry::propagation::TextMapCompositePropagator;
+        use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
+
+        opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+            Box::new(TraceContextPropagator::new()),
+            Box::new(BaggagePropagator::new()),
+        ]));
+
+        #[handler]
+        async fn inspect_baggage() -> String {
+            Context::current()
+                .baggage()
+                .get("tenant")
+                .map(|v| v.as_str().to_owned())
+                .unwrap_or_else(|| "isolated".to_owned())
+        }
+
+        let tracer = NoopTracerProvider::new().tracer("test");
+        let public_service = Service::new(
+            Router::new()
+                .hoop(Tracing::public(tracer))
+                .get(inspect_baggage),
+        );
+        let body = TestClient::get("http://127.0.0.1:8698/")
+            .add_header("baggage", "tenant=spoofed-admin", true)
+            .add_header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                true,
+            )
+            .send(&public_service)
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert_eq!(body, "isolated");
     }
 }

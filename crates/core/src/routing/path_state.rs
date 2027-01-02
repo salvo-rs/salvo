@@ -485,12 +485,23 @@ pub(crate) fn normalize_request_path(path: &str) -> Option<Cow<'_, str>> {
     for part in &parts {
         normalized.push('/');
         let seg = part.as_str(path);
-        if seg.contains('/') {
+        if seg
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b'/' | b'%' | b'?' | b'#'))
+        {
             for ch in seg.chars() {
-                if ch == '/' {
-                    normalized.push_str("%2F");
-                } else {
-                    normalized.push(ch);
+                match ch {
+                    '/' => normalized.push_str("%2F"),
+                    '%' => normalized.push_str("%25"),
+                    '?' => normalized.push_str("%3F"),
+                    '#' => normalized.push_str("%23"),
+                    c if c.is_ascii_control() => {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut normalized,
+                            format_args!("%{:02X}", c as u8),
+                        );
+                    }
+                    c => normalized.push(c),
                 }
             }
         } else {
@@ -785,10 +796,23 @@ mod tests {
             normalize_request_path("/%61%64%6d%69%6e").as_deref(),
             Some("/admin")
         );
-        // Intra-segment `%2F` stays a single segment rather than becoming `/public/...`.
+        // Intra-segment `%2F` stays a single segment rather than becoming `/public/...`,
+        // and must remain distinct from double-encoded `%252F` (`"a%2Fb"` vs `"a/b"`).
         assert_eq!(
             normalize_request_path("/public%2F..%2Fadmin").as_deref(),
             Some("/public%2F..%2Fadmin")
+        );
+        assert_eq!(
+            normalize_request_path("/files/a%2Fb").as_deref(),
+            Some("/files/a%2Fb")
+        );
+        assert_eq!(
+            normalize_request_path("/files/a%252Fb").as_deref(),
+            Some("/files/a%252Fb")
+        );
+        assert_eq!(
+            normalize_request_path("/files/a%3Fb%23c").as_deref(),
+            Some("/files/a%3Fb%23c")
         );
         assert_eq!(normalize_request_path("/foo\\bar"), None);
         assert_eq!(normalize_request_path("/foo%00bar"), None);

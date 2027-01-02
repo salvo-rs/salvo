@@ -1606,9 +1606,11 @@ impl Request {
 
     /// Get queries reference.
     pub fn queries(&self) -> &MultiMap<String, String> {
+        const DEFAULT_MAX_QUERY_FIELDS: usize = 2_048;
         self.queries.get_or_init(|| {
             form_urlencoded::parse(self.uri.query().unwrap_or_default().as_bytes())
                 .into_owned()
+                .take(DEFAULT_MAX_QUERY_FIELDS)
                 .collect()
         })
     }
@@ -2022,6 +2024,7 @@ impl Request {
                 || form.parts > limits.max_parts
                 || form.file_parts > limits.max_files
                 || form.max_part_headers > limits.max_part_headers
+                || form.urlencoded_fields > limits.max_urlencoded_fields
             {
                 return Err(ParseError::PayloadTooLarge);
             }
@@ -2031,7 +2034,10 @@ impl Request {
                 .filter(is_form_content_type)
                 .ok_or(ParseError::NotFormData)?;
             if ctype.subtype() == mime::WWW_FORM_URLENCODED {
-                let form = FormData::from_urlencoded(self.payload_with_max_size(max_size).await?);
+                let form = FormData::from_urlencoded(
+                    self.payload_with_max_size(max_size).await?,
+                    limits.max_urlencoded_fields,
+                )?;
                 return self.cache_form_result(Ok(form), true);
             }
             #[cfg(not(feature = "multipart"))]
