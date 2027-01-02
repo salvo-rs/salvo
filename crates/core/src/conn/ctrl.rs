@@ -32,7 +32,6 @@ struct Inner {
     // Reuse the connection state already exposed on Request. Request dispatch
     // needs no additional extension insertion, certificate clone, or synchronization.
     // Boxing keeps connections without TLS from reserving a full TlsInfo.
-    #[cfg(feature = "rustls")]
     tls_info: std::sync::OnceLock<Box<super::TlsInfo>>,
 }
 
@@ -61,7 +60,6 @@ impl ConnCtrl {
                 relax: AtomicBool::new(false),
                 protocol: AtomicU8::new(0),
                 upgrades: std::sync::OnceLock::new(),
-                #[cfg(feature = "rustls")]
                 tls_info: std::sync::OnceLock::new(),
             }),
         }
@@ -127,13 +125,18 @@ impl ConnCtrl {
         }
     }
 
-    #[cfg(feature = "rustls")]
+    #[cfg(any(
+        feature = "rustls",
+        feature = "quinn",
+        feature = "openssl",
+        feature = "native-tls",
+        test
+    ))]
     pub(crate) fn set_tls_info(&self, info: super::TlsInfo) {
         self.set_tls_protocol(info.alpn_protocol());
         let _ = self.inner.tls_info.set(Box::new(info));
     }
 
-    #[cfg(feature = "rustls")]
     pub(crate) fn tls_info(&self) -> Option<&super::TlsInfo> {
         self.inner.tls_info.get().map(Box::as_ref)
     }

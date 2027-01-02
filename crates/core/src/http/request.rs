@@ -1223,12 +1223,13 @@ impl Request {
 
     /// Borrows TLS metadata from the connection serving this request.
     ///
-    /// Available after a successful handshake on `RustlsListener`
-    /// and Rustls-backed `QuinnListener`
-    /// connections, including TLS without client authentication. An empty
+    /// Available after a successful handshake on `RustlsListener`,
+    /// Rustls-backed `QuinnListener`, `OpensslListener`, and `NativeTlsListener`
+    /// connections, including TLS without client authentication (`native-tls` 0.2
+    /// does not expose the negotiated SNI server name). An empty
     /// [`peer_certificates`](crate::conn::TlsInfo::peer_certificates) slice means
-    /// no client certificate was supplied. Returns `None` for plain HTTP, other
-    /// TLS backends, and requests without connection metadata (such as TestClient).
+    /// no client certificate was supplied. Returns `None` for plain HTTP and
+    /// requests without connection metadata (such as TestClient).
     ///
     /// The certificates describe the direct TLS peer. If a proxy terminates TLS,
     /// they do not describe the original client. Reading this information performs
@@ -1241,14 +1242,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn tls_info(&self) -> Option<&crate::conn::TlsInfo> {
-        #[cfg(feature = "rustls")]
-        {
-            self.conn_ctrl.as_ref()?.tls_info()
-        }
-        #[cfg(not(feature = "rustls"))]
-        {
-            None
-        }
+        self.conn_ctrl.as_ref()?.tls_info()
     }
 
     /// Sets the maximum allowed body size for this request.

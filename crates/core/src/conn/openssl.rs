@@ -49,7 +49,17 @@ mod tests {
             tls_stream.write_i32(518).await.unwrap();
         });
 
-        let Accepted { mut stream, .. } = acceptor.accept(None).await.unwrap();
+        let Accepted {
+            mut stream,
+            conn_ctrl,
+            ..
+        } = acceptor.accept(None).await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 518);
+        assert_eq!(
+            conn_ctrl
+                .tls_info()
+                .and_then(|info| info.server_name()),
+            Some("testserver.com")
+        );
     }
 }

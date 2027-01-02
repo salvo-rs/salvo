@@ -42,6 +42,8 @@ pub struct Service {
     /// The allowed media types of this service.
     allowed_media_types: Arc<Vec<Mime>>,
     reject_dot_segments: bool,
+    reject_encoded_backslashes: bool,
+    enforce_sni_host_match: bool,
     compiled_state: OnceLock<Arc<HyperHandlerState>>,
 }
 
@@ -53,6 +55,11 @@ impl Debug for Service {
             .field("hoops", &self.hoops.len())
             .field("allowed_media_types", &self.allowed_media_types.len())
             .field("reject_dot_segments", &self.reject_dot_segments)
+            .field(
+                "reject_encoded_backslashes",
+                &self.reject_encoded_backslashes,
+            )
+            .field("enforce_sni_host_match", &self.enforce_sni_host_match)
             .finish()
     }
 }
@@ -70,6 +77,8 @@ impl Service {
             hoops: vec![],
             allowed_media_types: Arc::new(vec![]),
             reject_dot_segments: false,
+            reject_encoded_backslashes: false,
+            enforce_sni_host_match: false,
             compiled_state: OnceLock::new(),
         }
     }
@@ -204,6 +213,35 @@ impl Service {
         self
     }
 
+    /// Rejects requests whose URI path contains percent-encoded backslashes (`%5c` / `%5C`)
+    /// with `400 Bad Request` before route matching.
+    ///
+    /// Raw `\` bytes are always rejected; enable this option when downstream route handlers
+    /// pass extracted path parameters into Windows filesystem APIs where `\` acts as a path
+    /// separator.
+    #[inline]
+    #[must_use]
+    pub fn reject_encoded_backslashes(mut self, reject: bool) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.reject_encoded_backslashes = reject;
+        self
+    }
+
+    /// Rejects TLS requests whose HTTP `Host` / `:authority` does not match the negotiated
+    /// TLS SNI `server_name` with `421 Misdirected Request` (RFC 9110 §15.5.20).
+    ///
+    /// Disabled (`false`) by default so origins behind TLS-re-encrypting CDNs with a
+    /// distinct origin SNI remain compatible. Enable this on public multi-domain or
+    /// wildcard-certificate listeners to prevent HTTP/2 connection coalescing and domain
+    /// fronting across hostnames.
+    #[inline]
+    #[must_use]
+    pub fn enforce_sni_host_match(mut self, enforce: bool) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.enforce_sni_host_match = enforce;
+        self
+    }
+
     /// Initialize the cached routing plan if necessary and report its coverage.
     #[must_use]
     pub fn router_compilation(&self) -> RouterCompilation {
@@ -222,6 +260,8 @@ impl Service {
                     hoops: Arc::from(self.hoops.as_slice()),
                     allowed_media_types: self.allowed_media_types.clone(),
                     reject_dot_segments: self.reject_dot_segments,
+                    reject_encoded_backslashes: self.reject_encoded_backslashes,
+                    enforce_sni_host_match: self.enforce_sni_host_match,
                 })
             })
             .clone()
@@ -253,12 +293,13 @@ impl Service {
     #[inline]
     pub async fn handle(&self, request: impl Into<Request> + Send) -> Response {
         let request = request.into();
+        let conn_ctrl = request.conn_ctrl().cloned().unwrap_or_default();
         self.hyper_handler(
             request.local_addr.clone(),
             request.remote_addr.clone(),
             request.scheme.clone(),
             None,
-            ConnCtrl::new(),
+            conn_ctrl,
             None,
         )
         .handle(request)
@@ -284,10 +325,13 @@ pub(crate) struct HyperHandlerState {
     pub(crate) hoops: Arc<[Arc<dyn Handler>]>,
     pub(crate) allowed_media_types: Arc<Vec<Mime>>,
     pub(crate) reject_dot_segments: bool,
+    pub(crate) reject_encoded_backslashes: bool,
+    pub(crate) enforce_sni_host_match: bool,
 }
 
 enum RouteMiss {
     InvalidAuthority,
+    MisdirectedRequest,
     InvalidPath,
     NotFound,
     MethodNotAllowed(Vec<Method>),
@@ -327,16 +371,75 @@ fn has_invalid_authority(req: &Request) -> bool {
     false
 }
 
+fn has_sni_host_mismatch(req: &Request, conn: &ConnCtrl) -> bool {
+    let Some(tls_info) = req.tls_info().or_else(|| conn.tls_info()) else {
+        return false;
+    };
+    let Some(sni) = tls_info.server_name() else {
+        return false;
+    };
+    let sni_host = sni.trim_end_matches('.');
+    if sni_host.is_empty() || req.has_ambiguous_authority() {
+        return true;
+    }
+
+    let uri_host = req.raw_uri().authority().map(|auth| {
+        auth.host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+    });
+
+    let header_host = match req.headers().get(http::header::HOST) {
+        Some(val) if val.is_empty() => None,
+        Some(val) => {
+            let Some(parsed) = crate::http::request::parse_valid_host_header(val) else {
+                return true;
+            };
+            Some(
+                parsed
+                    .host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_owned(),
+            )
+        }
+        None => None,
+    };
+
+    if uri_host.is_none() && header_host.is_none() {
+        return true;
+    }
+    if let Some(uh) = uri_host
+        && !uh.eq_ignore_ascii_case(sni_host)
+    {
+        return true;
+    }
+    if let Some(ref hh) = header_host
+        && !hh.eq_ignore_ascii_case(sni_host)
+    {
+        return true;
+    }
+    false
+}
+
 impl HyperHandlerState {
     async fn route(&self, req: &mut Request, conn: &ConnCtrl) -> Result<FlowCtrl, RouteMiss> {
         if has_invalid_authority(req) {
             return Err(RouteMiss::InvalidAuthority);
         }
+        if self.enforce_sni_host_match && has_sni_host_mismatch(req, conn) {
+            return Err(RouteMiss::MisdirectedRequest);
+        }
         let (result, mut params) = match &self.compiled_router {
             RoutingPlan::Full(compiled) => {
-                let mut path_state =
-                    PathState::for_service(req.raw_uri().path(), self.reject_dot_segments)
-                        .ok_or(RouteMiss::InvalidPath)?;
+                let mut path_state = PathState::for_service_with_options(
+                    req.raw_uri().path(),
+                    self.reject_dot_segments,
+                    self.reject_encoded_backslashes,
+                )
+                .ok_or(RouteMiss::InvalidPath)?;
                 let matched = compiled.match_for_service(req, &mut path_state);
                 let params = path_state.params;
                 let result = match matched {
@@ -401,8 +504,12 @@ impl HyperHandlerState {
         path: &str,
         plan: &PartialRouter,
     ) -> Result<(Option<Arc<[Arc<dyn Handler>]>>, PathParams), RouteMiss> {
-        let mut path_state =
-            PathState::for_service(path, self.reject_dot_segments).ok_or(RouteMiss::InvalidPath)?;
+        let mut path_state = PathState::for_service_with_options(
+            path,
+            self.reject_dot_segments,
+            self.reject_encoded_backslashes,
+        )
+        .ok_or(RouteMiss::InvalidPath)?;
         #[cfg(feature = "matched-path")]
         {
             path_state.record_matched_parts = plan.needs_matched_parts();
@@ -545,10 +652,14 @@ impl HyperHandler {
                     res.status_code.get_or_insert(StatusCode::OK);
                 }
                 Err(miss) => {
-                    let (status, bad_request_brief) = match miss {
+                    let (status, error_brief) = match miss {
                         RouteMiss::InvalidAuthority => {
                             (StatusCode::BAD_REQUEST, "invalid request authority")
                         }
+                        RouteMiss::MisdirectedRequest => (
+                            StatusCode::MISDIRECTED_REQUEST,
+                            "request host does not match TLS SNI",
+                        ),
                         RouteMiss::InvalidPath => (StatusCode::BAD_REQUEST, "invalid request path"),
                         RouteMiss::NotFound => (StatusCode::NOT_FOUND, ""),
                         RouteMiss::MethodNotAllowed(methods) => {
@@ -566,11 +677,12 @@ impl HyperHandler {
                         ctrl.call_next(&mut req, &mut depot, &mut res).await;
                         res.status_code.get_or_insert(status);
                     }
-                    if status == StatusCode::BAD_REQUEST
-                        && res.status_code == Some(status)
-                        && res.body.is_none()
-                    {
-                        res.render(StatusError::bad_request().brief(bad_request_brief));
+                    if res.status_code == Some(status) && res.body.is_none() {
+                        if status == StatusCode::BAD_REQUEST {
+                            res.render(StatusError::bad_request().brief(error_brief));
+                        } else if status == StatusCode::MISDIRECTED_REQUEST {
+                            res.render(StatusError::misdirected_request().brief(error_brief));
+                        }
                     }
                 }
             }
@@ -2114,5 +2226,133 @@ mod tests {
         assert_eq!(res.status_code, Some(StatusCode::OK));
         #[cfg(feature = "cookie")]
         assert!(res.cookies.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn enforce_sni_host_match_returns_421_on_mismatch_and_allows_matching_host() {
+        use hyper::service::Service as _;
+
+        use super::{ReqBody, Scheme, SocketAddr};
+
+        #[handler]
+        async fn tenant_handler(req: &mut Request, res: &mut Response) {
+            let sni = req
+                .tls_info()
+                .and_then(|info| info.server_name())
+                .unwrap_or("none");
+            res.render(format!("sni={sni}"));
+        }
+
+        let service =
+            Service::new(Router::with_path("api").get(tenant_handler)).enforce_sni_host_match(true);
+
+        let tls_conn = ConnCtrl::new();
+        tls_conn.set_tls_info(crate::conn::TlsInfo {
+            peer_certificates: Vec::new(),
+            server_name: Some("tenant-a.example.com".into()),
+            alpn_protocol: Some(b"h2".to_vec()),
+        });
+
+        let handler = service.hyper_handler(
+            SocketAddr::Unknown,
+            SocketAddr::Unknown,
+            Scheme::HTTPS,
+            None,
+            tls_conn,
+            None,
+        );
+
+        // Matching Host (including port & case/trailing-dot normalization) succeeds with 200.
+        for valid_host in [
+            "tenant-a.example.com",
+            "Tenant-A.Example.COM:8443",
+            "tenant-a.example.com.:443",
+        ] {
+            let ok_req = hyper::Request::builder()
+                .uri("/api")
+                .header(http::header::HOST, valid_host)
+                .body(ReqBody::None)
+                .unwrap();
+            let ok_res = handler.call(ok_req).await.unwrap();
+            assert_eq!(ok_res.status(), StatusCode::OK, "host={valid_host}");
+        }
+
+        // Mismatched Host, mismatched `:authority`, missing Host, or conflicting absolute-form
+        // URI + Host all fail closed with `421 Misdirected Request`.
+        let mismatch_host = hyper::Request::builder()
+            .uri("/api")
+            .header(http::header::HOST, "tenant-b.example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        let res = handler.call(mismatch_host).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let mismatch_h2_authority = hyper::Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("https://tenant-b.example.com/api")
+            .body(ReqBody::None)
+            .unwrap();
+        let res = handler.call(mismatch_h2_authority).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let smuggled_absolute = hyper::Request::builder()
+            .uri("https://tenant-a.example.com/api")
+            .header(http::header::HOST, "tenant-b.example.com")
+            .body(ReqBody::None)
+            .unwrap();
+        let res = handler.call(smuggled_absolute).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let missing_host = hyper::Request::builder()
+            .uri("/api")
+            .body(ReqBody::None)
+            .unwrap();
+        let res = handler.call(missing_host).await.unwrap();
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn reject_encoded_backslashes_blocks_percent_5c_in_full_and_dynamic_routers() {
+        #[handler]
+        async fn file_echo(req: &mut Request, res: &mut Response) {
+            let name = req.param::<String>("name").unwrap_or_default();
+            res.render(name);
+        }
+
+        fn always_true(_: &mut Request, _: &mut super::PathState<'_>) -> bool {
+            true
+        }
+
+        // Test both compiled (`Full`) and opaque-filter (`Partial` / dynamic) routing plans.
+        for dynamic in [false, true] {
+            let router = if dynamic {
+                Router::with_path("files/{name}")
+                    .filter(crate::routing::filters::FnFilter(always_true))
+                    .get(file_echo)
+            } else {
+                Router::with_path("files/{name}").get(file_echo)
+            };
+            let service = Service::new(router).reject_encoded_backslashes(true);
+
+            for bad in [
+                "/files/..%5csecret.txt",
+                "/files/..%5Csecret.txt",
+                "/files/sub%5cfile.txt",
+            ] {
+                let mut req = Request::new();
+                *req.uri_mut() = bad.parse().unwrap();
+                let res = service.handle(req).await;
+                assert_eq!(
+                    res.status_code,
+                    Some(StatusCode::BAD_REQUEST),
+                    "dynamic={dynamic} bad={bad}"
+                );
+            }
+
+            let mut ok_req = Request::new();
+            *ok_req.uri_mut() = "/files/report.txt".parse().unwrap();
+            let ok_res = service.handle(ok_req).await;
+            assert_eq!(ok_res.status_code, Some(StatusCode::OK));
+        }
     }
 }
