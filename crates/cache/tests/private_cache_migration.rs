@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
+use salvo_cache::{Cache, CacheStore, CachedBody, CachedEntry, RequestIssuer};
 #[cfg(feature = "moka-store")]
-use salvo_cache::MokaStore;
-use salvo_cache::{Cache, CacheIssuer, CacheStore, CachedBody, CachedEntry, RequestIssuer};
-use salvo_core::bytes::Bytes;
+use salvo_cache::{CacheIssuer, MokaStore};
 use salvo_core::http::header::AUTHORIZATION;
 use salvo_core::http::{HeaderMap, StatusCode};
 use salvo_core::prelude::*;
