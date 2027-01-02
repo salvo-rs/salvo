@@ -14,9 +14,23 @@ No advisory exception or publication policy is changed by this evidence refresh.
 
 Pass `--evidence-dir DIRECTORY` to `.github/scripts/audit_lockfile.py` to save the
 raw JSON/stderr, actual lockfile, lockfile SHA-256, RustSec database commit,
-command, original exit code, and a machine-readable outcome. Security CI uploads
+command, original exit code, active policy, and a machine-readable outcome. Security CI uploads
 these files even on failure for each workspace and the isolated default JWT
 consumer. `tool_error` means no complete report was available, not zero findings.
+
+By default `--policy warning-only` is used so CI records evidence and emits GitHub
+Actions warnings while returning exit code `0`. Pre-release verification or strict
+downstream gates can opt into fail-closed enforcement without modifying CI scripts:
+
+- `--policy deny-vulnerabilities`: exits `1` when unignored security vulnerability
+  advisories (`vulnerabilities.found`) are reported, and `2` on `tool_error` /
+  incomplete audit output (non-vulnerability warnings still emit `::warning` and
+  exit `0`).
+- `--policy deny-unsound`: exits `1` on unignored vulnerability advisories or
+  `unsound` warnings, and `2` on `tool_error`.
+- `--policy deny-findings`: exits `1` on any vulnerability or warning finding
+  (including `unsound`, `yanked`, `unmaintained`, or `notice`), and `2` on
+  `tool_error`.
 
 The checked-in [2026-11-09 summary](security-audits/2026-11-09.json) records fresh
 lockfiles audited with cargo-audit 0.22.0 and Rust 1.99.1, using RustSec DB
