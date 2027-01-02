@@ -27,6 +27,7 @@ oidc = [
     "dep:hyper-util",
     "dep:http-body-util",
     "dep:rustls",
+    "dep:tower",
 ]
 aws-lc-rs = [
     "hyper-rustls?/aws-lc-rs",
@@ -64,6 +65,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tower = { workspace = true, optional = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

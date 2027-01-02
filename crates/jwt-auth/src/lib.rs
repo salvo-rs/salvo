@@ -289,6 +289,16 @@ pub enum JwtAuthError {
     #[cfg_attr(docsrs, doc(cfg(feature = "oidc")))]
     #[error("OIDC audience must be configured")]
     MissingOidcAudience,
+    /// OIDC endpoint resolved to or specified a non-global IP address blocked by SSRF policy.
+    #[cfg(feature = "oidc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "oidc")))]
+    #[error("OIDC endpoint address rejected by non-global IP policy: {0}")]
+    DisallowedOidcAddress(String),
+    /// Custom OIDC `http_client` cannot be combined with `reject_non_global_ips(true)`.
+    #[cfg(feature = "oidc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "oidc")))]
+    #[error("custom OIDC http_client cannot be combined with reject_non_global_ips(true)")]
+    IncompatibleOidcClientConfig,
     /// Decoding of JWKS error
     #[error("Decoding of JWKS error")]
     DecodeError(#[from] base64::DecodeError),
@@ -324,10 +334,8 @@ impl JwtAuthError {
     #[must_use]
     pub fn is_transient_upstream_error(&self) -> bool {
         match self {
-            Self::ClientError(_)
-            | Self::Hyper(_)
-            | Self::OidcHttpTimeout
-            | Self::OidcBodyRead(_) => true,
+            Self::ClientError(err) => !oidc::has_disallowed_address_cause(err),
+            Self::Hyper(_) | Self::OidcHttpTimeout | Self::OidcBodyRead(_) => true,
             Self::OidcHttpStatus(status) => {
                 status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
             }
