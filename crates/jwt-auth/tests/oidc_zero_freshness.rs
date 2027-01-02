@@ -72,6 +72,7 @@ async fn check(policy: &'static str) -> bool {
     let decoder = OidcDecoder::builder(&issuer)
         .audience("client")
         .allow_symmetric_jwks(true)
+        .allow_non_global_ips(true)
         .http_client(client)
         .build()
         .await

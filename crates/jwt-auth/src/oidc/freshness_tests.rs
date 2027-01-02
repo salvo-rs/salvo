@@ -102,6 +102,7 @@ impl Origin {
         OidcDecoder::builder(&self.issuer)
             .audience("client")
             .allow_symmetric_jwks(true)
+            .allow_non_global_ips(true)
             .http_client(super::tests::test_http_client())
             .build()
             .await

@@ -356,6 +356,13 @@ impl RateIssuer for ForwardedHeaderIssuer {
 /// encountered before a client address ends that chain's trust and falls back
 /// to the direct connection IP rather than consulting addresses to its left.
 ///
+/// By default, resolved IPv6 client addresses (whether extracted from trusted forwarded
+/// headers or from `req.remote_addr()`) are masked to `/64` subnet prefixes
+/// ([`DEFAULT_IPV6_SUBNET_PREFIX`]) so clients rotating SLAAC privacy addresses within a
+/// single `/64` allocation share one rate-limit bucket, matching [`RemoteIpIssuer`]. Use
+/// [`TrustedProxyIssuer::per_host`] (or `.ipv6_prefix(128)`) when exact `/128` IPv6 host
+/// tracking is required.
+///
 /// # When to use it
 ///
 /// - Your application is normally reachable only through a reverse proxy / load balancer (nginx,
@@ -382,15 +389,26 @@ impl RateIssuer for ForwardedHeaderIssuer {
 ///     BasicQuota::per_minute(100),
 /// );
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TrustedProxyIssuer {
     trusted_proxies: HashSet<IpAddr>,
-    ipv6_prefix: Option<u8>,
+    ipv6_prefix: u8,
+}
+
+impl Default for TrustedProxyIssuer {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            trusted_proxies: HashSet::new(),
+            ipv6_prefix: DEFAULT_IPV6_SUBNET_PREFIX,
+        }
+    }
 }
 
 impl TrustedProxyIssuer {
     /// Create a `TrustedProxyIssuer` that only honours forwarded headers
-    /// for requests coming from one of the given proxy addresses.
+    /// for requests coming from one of the given proxy addresses, masking
+    /// resolved IPv6 client addresses to `/64` subnets by default.
     ///
     /// An empty proxy list makes the issuer behave like [`RemoteIpIssuer`] —
     /// no header is ever trusted.
@@ -407,18 +425,26 @@ impl TrustedProxyIssuer {
                 .into_iter()
                 .map(|addr| addr.into().to_canonical())
                 .collect(),
-            ipv6_prefix: None,
+            ipv6_prefix: DEFAULT_IPV6_SUBNET_PREFIX,
         }
     }
 
-    /// Mask resolved IPv6 client addresses to `prefix` bits (`1..=128`, typically `64`)
+    /// Mask resolved IPv6 client addresses to `prefix` bits (`1..=128`, default `64`)
     /// so rotating SLAAC/privacy addresses within the same IPv6 subnet share a single
     /// rate-limit bucket.
     #[inline]
     #[must_use]
     pub fn ipv6_prefix(mut self, prefix: u8) -> Self {
-        self.ipv6_prefix = Some(prefix.clamp(1, 128));
+        self.ipv6_prefix = prefix.clamp(1, 128);
         self
+    }
+
+    /// Track individual IPv6 hosts at full `/128` precision rather than `/64` subnet
+    /// granularity.
+    #[inline]
+    #[must_use]
+    pub fn per_host(self) -> Self {
+        self.ipv6_prefix(128)
     }
 
     /// Returns true if the given IP is one of the configured proxies.
@@ -444,10 +470,7 @@ impl RateIssuer for TrustedProxyIssuer {
         } else {
             remote_ip
         };
-        match (resolved, self.ipv6_prefix) {
-            (Some(ip), Some(prefix)) => Some(mask_ip_prefix(ip, prefix)),
-            (other, _) => other,
-        }
+        resolved.map(|ip| mask_ip_prefix(ip, self.ipv6_prefix))
     }
 }
 
@@ -1192,9 +1215,9 @@ mod tests {
             RemoteIpIssuer::per_host().issue(&mut req_b, &depot).await
         );
 
-        // TrustedProxyIssuer with `.ipv6_prefix(64)` masks forwarded IPv6 clients to `/64`.
-        let proxy_issuer =
-            TrustedProxyIssuer::new(["10.0.0.5".parse::<IpAddr>().unwrap()]).ipv6_prefix(64);
+        // TrustedProxyIssuer defaults to `/64` IPv6 subnet grouping, while `.per_host()` opts
+        // into exact `/128` host keys.
+        let proxy_issuer = TrustedProxyIssuer::new(["10.0.0.5".parse::<IpAddr>().unwrap()]);
         let mut proxied_1 =
             make_req_from_proxy("10.0.0.5", Some("2001:db8:1111:2222::aaaa, 10.0.0.5"), None);
         let mut proxied_2 =
@@ -1206,6 +1229,14 @@ mod tests {
         assert_eq!(
             proxy_issuer.issue(&mut proxied_1, &depot).await,
             proxy_issuer.issue(&mut proxied_2, &depot).await
+        );
+        assert_ne!(
+            proxy_issuer
+                .clone()
+                .per_host()
+                .issue(&mut proxied_1, &depot)
+                .await,
+            proxy_issuer.per_host().issue(&mut proxied_2, &depot).await
         );
     }
 }

@@ -93,6 +93,7 @@ async fn aged_jwks_refreshes_before_reusing_a_revoked_signing_key() {
     let decoder = OidcDecoder::builder(&issuer)
         .audience("client")
         .allow_symmetric_jwks(true)
+        .allow_non_global_ips(true)
         .http_client(client)
         .build()
         .await

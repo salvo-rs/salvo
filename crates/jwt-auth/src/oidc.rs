@@ -473,8 +473,9 @@ where
     /// Whether to enforce `https://` and reject non-global IP targets (loopback,
     /// RFC 1918 private, RFC 4193 ULA, link-local / cloud metadata `169.254.0.0/16`
     /// and `fe80::/10`, CGNAT, NAT64-embedded private IPs, and DNS rebinding to
-    /// non-global addresses). Disabled by default so internal enterprise IdPs remain
-    /// reachable unless opted in for untrusted/multi-tenant issuer configurations.
+    /// non-global addresses). Enabled (`true`) by default; use
+    /// [`Self::allow_non_global_ips`]`(true)` (or [`Self::reject_non_global_ips`]`(false)`)
+    /// to opt out for trusted internal enterprise IdPs or custom HTTP clients.
     pub reject_non_global_ips: bool,
 }
 impl<T: AsRef<str>> Debug for DecoderBuilder<T> {
@@ -501,10 +502,15 @@ where
             validation: None,
             audiences: None,
             allow_symmetric_jwks: false,
-            reject_non_global_ips: false,
+            reject_non_global_ips: true,
         }
     }
-    /// Set the http client for the decoder.
+    /// Set a custom HTTP client for the decoder.
+    ///
+    /// Because a custom [`HyperClient`] supplies its own connector and DNS resolver, it cannot
+    /// be combined with the default [`Self::reject_non_global_ips`]`(true)` SSRF guard unless
+    /// you explicitly acknowledge opting out via [`Self::allow_non_global_ips`]`(true)` (or
+    /// [`Self::reject_non_global_ips`]`(false)`).
     #[must_use]
     pub fn http_client(mut self, client: HyperClient) -> Self {
         self.http_client = Some(client);
@@ -561,13 +567,21 @@ where
     /// non-global IPv4, and DNS responses resolving to any non-global address) on
     /// both OIDC discovery and JWKS fetches.
     ///
-    /// Enable this in multi-tenant deployments where `issuer` URLs can be supplied
-    /// or influenced by untrusted tenants. Cannot be combined with a custom
-    /// [`Self::http_client`].
+    /// **Enabled (`true`) by default.** Call `.reject_non_global_ips(false)` or
+    /// [`Self::allow_non_global_ips`]`(true)` only for trusted internal/private-network
+    /// enterprise OIDC providers or when supplying a custom [`Self::http_client`].
     #[must_use]
     pub fn reject_non_global_ips(mut self, reject: bool) -> Self {
         self.reject_non_global_ips = reject;
         self
+    }
+
+    /// Explicitly allow non-global IP destinations and plain `http://` discovery/JWKS
+    /// URLs (inverse of [`Self::reject_non_global_ips`]) for trusted internal enterprise
+    /// IdPs or custom [`Self::http_client`] transports.
+    #[must_use]
+    pub fn allow_non_global_ips(self, allow: bool) -> Self {
+        self.reject_non_global_ips(!allow)
     }
 
     /// Build a `OidcDecoder`.
@@ -1411,6 +1425,7 @@ mod tests {
                 let decoder = OidcDecoder::builder(issuer)
                     .audience("test-client")
                     .allow_symmetric_jwks(true)
+                    .allow_non_global_ips(true)
                     .http_client(test_http_client())
                     .build().await.unwrap();
                 assert!(decoder.get_kid_retry("cached").await.is_ok());
@@ -1490,6 +1505,7 @@ mod tests {
             let decoder = OidcDecoder::builder(issuer.clone())
                 .audience("test-client")
                 .allow_symmetric_jwks(true)
+                .allow_non_global_ips(true)
                 .http_client(test_http_client())
                 .build()
                 .await
@@ -1567,6 +1583,7 @@ mod tests {
                 }
             });
             let result = OidcDecoder::builder(&configured).audience("test-client")
+                .allow_non_global_ips(true)
                 .http_client(test_http_client()).build().await;
             server.abort();
             let expected = matches!(mode, "match" | "tenant");
@@ -1729,6 +1746,7 @@ mod tests {
         let decoder = OidcDecoder::builder(issuer)
             .audience("test-client")
             .allow_symmetric_jwks(true)
+            .allow_non_global_ips(true)
             .http_client(client)
             .build()
             .await
@@ -1995,6 +2013,7 @@ mod tests {
         let decoder = OidcDecoder::builder(&issuer)
             .audience("test-client")
             .allow_symmetric_jwks(true)
+            .allow_non_global_ips(true)
             .http_client(test_http_client())
             .build()
             .await
@@ -2055,6 +2074,7 @@ mod tests {
         let decoder = OidcDecoder::builder(&issuer)
             .audience("test-client")
             .allow_symmetric_jwks(true)
+            .allow_non_global_ips(true)
             .http_client(test_http_client())
             .build()
             .await
@@ -2139,6 +2159,7 @@ mod tests {
         let decoder = OidcDecoder::builder(&issuer)
             .audience("test-client")
             .allow_symmetric_jwks(true)
+            .allow_non_global_ips(true)
             .http_client(test_http_client())
             .build()
             .await
@@ -2235,6 +2256,7 @@ mod tests {
         let _ = crate::install_crypto_provider();
         let bad_issuer_err = OidcDecoder::builder("https://user@issuer.example")
             .audience("test-client")
+            .allow_non_global_ips(true)
             .http_client(test_http_client())
             .build()
             .await
@@ -2282,6 +2304,7 @@ mod tests {
 
             let err = OidcDecoder::builder(&issuer)
                 .audience("test-client")
+                .allow_non_global_ips(true)
                 .http_client(test_http_client())
                 .build()
                 .await
@@ -2402,10 +2425,13 @@ mod tests {
             );
         }
 
-        // Combining `reject_non_global_ips(true)` with a custom `http_client` fails closed.
+        // Default `OidcDecoder::builder` / `OidcDecoder::new` enforce `reject_non_global_ips(true)`
+        // automatically: combining with a custom `http_client` without `.allow_non_global_ips(true)`
+        // fails closed, and plain HTTP or non-global literal/localhost issuers are rejected before
+        // connecting.
+        assert!(OidcDecoder::builder("https://issuer.example").reject_non_global_ips);
         let incompatible = OidcDecoder::builder("https://issuer.example")
             .audience("test-client")
-            .reject_non_global_ips(true)
             .http_client(test_http_client())
             .build()
             .await
@@ -2416,11 +2442,8 @@ mod tests {
         ));
         assert!(!incompatible.is_transient_upstream_error());
 
-        // Plain HTTP and literal private/loopback/localhost issuers are rejected before connecting.
-        let http_err = OidcDecoder::builder("http://issuer.example")
-            .audience("test-client")
-            .reject_non_global_ips(true)
-            .build()
+        // Plain HTTP and literal private/loopback/localhost issuers are rejected by default.
+        let http_err = OidcDecoder::new("http://issuer.example", "test-client")
             .await
             .unwrap_err();
         assert!(matches!(http_err, JwtAuthError::DiscoverError));
@@ -2433,10 +2456,7 @@ mod tests {
             "https://localhost:8443",
             "https://idp.localhost",
         ] {
-            let err = OidcDecoder::builder(bad_issuer)
-                .audience("test-client")
-                .reject_non_global_ips(true)
-                .build()
+            let err = OidcDecoder::new(bad_issuer, "test-client")
                 .await
                 .unwrap_err();
             assert!(
