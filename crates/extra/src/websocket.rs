@@ -2980,13 +2980,13 @@ mod tests {
                 let tx = self.result_tx.lock().unwrap().take().unwrap();
                 WebSocketUpgrade::new()
                     .ping_interval(Duration::from_millis(50))
-                    .pong_timeout(Duration::from_millis(200))
+                    .pong_timeout(Duration::from_secs(5))
                     .upgrade(req, res, move |mut ws| async move {
                         ready.await.unwrap();
                         let mut send_err = String::new();
-                        for _ in 0..20 {
+                        for _ in 0..600 {
                             match ws.send(Message::text("tick")).await {
-                                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+                                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
                                 Err(err) => {
                                     send_err = err.to_string();
                                     break;
@@ -3040,21 +3040,30 @@ mod tests {
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
                 .await;
 
-        // Two 600 KiB frames exceed MAX_BUFFERED_INBOUND_BYTES (1 MiB).
-        let payload = vec![0xAB_u8; 600 * 1024];
-        client
-            .send(protocol::Message::binary(payload.clone()))
-            .await
-            .unwrap();
-        client
-            .send(protocol::Message::binary(payload))
-            .await
-            .unwrap();
-        client.flush().await.unwrap();
+        // Release the server's sink-only loop before streaming 1.2 MiB so platforms
+        // with smaller loopback TCP windows (such as macOS, where default send+recv
+        // buffers are < 1.2 MiB) do not deadlock waiting for the peer to read from
+        // the kernel socket while `ws.send("tick")` drains frames into user-space
+        // `buffered_inbound` (`MAX_BUFFERED_INBOUND_BYTES` = 1 MiB).
         ready_tx.send(()).unwrap();
 
+        // Two 600 KiB frames exceed MAX_BUFFERED_INBOUND_BYTES (1 MiB).
+        let payload = vec![0xAB_u8; 600 * 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            client
+                .send(protocol::Message::binary(payload.clone()))
+                .await
+                .unwrap();
+            // The second send or flush may either succeed or observe the server's
+            // policy close once `MAX_BUFFERED_INBOUND_BYTES` overflows.
+            let _ = client.send(protocol::Message::binary(payload)).await;
+            let _ = client.flush().await;
+        })
+        .await
+        .expect("client 1.2 MiB send must not block on TCP window");
+
         let (send_err, first_len, second_err, ended) =
-            tokio::time::timeout(Duration::from_secs(3), result_rx)
+            tokio::time::timeout(Duration::from_secs(5), result_rx)
                 .await
                 .unwrap()
                 .unwrap();
