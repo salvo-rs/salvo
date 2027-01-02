@@ -577,7 +577,7 @@ struct InheritedFilterChild {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Extractible, EndpointArgRegister)]
 #[salvo(extract(default_source(from = "query")))]
 struct FlattenedQueryWithDefaults {
-    #[salvo(extract(flatten))]
+    #[salvo(extract(flatten(inherit)))]
     filter: InheritedFilterChild,
 }
 
@@ -1142,7 +1142,7 @@ struct DateRangeChild {
 #[salvo(extract(default_source(from = "body", parse = "json")))]
 struct ReportWithOptionalFlattenedRange {
     report_name: String,
-    #[salvo(extract(flatten))]
+    #[salvo(extract(flatten(inherit)))]
     range: Option<DateRangeChild>,
 }
 
@@ -1467,6 +1467,14 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
     }
 
     #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
+    struct DefaultIsolatedCtx {
+        #[salvo(extract(source(from = "header"), rename = "x-default-scope"))]
+        scope: String,
+        #[serde(default)]
+        shadow_role: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
     #[salvo(extract(default_source(from = "body", parse = "json")))]
     struct CreateWidgetReq {
         widget_name: String,
@@ -1474,17 +1482,21 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
         audit: IsolatedAuditCtx,
         #[salvo(extract(flatten(no_inherit)))]
         field_ctx: FieldIsolatedCtx,
+        #[salvo(extract(flatten))]
+        default_ctx: DefaultIsolatedCtx,
     }
 
     #[salvo_oapi::endpoint]
     async fn create_widget(payload: CreateWidgetReq) -> String {
         format!(
-            "{}:{}:{}:{}:{:?}",
+            "{}:{}:{}:{}:{:?}:{}:{:?}",
             payload.widget_name,
             payload.audit.request_id,
             payload.audit.internal_admin.0,
             payload.field_ctx.tenant,
             payload.field_ctx.elevated_role,
+            payload.default_ctx.scope,
+            payload.default_ctx.shadow_role,
         )
     }
 
@@ -1507,6 +1519,12 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
             .any(|p| p["name"] == "x-tenant" && p["in"] == "header"),
         "explicit header field in flatten(no_inherit) child must still register: {op}"
     );
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "x-default-scope" && p["in"] == "header"),
+        "explicit header field in plain flatten child must still register: {op}"
+    );
     let props = &op["requestBody"]["content"]["application/json"]["schema"]["properties"];
     assert!(
         props.get("widget_name").is_some(),
@@ -1519,5 +1537,9 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
     assert!(
         props.get("elevated_role").is_none(),
         "field-isolated child field leaked into OpenAPI requestBody: {props}"
+    );
+    assert!(
+        props.get("shadow_role").is_none(),
+        "plain flatten child field leaked into OpenAPI requestBody: {props}"
     );
 }

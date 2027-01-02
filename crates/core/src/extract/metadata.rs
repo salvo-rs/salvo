@@ -81,13 +81,13 @@ pub struct Metadata {
     pub name: &'static str,
     /// Default sources of all fields.
     pub default_sources: Vec<Source>,
-    /// Whether this struct inherits an outer container's `default_sources` when flattened via
-    /// `#[salvo(extract(flatten))]` and `self.default_sources` is empty.
+    /// Whether this struct permits inheriting an outer container's `default_sources` when
+    /// flattened via `#[salvo(extract(flatten(inherit)))]` and `self.default_sources` is empty.
     ///
-    /// Defaults to `true`. Set to `false` (via `#[salvo(extract(inherit_default_sources =
-    /// false))]` or `#[salvo(extract(no_inherit))]`) on context/internal structs so flattening
-    /// them into a `default_source(from = "body")` parent never exposes unannotated fields to
-    /// request-body mass assignment.
+    /// Defaults to `true` so an explicit `flatten(inherit)` on an enclosing field can propagate
+    /// defaults unless this struct opts out via `#[salvo(extract(no_inherit))]` (or
+    /// `#[salvo(extract(inherit_default_sources = false))]`). Plain `#[salvo(extract(flatten))]`
+    /// fields do not propagate parent `default_sources` by default.
     pub inherit_default_sources: bool,
     /// Fields of this type.
     pub fields: Vec<Field>,
@@ -360,7 +360,11 @@ pub struct Field {
     /// Whether the field is flattened; this field will be extracted from the request.
     pub flatten: bool,
     /// Whether this flattened field propagates the parent container's `default_sources` into
-    /// the child struct. Defaults to `true`.
+    /// the child struct when the child defines no `default_sources` of its own.
+    ///
+    /// Defaults to `false` (`no_inherit`) so unannotated fields on flattened sub-structs are not
+    /// exposed to parent `from = "body"` mass assignment unless explicitly opted into via
+    /// `#[salvo(extract(flatten(inherit)))]`.
     pub inherit_default_sources: bool,
     /// Whether serde supplies a default when this tuple field is absent.
     pub defaulted: bool,
@@ -393,7 +397,7 @@ impl Field {
             value_delimiter: None,
             decl_name,
             flatten: false,
-            inherit_default_sources: true,
+            inherit_default_sources: false,
             defaulted: false,
             has_default: false,
             is_optional: false,

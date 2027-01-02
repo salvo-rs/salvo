@@ -1975,9 +1975,9 @@ mod tests {
         #[salvo(extract(default_source(from = "query")))]
         #[serde(deny_unknown_fields)]
         struct ParentQuery {
-            #[salvo(extract(flatten))]
+            #[salvo(extract(flatten(inherit)))]
             child: InheritedChild,
-            #[salvo(extract(flatten))]
+            #[salvo(extract(flatten(inherit)))]
             extra: Option<OptionalExtra>,
         }
 
@@ -1993,7 +1993,7 @@ mod tests {
         ))]
         #[serde(deny_unknown_fields)]
         struct ParentBody {
-            #[salvo(extract(flatten))]
+            #[salvo(extract(flatten(inherit = true)))]
             child: InheritedChild,
         }
 
@@ -2100,6 +2100,16 @@ mod tests {
 
         #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
         #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct DefaultIsolatedUpdate {
+            display_name: String,
+            // Plain `#[salvo(extract(flatten))]` defaults to `no_inherit`, isolating
+            // `PlainSubContext` even without container- or field-level `no_inherit`.
+            #[salvo(extract(flatten))]
+            sub: PlainSubContext,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
         #[serde(deny_unknown_fields)]
         struct StrictUpdateWithFieldIsolation {
             display_name: String,
@@ -2109,6 +2119,19 @@ mod tests {
 
         let mut depot = Depot::new();
         depot.insert("tenant_id", "acme-corp".to_owned());
+
+        // 0. Default `#[salvo(extract(flatten))]` isolation: body field `"elevated_role"` is never
+        //    mass-assigned onto an unannotated `PlainSubContext` field.
+        let mut default_req = TestClient::post("http://127.0.0.1:8698/profile")
+            .add_header("content-type", "application/json", true)
+            .add_header("x-trace-id", "tr-default", true)
+            .body(r#"{"display_name":"Alice","elevated_role":"superadmin"}"#)
+            .build();
+        let default_extracted: DefaultIsolatedUpdate =
+            default_req.extract(&mut depot).await.unwrap();
+        assert_eq!(default_extracted.display_name, "Alice");
+        assert_eq!(default_extracted.sub.trace_id, "tr-default");
+        assert_eq!(default_extracted.sub.elevated_role, None);
 
         // 1. Container-level `no_inherit`: body field `"is_admin": true` is ignored instead of
         //    mass-assigning `ctx.is_admin`.

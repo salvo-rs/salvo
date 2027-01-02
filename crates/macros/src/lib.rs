@@ -120,7 +120,10 @@ pub fn handler(args: TokenStream, input: TokenStream) -> TokenStream {
 /// - `#[salvo(extract(rename = "userId"))]` overrides the request field name.
 /// - `#[salvo(extract(alias = "uid"))]` accepts an alternate field name.
 /// - `#[salvo(extract(flatten))]` flattens another `Extractible` struct into the same request
-///   metadata.
+///   metadata with source isolation by default (`no_inherit`, so unannotated fields on the child do
+///   not inherit the outer struct's `default_source`). Use `#[salvo(extract(flatten(inherit)))]` to
+///   propagate the outer struct's `default_source` into a sourceless child struct (unless the child
+///   container opts out via `#[salvo(extract(no_inherit))]`).
 ///
 /// `#[serde(rename)]`, `#[serde(rename_all)]`, `#[serde(alias)]`, and serde
 /// defaults are honored where they map to Salvo extraction metadata.
