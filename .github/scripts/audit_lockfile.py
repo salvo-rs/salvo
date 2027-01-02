@@ -51,6 +51,7 @@ def audit(arguments, evidence_dir=None, policy="warning-only"):
     command = ["cargo", "audit", "--deny", "unsound", *arguments]
     if (evidence_dir is not None or policy != "warning-only") and "--json" not in command:
         command.append("--json")
+    json_requested = "--json" in command
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True)
         stdout, stderr, status = result.stdout, result.stderr, result.returncode
@@ -59,7 +60,16 @@ def audit(arguments, evidence_dir=None, policy="warning-only"):
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
 
-    _, outcome, has_vulnerabilities, has_unsound, has_findings = classify_report(stdout, status)
+    outcome = None
+    has_vulnerabilities = False
+    has_unsound = False
+    has_findings = False
+    if json_requested:
+        _, outcome, has_vulnerabilities, has_unsound, has_findings = classify_report(
+            stdout, status
+        )
+    elif status is None:
+        outcome = "tool_error"
     if evidence_dir is not None:
         try:
             outcome = save_evidence(

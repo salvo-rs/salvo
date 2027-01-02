@@ -222,6 +222,32 @@ class AuditPolicyTests(unittest.TestCase):
                     self.assertEqual(metadata["policy"], policy)
                     self.assertEqual(metadata["outcome"], expected_outcome)
 
+    def test_default_warning_only_human_text_output_emits_no_false_warning_when_clean(self):
+        script = pathlib.Path(__file__).with_name("audit_lockfile.py")
+        spec = importlib.util.spec_from_file_location("audit_lockfile", script)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+
+        for raw_status, expect_warning in ((0, False), (1, True)):
+            with self.subTest(raw_status=raw_status):
+                captured_out = io.StringIO()
+                captured_err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        module.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(
+                            [], raw_status, "Success: No vulnerable packages found\n", ""
+                        ),
+                    ),
+                    contextlib.redirect_stdout(captured_out),
+                    contextlib.redirect_stderr(captured_err),
+                ):
+                    rc = module.audit([])
+                self.assertEqual(rc, 0)
+                self.assertEqual("::warning" in captured_err.getvalue(), expect_warning)
+
 
 if __name__ == "__main__":
     unittest.main()
