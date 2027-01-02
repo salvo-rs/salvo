@@ -10,3 +10,4 @@ salvo = { workspace = true, features = ["oapi"] }
 tokio = { workspace = true, features = ["macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["v4"] }

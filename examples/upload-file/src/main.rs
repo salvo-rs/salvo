@@ -1,32 +1,49 @@
-use std::fs::create_dir_all;
-use std::path::Path;
+use std::fs::{File, OpenOptions, create_dir_all};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use salvo::prelude::*;
+use uuid::Uuid;
 
 #[handler]
 async fn index(res: &mut Response) {
     res.render(Text::Html(INDEX_HTML));
 }
-fn safe_upload_dest(raw_name: Option<&str>) -> std::path::PathBuf {
-    let base = raw_name
-        .and_then(|n| Path::new(n).file_name())
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.starts_with('.'))
-        .unwrap_or("upload.bin");
-    Path::new("temp").join(base)
+
+fn persist_upload_uniquely(src: &Path) -> io::Result<PathBuf> {
+    for _ in 0..8 {
+        let dest = Path::new("temp").join(format!("{}.bin", Uuid::new_v4()));
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut out) => {
+                let mut input = File::open(src)?;
+                if let Err(err) = io::copy(&mut input, &mut out) {
+                    drop(out);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err);
+                }
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique upload filename",
+    ))
 }
 
 #[handler]
 async fn upload(req: &mut Request, res: &mut Response) {
     let file = req.file("file").await;
     if let Some(file) = file {
-        let dest = safe_upload_dest(file.name());
-        let info = if let Err(e) = std::fs::copy(file.path(), &dest) {
-            tracing::error!(error = ?e, "failed to persist uploaded file");
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            "failed to store uploaded file".to_owned()
-        } else {
-            format!("File uploaded to {}", dest.display())
+        let info = match persist_upload_uniquely(file.path()) {
+            Ok(dest) => format!("File uploaded to {}", dest.display()),
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to persist uploaded file");
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                "failed to store uploaded file".to_owned()
+            }
         };
         res.render(Text::Plain(info));
     } else {
