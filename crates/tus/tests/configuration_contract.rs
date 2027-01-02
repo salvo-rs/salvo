@@ -91,15 +91,26 @@ fn absolute_form_authority_overrides_host_and_keeps_the_connection_scheme() {
 }
 
 #[test]
-fn forwarded_values_only_override_when_enabled_and_keep_their_precedence() {
+fn forwarded_values_only_override_when_trusted_hops_enabled_and_keep_their_precedence() {
     let mut request = TestClient::post("https://direct.example/")
         .add_header("forwarded", "host=localhost;proto=http", true)
         .add_header("x-forwarded-host", "ignored.example", true)
         .add_header("x-forwarded-proto", "https", true)
         .build();
+    let default_options = TusOptions {
+        relative_location: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        default_options
+            .generate_upload_url(&mut request, "id")
+            .unwrap(),
+        "https://direct.example/tus-files/id"
+    );
+
     let options = TusOptions {
         relative_location: false,
-        respect_forwarded_headers: true,
+        trusted_proxy_hops: Some(1),
         ..Default::default()
     };
     assert_eq!(
@@ -143,8 +154,7 @@ async fn trusted_proxy_hops_selects_rightmost_proxy_entry_ignoring_client_spoof(
     let tus = Tus::new()
         .path("/uploads")
         .relative_location(false)
-        .respect_forwarded_headers(true)
-        .trusted_proxy_hops(1)
+        .respect_forwarded_headers_with_hops(1)
         .storage_root(directory.path())
         .upload_id_naming_function(move |_, _| {
             let n = seq_clone.fetch_add(1, Ordering::SeqCst) + 1;
@@ -187,8 +197,7 @@ async fn trusted_proxy_hops_selects_rightmost_proxy_entry_ignoring_client_spoof(
     let tus_two_hops = Tus::new()
         .path("/uploads")
         .relative_location(false)
-        .respect_forwarded_headers(true)
-        .trusted_proxy_hops(2)
+        .respect_forwarded_headers_with_hops(2)
         .storage_root(directory.path())
         .upload_id_naming_function(|_, _| async { Ok("upload-short".into()) });
     let service_two_hops = Service::new(tus_two_hops.into_router());

@@ -260,7 +260,6 @@ impl TusStateHoop {
 #[derive(Clone)]
 pub struct Tus {
     options: TusOptions,
-    pub(crate) trusted_proxy_hops: Option<usize>,
     store: Arc<dyn DataStore>,
 }
 impl std::fmt::Debug for Tus {
@@ -283,7 +282,6 @@ impl Tus {
     pub fn new() -> Self {
         Self {
             options: TusOptions::default(),
-            trusted_proxy_hops: None,
             store: Arc::new(DiskStore::new()),
         }
     }
@@ -294,7 +292,6 @@ impl Tus {
         options.path = normalize_path(&options.path);
         Self {
             options,
-            trusted_proxy_hops: None,
             store: Arc::new(DiskStore::new()),
         }
     }
@@ -357,48 +354,16 @@ impl Tus {
         self
     }
 
-    /// Controls whether `Forwarded` and `X-Forwarded-*` headers are consulted when
-    /// generating absolute `Location` URLs without a `canonical_origin`.
+    /// Enables consulting `Forwarded` and `X-Forwarded-*` headers when generating absolute
+    /// `Location` URLs without a `canonical_origin`, selecting the `hops`-th comma-separated
+    /// entry from the right so client-prepended spoofed entries on the left are ignored.
     ///
-    /// Prefer [`Self::respect_forwarded_headers_with_hops`] so trusted proxy hop selection
-    /// is always configured atomically alongside forwarded-header parsing.
-    #[must_use]
-    pub fn respect_forwarded_headers(mut self, yes: bool) -> Self {
-        self.options.respect_forwarded_headers = yes;
-        self
-    }
-
-    /// Atomically enables [`Self::respect_forwarded_headers`] (`hops > 0`), sets
-    /// [`Self::trusted_proxy_hops`]`(hops)`, and enforces fail-closed hop checking via
-    /// [`Self::require_trusted_proxy_hops`]`(true)`.
-    ///
-    /// Passing `0` disables forwarded-header overrides.
+    /// If an inbound forwarded header contains fewer than `hops` entries, forwarded overrides
+    /// fail closed to the direct request authority and transport scheme. Passing `0` disables
+    /// forwarded-header overrides.
     #[must_use]
     pub fn respect_forwarded_headers_with_hops(mut self, hops: usize) -> Self {
-        self.options.respect_forwarded_headers = hops > 0;
-        self.options.require_trusted_proxy_hops = true;
-        self.trusted_proxy_hops = Some(hops);
-        self
-    }
-
-    /// When enabled (`true`), [`Self::respect_forwarded_headers`] fails closed and ignores
-    /// `Forwarded` / `X-Forwarded-*` headers unless an explicit positive
-    /// [`Self::trusted_proxy_hops`] count was also configured.
-    #[must_use]
-    pub fn require_trusted_proxy_hops(mut self, require: bool) -> Self {
-        self.options.require_trusted_proxy_hops = require;
-        self
-    }
-
-    /// Sets the number of trusted reverse-proxy hops when
-    /// [`respect_forwarded_headers`](Self::respect_forwarded_headers) is enabled.
-    ///
-    /// Selects the `hops`-th comma-separated entry from the right of `Forwarded`,
-    /// `X-Forwarded-Host`, and `X-Forwarded-Proto` so client-prepended spoofed entries
-    /// on the left are ignored. Passing `0` disables forwarded header overrides.
-    #[must_use]
-    pub fn trusted_proxy_hops(mut self, hops: usize) -> Self {
-        self.trusted_proxy_hops = Some(hops);
+        self.options.trusted_proxy_hops = (hops > 0).then_some(hops);
         self
     }
 

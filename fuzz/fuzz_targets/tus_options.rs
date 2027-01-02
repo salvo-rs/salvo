@@ -50,7 +50,7 @@ fuzz_target!(|data: &[u8]| {
     let options = TusOptions {
         path: option_path,
         relative_location: flags & 0b1_0000 != 0,
-        respect_forwarded_headers: flags & 0b10 != 0,
+        trusted_proxy_hops: (flags & 0b10 != 0).then_some(usize::from((flags >> 5) & 0b11)),
         ..TusOptions::default()
     };
 
