@@ -100,7 +100,12 @@
 //!                  $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
 //!              )))
 //!          }
-//!          ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+//!          if ($PSVersionTable.PSEdition -eq "Core") {
+//!              $dir = [System.IO.DirectoryInfo]$root
+//!              [System.IO.FileSystemAclExtensions]::SetAccessControl($dir, $acl)
+//!          } else {
+//!              ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+//!          }
 //!          icacls "$root\*" /reset /t
 //!          if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
 //!      }
