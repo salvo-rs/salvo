@@ -248,6 +248,108 @@ class AuditPolicyTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual("::warning" in captured_err.getvalue(), expect_warning)
 
+    def test_malformed_report_structures_always_fail_closed_without_raising(self):
+        script = pathlib.Path(__file__).with_name("audit_lockfile.py")
+        spec = importlib.util.spec_from_file_location("audit_lockfile", script)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+
+        malformed_reports = [
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": None,
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {},
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": "false", "list": []},
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": True, "list": []},
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": False, "list": [{"advisory": {"id": "RUSTSEC-2026-0001"}}]},
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": True, "list": [{"advisory": None}]},
+                "warnings": {},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": False, "list": []},
+                "warnings": None,
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": False, "list": []},
+                "warnings": {"unsound": None},
+            },
+            {
+                "database": {"last-commit": "fixture"},
+                "lockfile": {"dependency-count": 1},
+                "vulnerabilities": {"found": False, "list": []},
+                "warnings": {"yanked": [{"advisory": None, "package": None}]},
+            },
+            {
+                "database": None,
+                "lockfile": None,
+                "settings": None,
+                "vulnerabilities": {"found": False, "list": []},
+                "warnings": {},
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for idx, payload in enumerate(malformed_reports):
+                raw_json = json.dumps(payload)
+                for policy, expected_rc in (
+                    ("warning-only", 0),
+                    ("deny-vulnerabilities", 2),
+                    ("deny-unsound", 2),
+                    ("deny-findings", 2),
+                ):
+                    with self.subTest(idx=idx, policy=policy):
+                        evidence = root / f"malformed-{idx}-{policy}"
+                        captured_out = io.StringIO()
+                        captured_err = io.StringIO()
+                        with (
+                            mock.patch.object(
+                                module.subprocess,
+                                "run",
+                                return_value=subprocess.CompletedProcess([], 0, raw_json, ""),
+                            ),
+                            contextlib.redirect_stdout(captured_out),
+                            contextlib.redirect_stderr(captured_err),
+                        ):
+                            rc = module.audit([], evidence, policy=policy)
+                            rc_no_evidence = module.audit(["--json"], None, policy=policy)
+                        self.assertEqual(rc, expected_rc)
+                        self.assertEqual(rc_no_evidence, expected_rc)
+                        metadata = json.loads((evidence / "metadata.json").read_text())
+                        self.assertEqual(metadata["outcome"], "tool_error")
+                        self.assertEqual(metadata["policy"], policy)
+
 
 if __name__ == "__main__":
     unittest.main()
