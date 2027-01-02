@@ -1319,6 +1319,38 @@ impl WebSocket {
 
         Ok(())
     }
+
+    fn check_and_trigger_idle_timeout(&mut self, cx: &mut Context<'_>) -> Option<Error> {
+        let elapsed = self
+            .idle_timeout
+            .as_mut()
+            .is_some_and(|idle| idle.sleep.as_mut().poll(cx).is_ready());
+        if !elapsed {
+            return None;
+        }
+        tracing::debug!("websocket idle timeout elapsed; closing connection");
+        if let Some(idle) = &mut self.idle_timeout {
+            idle.timed_out = true;
+        }
+        self.buffered_inbound.closed = true;
+        self.buffered_inbound.clear_recv_waker();
+        self.buffered_inbound.wake_send();
+        if let Some(hb) = &mut self.heartbeat {
+            hb.pong_deadline = None;
+            hb.pending_ping = false;
+            hb.need_flush = false;
+        }
+        if Pin::new(&mut self.inner).poll_ready(cx).is_ready() {
+            let _ = Pin::new(&mut self.inner).start_send(protocol::Message::Close(Some(
+                CloseFrame {
+                    code: CloseCode::Away,
+                    reason: Utf8Bytes::from_static("idle timeout"),
+                },
+            )));
+        }
+        let _ = Pin::new(&mut self.inner).poll_close(cx);
+        Some(idle_timeout_error())
+    }
 }
 
 impl Stream for WebSocket {
@@ -1357,9 +1389,11 @@ impl Stream for WebSocket {
                         hb.need_flush = true;
                     }
                 }
-                if !is_heartbeat_pong
-                    && let Some(idle) = &mut this.idle_timeout
-                {
+                if is_heartbeat_pong {
+                    if let Some(err) = this.check_and_trigger_idle_timeout(cx) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                } else if let Some(idle) = &mut this.idle_timeout {
                     idle.reset();
                 }
                 Poll::Ready(Some(Ok(Message { inner: item })))
@@ -1375,29 +1409,8 @@ impl Stream for WebSocket {
                 Poll::Ready(None)
             }
             Poll::Pending => {
-                if let Some(idle) = &mut this.idle_timeout
-                    && idle.sleep.as_mut().poll(cx).is_ready()
-                {
-                    tracing::debug!("websocket idle timeout elapsed; closing connection");
-                    idle.timed_out = true;
-                    this.buffered_inbound.closed = true;
-                    this.buffered_inbound.clear_recv_waker();
-                    this.buffered_inbound.wake_send();
-                    if let Some(hb) = &mut this.heartbeat {
-                        hb.pong_deadline = None;
-                        hb.pending_ping = false;
-                        hb.need_flush = false;
-                    }
-                    if Pin::new(&mut this.inner).poll_ready(cx).is_ready() {
-                        let _ = Pin::new(&mut this.inner).start_send(protocol::Message::Close(
-                            Some(CloseFrame {
-                                code: CloseCode::Away,
-                                reason: Utf8Bytes::from_static("idle timeout"),
-                            }),
-                        ));
-                    }
-                    let _ = Pin::new(&mut this.inner).poll_close(cx);
-                    return Poll::Ready(Some(Err(idle_timeout_error())));
+                if let Some(err) = this.check_and_trigger_idle_timeout(cx) {
+                    return Poll::Ready(Some(Err(err)));
                 }
                 let peer_send_waker = this.buffered_inbound.send_waker.clone();
                 if let Err(err) = this.drive_heartbeat(cx, peer_send_waker) {
@@ -3539,6 +3552,108 @@ mod tests {
         assert!(ended_with_none);
 
         drop(client);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn continuous_pong_flood_with_heartbeat_cannot_bypass_idle_timeout() {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Option<io::ErrorKind>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct PongFloodHandler(
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<io::ErrorKind>>>>,
+        );
+
+        #[async_trait]
+        impl Handler for PongFloodHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(200))
+                    .pong_timeout(Duration::from_millis(500))
+                    .idle_timeout(Duration::from_millis(75))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let mut timeout_kind = None;
+                        while let Some(item) = ws.recv().await {
+                            match item {
+                                Ok(_pong) => {
+                                    // Simulate slow consumer so ready Pongs stay queued in socket.
+                                    tokio::time::sleep(Duration::from_millis(12)).await;
+                                }
+                                Err(Error::Io(io_err)) => {
+                                    timeout_kind = Some(io_err.kind());
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = tx.send(timeout_kind);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(PongFloodHandler(result_tx)))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        let flood_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if client
+                    .send(protocol::Message::Pong(Bytes::new()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        });
+
+        let timeout_kind = tokio::time::timeout(Duration::from_secs(2), result_rx)
+            .await
+            .expect("pong flood must still trigger idle_timeout")
+            .unwrap();
+        assert_eq!(timeout_kind, Some(io::ErrorKind::TimedOut));
+
+        flood_task.abort();
         server_task.abort();
     }
 }
