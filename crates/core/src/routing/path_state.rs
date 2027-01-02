@@ -387,7 +387,6 @@ impl<'a> PathState<'a> {
     }
 
     #[inline]
-    #[cfg(test)]
     pub(crate) fn parts(&self) -> impl Iterator<Item = &str> + '_ {
         self.parts_iter()
     }

@@ -74,13 +74,21 @@ impl FromStr for SourceParser {
 }
 
 /// Struct's metadata information.
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Metadata {
     /// The name of this type.
     pub name: &'static str,
     /// Default sources of all fields.
     pub default_sources: Vec<Source>,
+    /// Whether this struct inherits an outer container's `default_sources` when flattened via
+    /// `#[salvo(extract(flatten))]` and `self.default_sources` is empty.
+    ///
+    /// Defaults to `true`. Set to `false` (via `#[salvo(extract(inherit_default_sources =
+    /// false))]` or `#[salvo(extract(no_inherit))]`) on context/internal structs so flattening
+    /// them into a `default_source(from = "body")` parent never exposes unannotated fields to
+    /// request-body mass assignment.
+    pub inherit_default_sources: bool,
     /// Fields of this type.
     pub fields: Vec<Field>,
     /// Rename rule for all fields of this type.
@@ -93,6 +101,12 @@ pub struct Metadata {
     pub deny_unknown_fields: bool,
 }
 
+impl Default for Metadata {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
 impl Metadata {
     /// Create a new metadata object.
     #[must_use]
@@ -100,6 +114,7 @@ impl Metadata {
         Self {
             name,
             default_sources: vec![],
+            inherit_default_sources: true,
             fields: vec![],
             rename_all: None,
             serde_rename_all: None,
@@ -164,9 +179,17 @@ impl Metadata {
         self
     }
 
+    /// Configure whether this container inherits an enclosing struct's `default_sources` when
+    /// flattened with `self.default_sources` empty.
+    #[must_use]
+    pub const fn inherit_default_sources(mut self, inherit_default_sources: bool) -> Self {
+        self.inherit_default_sources = inherit_default_sources;
+        self
+    }
+
     /// Return the effective default sources for this container, falling back to
-    /// `inherited_defaults` when `self.default_sources` is empty (e.g. on flattened child
-    /// extractors).
+    /// `inherited_defaults` when `self.default_sources` is empty and
+    /// `self.inherit_default_sources` is `true` (e.g. on flattened child extractors).
     #[must_use]
     pub fn effective_default_sources<'a>(
         &'a self,
@@ -174,8 +197,26 @@ impl Metadata {
     ) -> &'a [Source] {
         if !self.default_sources.is_empty() {
             self.default_sources.as_slice()
-        } else {
+        } else if self.inherit_default_sources {
             inherited_defaults
+        } else {
+            &[]
+        }
+    }
+
+    /// Return the default sources propagated from this container into a flattened `field`
+    /// (`&[]` when `field.inherit_default_sources` is `false`, otherwise
+    /// [`Self::effective_default_sources`]).
+    #[must_use]
+    pub fn flattened_field_defaults<'a>(
+        &'a self,
+        field: &Field,
+        inherited_defaults: &'a [Source],
+    ) -> &'a [Source] {
+        if field.inherit_default_sources {
+            self.effective_default_sources(inherited_defaults)
+        } else {
+            &[]
         }
     }
 
@@ -295,9 +336,10 @@ impl Metadata {
         }
         self.fields.iter().any(|field| {
             if field.flatten {
-                field
-                    .metadata
-                    .is_some_and(|child| child.has_body_required_with_deny(active_deny, defaults))
+                let child_defaults = self.flattened_field_defaults(field, inherited_defaults);
+                field.metadata.is_some_and(|child| {
+                    child.has_body_required_with_deny(active_deny, child_defaults)
+                })
             } else {
                 self.effective_sources(field, inherited_defaults)
                     .iter()
@@ -317,6 +359,9 @@ pub struct Field {
     pub decl_name: &'static str,
     /// Whether the field is flattened; this field will be extracted from the request.
     pub flatten: bool,
+    /// Whether this flattened field propagates the parent container's `default_sources` into
+    /// the child struct. Defaults to `true`.
+    pub inherit_default_sources: bool,
     /// Whether serde supplies a default when this tuple field is absent.
     pub defaulted: bool,
     /// Whether `#[serde(default)]` supplies a default when this field is omitted.
@@ -348,6 +393,7 @@ impl Field {
             value_delimiter: None,
             decl_name,
             flatten: false,
+            inherit_default_sources: true,
             defaulted: false,
             has_default: false,
             is_optional: false,
@@ -370,6 +416,14 @@ impl Field {
     #[must_use]
     pub fn flatten(mut self, flatten: bool) -> Self {
         self.flatten = flatten;
+        self
+    }
+
+    /// Sets whether a flattened field propagates this container's `default_sources` into the
+    /// child struct.
+    #[must_use]
+    pub const fn inherit_default_sources(mut self, inherit_default_sources: bool) -> Self {
+        self.inherit_default_sources = inherit_default_sources;
         self
     }
 

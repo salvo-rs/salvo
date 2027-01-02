@@ -130,15 +130,15 @@ impl Payload<'_> {
 }
 
 fn body_field_count(metadata: &Metadata, inherited_defaults: &[Source]) -> usize {
-    let defaults = metadata.effective_default_sources(inherited_defaults);
     metadata
         .fields
         .iter()
         .map(|field| {
             if field.flatten {
+                let child_defaults = metadata.flattened_field_defaults(field, inherited_defaults);
                 field
                     .metadata
-                    .map_or(0, |child| body_field_count(child, defaults))
+                    .map_or(0, |child| body_field_count(child, child_defaults))
             } else {
                 let sources = metadata.effective_sources(field, inherited_defaults);
                 usize::from(sources.iter().any(|source| source.from == SourceFrom::Body))
@@ -298,6 +298,24 @@ impl<'de> RequestDeserializer<'de> {
         }
     }
 
+    fn for_flattened_field(&self, field: &Field, metadata: &'de Metadata) -> Self {
+        let inherited_defaults = self
+            .metadata
+            .flattened_field_defaults(field, self.inherited_defaults);
+        Self {
+            request: self.request,
+            payload: self.payload.clone(),
+            metadata,
+            inherited_defaults,
+            depot: self.depot,
+            field_index: -1,
+            field_flatten: false,
+            field_source: None,
+            field_str_value: None,
+            field_vec_value: None,
+        }
+    }
+
     fn check_unknown_fields(&self) -> Result<(), ParseError> {
         let mut deny_body = false;
         let mut deny_query = false;
@@ -363,7 +381,7 @@ impl<'de> RequestDeserializer<'de> {
         for field in &metadata.fields {
             let present = if field.flatten {
                 if let Some(metadata) = field.metadata {
-                    self.with_metadata(metadata).has_value()?
+                    self.for_flattened_field(field, metadata).has_value()?
                 } else {
                     false
                 }
@@ -392,7 +410,7 @@ impl<'de> RequestDeserializer<'de> {
             let Some(metadata) = field.metadata else {
                 return Err(ValError::custom("flatten field has no metadata"));
             };
-            seed.deserialize(self.with_metadata(metadata))
+            seed.deserialize(self.for_flattened_field(field, metadata))
         } else {
             let source = self
                 .field_source
@@ -852,7 +870,8 @@ fn collect_denied_sources(
     for field in &metadata.fields {
         if field.flatten {
             if let Some(child) = field.metadata {
-                collect_denied_sources(child, active_deny, defaults, deny_body, deny_query);
+                let child_defaults = metadata.flattened_field_defaults(field, inherited_defaults);
+                collect_denied_sources(child, active_deny, child_defaults, deny_body, deny_query);
             }
             continue;
         }
@@ -885,11 +904,11 @@ fn collect_allowed_field_names<'a>(
     allowed_body: &mut Vec<Cow<'a, str>>,
     allowed_query: &mut Vec<Cow<'a, str>>,
 ) {
-    let defaults = metadata.effective_default_sources(inherited_defaults);
     for field in &metadata.fields {
         if field.flatten {
             if let Some(child) = field.metadata {
-                collect_allowed_field_names(child, defaults, allowed_body, allowed_query);
+                let child_defaults = metadata.flattened_field_defaults(field, inherited_defaults);
+                collect_allowed_field_names(child, child_defaults, allowed_body, allowed_query);
             }
             continue;
         }
@@ -2048,5 +2067,83 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn flatten_no_inherit_blocks_body_mass_assignment_on_context_substructs() {
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(no_inherit))]
+        struct AuthContext {
+            #[salvo(extract(source(from = "depot")))]
+            tenant_id: String,
+            // Unannotated internal flag: because `no_inherit` is set, an attacker must NOT be
+            // able to populate `is_admin` from the outer struct's JSON body!
+            #[serde(default)]
+            is_admin: bool,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        struct UpdateProfileWithContainerIsolation {
+            display_name: String,
+            #[salvo(extract(flatten))]
+            ctx: AuthContext,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        struct PlainSubContext {
+            #[salvo(extract(source(from = "header"), rename = "x-trace-id"))]
+            trace_id: String,
+            #[serde(default)]
+            elevated_role: Option<String>,
+        }
+
+        #[derive(Deserialize, Extractible, Eq, PartialEq, Debug)]
+        #[salvo(extract(default_source(from = "body", parse = "json")))]
+        #[serde(deny_unknown_fields)]
+        struct StrictUpdateWithFieldIsolation {
+            display_name: String,
+            #[salvo(extract(flatten(no_inherit)))]
+            sub: PlainSubContext,
+        }
+
+        let mut depot = Depot::new();
+        depot.insert("tenant_id", "acme-corp".to_owned());
+
+        // 1. Container-level `no_inherit`: body field `"is_admin": true` is ignored instead of
+        //    mass-assigning `ctx.is_admin`.
+        let mut req = TestClient::post("http://127.0.0.1:8698/profile")
+            .add_header("content-type", "application/json", true)
+            .body(r#"{"display_name":"Alice","is_admin":true}"#)
+            .build();
+        let extracted: UpdateProfileWithContainerIsolation = req.extract(&mut depot).await.unwrap();
+        assert_eq!(extracted.display_name, "Alice");
+        assert_eq!(extracted.ctx.tenant_id, "acme-corp");
+        assert!(!extracted.ctx.is_admin);
+
+        // 2. Field-level `flatten(no_inherit)` + `deny_unknown_fields`: injecting `"elevated_role"`
+        //    in JSON body is rejected as an unknown body field!
+        let mut attack_req = TestClient::post("http://127.0.0.1:8698/profile")
+            .add_header("content-type", "application/json", true)
+            .add_header("x-trace-id", "tr-1", true)
+            .body(r#"{"display_name":"Alice","elevated_role":"superadmin"}"#)
+            .build();
+        assert!(
+            attack_req
+                .extract::<StrictUpdateWithFieldIsolation>(&mut depot)
+                .await
+                .is_err(),
+            "uninherited flattened field must not be accepted from JSON body"
+        );
+
+        let mut clean_req = TestClient::post("http://127.0.0.1:8698/profile")
+            .add_header("content-type", "application/json", true)
+            .add_header("x-trace-id", "tr-1", true)
+            .body(r#"{"display_name":"Alice"}"#)
+            .build();
+        let clean: StrictUpdateWithFieldIsolation = clean_req.extract(&mut depot).await.unwrap();
+        assert_eq!(clean.display_name, "Alice");
+        assert_eq!(clean.sub.trace_id, "tr-1");
+        assert_eq!(clean.sub.elevated_role, None);
     }
 }

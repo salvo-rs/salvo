@@ -673,6 +673,7 @@ struct WalkFlags {
     inner_optional: bool,
     explicit: bool,
     deny_unknown: bool,
+    defaults_suppressed: bool,
 }
 
 fn walk_container(
@@ -689,6 +690,8 @@ fn walk_container(
     let active_inner_optional = inherited.inner_optional || metadata.serde_default;
     let active_explicit = inherited.explicit || container.explicit_oapi;
     let active_deny = inherited.deny_unknown || metadata.deny_unknown_fields;
+    let active_defaults_suppressed = metadata.default_sources.is_empty()
+        && (inherited.defaults_suppressed || !metadata.inherit_default_sources);
 
     if active_deny
         && !metadata.has_leaf_fields()
@@ -741,17 +744,23 @@ fn walk_container(
                             }
                             | ExtractFieldOapiOverride::Required { explicit: true, .. }
                     );
+                let child_defaults =
+                    metadata.flattened_field_defaults(meta_field, inherited_defaults);
+                let child_defaults_suppressed = active_defaults_suppressed
+                    || !meta_field.inherit_default_sources
+                    || !child_container.metadata.inherit_default_sources;
                 let start_idx = body_acc.fields.len();
                 walk_container(
                     operation,
                     child_container,
                     &qualified_field,
-                    defaults,
+                    child_defaults,
                     WalkFlags {
                         optional: child_optional,
                         inner_optional: child_inner_optional,
                         explicit: child_explicit,
                         deny_unknown: active_deny,
+                        defaults_suppressed: child_defaults_suppressed,
                     },
                     body_acc,
                 );
@@ -911,7 +920,9 @@ fn walk_container(
         }
 
         if unique_sources.is_empty() {
-            if !is_explicit {
+            let intentionally_isolated_optional =
+                active_defaults_suppressed && !metadata.is_field_required(meta_field);
+            if !is_explicit && !intentionally_isolated_optional {
                 operation.record_extraction_issue(
                     qualified_field,
                     format!(
@@ -1204,6 +1215,7 @@ pub fn register_extractible_metadata(
             inner_optional: outer_optional,
             explicit: false,
             deny_unknown: false,
+            defaults_suppressed: false,
         },
         &mut body_acc,
     );

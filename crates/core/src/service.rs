@@ -242,6 +242,24 @@ impl Service {
         self
     }
 
+    /// Enables strict ingress validation across path normalization and TLS SNI alignment:
+    ///
+    /// - [`Self::reject_dot_segments`]`(true)` (`400 Bad Request` on raw or encoded `.` / `..`)
+    /// - [`Self::reject_encoded_backslashes`]`(true)` (`400 Bad Request` on `%5c` / `%5C`)
+    /// - [`Self::enforce_sni_host_match`]`(true)` (`421 Misdirected Request` on TLS SNI vs `Host`
+    ///   mismatch)
+    ///
+    /// Individual options can still be adjusted afterwards (for example
+    /// `Service::new(router).strict().enforce_sni_host_match(false)` behind a CDN that uses a
+    /// distinct origin SNI).
+    #[inline]
+    #[must_use]
+    pub fn strict(self) -> Self {
+        self.reject_dot_segments(true)
+            .reject_encoded_backslashes(true)
+            .enforce_sni_host_match(true)
+    }
+
     /// Initialize the cached routing plan if necessary and report its coverage.
     #[must_use]
     pub fn router_compilation(&self) -> RouterCompilation {
@@ -2354,5 +2372,43 @@ mod tests {
             let ok_res = service.handle(ok_req).await;
             assert_eq!(ok_res.status_code, Some(StatusCode::OK));
         }
+    }
+
+    #[tokio::test]
+    async fn service_strict_preset_enables_dot_segment_backslash_and_sni_guards() {
+        #[handler]
+        async fn ok_handler(res: &mut Response) {
+            res.render("ok");
+        }
+
+        let service = Service::new(Router::with_path("api/{item}").get(ok_handler)).strict();
+
+        let mut dot_req = Request::new();
+        *dot_req.uri_mut() = "/public/%2e%2e/api/test".parse().unwrap();
+        assert_eq!(
+            service.handle(dot_req).await.status_code,
+            Some(StatusCode::BAD_REQUEST)
+        );
+
+        let mut backslash_req = Request::new();
+        *backslash_req.uri_mut() = "/api/foo%5cbar".parse().unwrap();
+        assert_eq!(
+            service.handle(backslash_req).await.status_code,
+            Some(StatusCode::BAD_REQUEST)
+        );
+
+        let ctrl = crate::conn::ConnCtrl::new();
+        ctrl.set_tls_info(crate::conn::TlsInfo {
+            peer_certificates: Vec::new(),
+            server_name: Some("a.example.com".into()),
+            alpn_protocol: Some(b"h2".to_vec()),
+        });
+        let mut sni_mismatch = Request::new();
+        *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
+        sni_mismatch.conn_ctrl = Some(ctrl);
+        assert_eq!(
+            service.handle(sni_mismatch).await.status_code,
+            Some(StatusCode::MISDIRECTED_REQUEST)
+        );
     }
 }
