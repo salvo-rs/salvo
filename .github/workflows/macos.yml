@@ -41,4 +41,10 @@ jobs:
           shared-key: macos-stable
       - name: Cargo test
         timeout-minutes: 40
-        run: cargo test --workspace --all-features --no-fail-fast -- --nocapture
+        shell: bash
+        run: |
+          # All features enable system proxies. Keep mock ACME and proxy
+          # upstreams on loopback while preserving existing exclusions.
+          export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}"
+          export no_proxy="$NO_PROXY"
+          cargo test --workspace --all-features --no-fail-fast -- --nocapture

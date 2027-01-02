@@ -30,8 +30,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: runner.environment == 'github-hosted'
         with:
           toolchain: stable
+      # Shared runners may have extra targets and LLVM tools on the mutable
+      # stable channel. Use the same release without upgrading that toolchain
+      # or changing the machine's rustup default.
+      - name: Select the current stable Rust release for this job
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $manifest = Invoke-RestMethod -Uri https://static.rust-lang.org/dist/channel-rust-stable.toml -TimeoutSec 30 -MaximumRetryCount 2
+          if ($manifest -notmatch '(?m)^\[pkg\.rust\]\r?\nversion = "(\d+\.\d+\.\d+) ') {
+            throw 'Could not resolve the stable Rust version'
+          }
+          $version = $Matches[1]
+          rustup toolchain install $version --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
       - name: Install openssl
         run: |
           if (!$env:VCPKG_INSTALLATION_ROOT) {
