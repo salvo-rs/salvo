@@ -326,8 +326,22 @@ impl Handler for MaxQueryFields {
 #[derive(Debug)]
 pub(crate) struct CachedQueries {
     pub(crate) fields: MultiMap<String, String>,
-    pub(crate) count: usize,
-    pub(crate) mutated: bool,
+    pub(crate) parsed_count: usize,
+    pub(crate) potentially_mutated: bool,
+}
+
+impl CachedQueries {
+    #[inline]
+    fn exceeds(&self, raw_query: Option<&str>, limit: usize) -> bool {
+        if limit == usize::MAX {
+            return false;
+        }
+        if !self.potentially_mutated {
+            return self.parsed_count > limit;
+        }
+        let live_count: usize = self.fields.iter_all().map(|(_, vals)| vals.len()).sum();
+        live_count > limit || query_fields_exceed(raw_query, limit)
+    }
 }
 
 pub(crate) fn query_fields_exceed(raw_query: Option<&str>, max_fields: usize) -> bool {
@@ -358,8 +372,8 @@ fn parse_bounded_queries(raw_query: Option<&str>, limit: usize) -> Result<Cached
     }
     Ok(CachedQueries {
         fields,
-        count,
-        mutated: false,
+        parsed_count: count,
+        potentially_mutated: false,
     })
 }
 
@@ -1707,11 +1721,12 @@ impl Request {
     /// key-value pairs than [`max_query_fields()`](Self::max_query_fields).
     pub fn try_queries(&self) -> ParseResult<&MultiMap<String, String>> {
         let limit = self.max_query_fields();
+        let raw_query = self.uri.query();
         match self
             .queries
-            .get_or_init(|| parse_bounded_queries(self.uri.query(), limit))
+            .get_or_init(|| parse_bounded_queries(raw_query, limit))
         {
-            Ok(cached) if !cached.mutated && cached.count > limit => {
+            Ok(cached) if cached.exceeds(raw_query, limit) => {
                 Err(ParseError::QueryFieldsExceeded { limit })
             }
             Ok(cached) => Ok(&cached.fields),
@@ -1741,8 +1756,9 @@ impl Request {
 
     pub(crate) fn query_limit_error(&self) -> Option<ParseError> {
         let limit = self.max_query_fields();
+        let raw_query = self.uri.query();
         match self.queries.get()? {
-            Ok(cached) if !cached.mutated && cached.count > limit => {
+            Ok(cached) if cached.exceeds(raw_query, limit) => {
                 Some(ParseError::QueryFieldsExceeded { limit })
             }
             Err(_) => Some(ParseError::QueryFieldsExceeded { limit }),
@@ -1757,8 +1773,8 @@ impl Request {
             let init =
                 parse_bounded_queries(self.uri.query(), limit).unwrap_or_else(|_| CachedQueries {
                     fields: MultiMap::new(),
-                    count: 0,
-                    mutated: true,
+                    parsed_count: 0,
+                    potentially_mutated: true,
                 });
             let _ = self.queries.set(Ok(init));
         }
@@ -1766,8 +1782,8 @@ impl Request {
             self.queries = OnceLock::new();
             let _ = self.queries.set(Ok(CachedQueries {
                 fields: MultiMap::new(),
-                count: 0,
-                mutated: true,
+                parsed_count: 0,
+                potentially_mutated: true,
             }));
         }
         let cached = self
@@ -1775,7 +1791,7 @@ impl Request {
             .get_mut()
             .and_then(|res| res.as_mut().ok())
             .expect("queries should be initialized");
-        cached.mutated = true;
+        cached.potentially_mutated = true;
         &mut cached.fields
     }
 

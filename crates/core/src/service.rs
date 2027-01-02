@@ -2700,6 +2700,68 @@ mod tests {
             .await;
         assert_eq!(strict_over.status_code, Some(StatusCode::BAD_REQUEST));
 
+        // 2b. Upstream middleware calling `queries_mut()` (even without modifying anything, or
+        //     after mutating fields) must NOT bypass a downstream `MaxQueryFields` route bound.
+        #[handler]
+        async fn touch_queries_mut_noop(req: &mut Request) {
+            let _ = req.queries_mut();
+        }
+
+        #[handler]
+        async fn touch_queries_mut_insert(req: &mut Request) {
+            req.queries_mut().insert("extra".into(), "1".into());
+        }
+
+        #[handler]
+        async fn touch_queries_mut_remove(req: &mut Request) {
+            let _ = req.queries_mut().remove("b");
+        }
+
+        let after_mut_service = Service::new(
+            Router::new()
+                .push(
+                    Router::with_path("noop")
+                        .hoop(touch_queries_mut_noop)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                )
+                .push(
+                    Router::with_path("insert")
+                        .hoop(touch_queries_mut_insert)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                )
+                .push(
+                    Router::with_path("remove")
+                        .hoop(touch_queries_mut_remove)
+                        .hoop(MaxQueryFields::new(1))
+                        .get(echo_count),
+                ),
+        );
+
+        let noop_within = TestClient::get("http://localhost/noop?a=1")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(noop_within.status_code, Some(StatusCode::OK));
+        let noop_over = TestClient::get("http://localhost/noop?a=1&b=2")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(
+            noop_over.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "upstream queries_mut() without edits must not bypass MaxQueryFields(1)"
+        );
+
+        let insert_over = TestClient::get("http://localhost/insert?a=1")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(insert_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let remove_wire_over = TestClient::get("http://localhost/remove?a=1&b=2")
+            .send(&after_mut_service)
+            .await;
+        assert_eq!(remove_wire_over.status_code, Some(StatusCode::BAD_REQUEST));
+
         // 3. Direct Request extraction APIs (`try_queries`, `try_query`, `QueryParam`,
         //    `Option<QueryParam>`, `Extractible`, `Option<Extractible>`) fail explicitly instead of
         //    silently truncating or collapsing to `None`.
