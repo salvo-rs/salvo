@@ -898,6 +898,7 @@ where
     /// Skipper.
     pub skipper: Box<dyn Skipper>,
     cache_private: bool,
+    require_private_scope: bool,
     warned_unscoped_private: AtomicBool,
     max_body_bytes: Option<usize>,
     in_flight: Arc<InFlight<S::Key>>,
@@ -912,6 +913,7 @@ where
             .field("store", &self.store)
             .field("issuer", &self.issuer)
             .field("cache_private", &self.cache_private)
+            .field("require_private_scope", &self.require_private_scope)
             .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
@@ -931,10 +933,27 @@ where
             issuer,
             skipper: Box::new(skipper),
             cache_private: false,
+            require_private_scope: false,
             warned_unscoped_private: AtomicBool::new(false),
             max_body_bytes: None,
             in_flight: Arc::new(InFlight::default()),
         }
+    }
+
+    /// Creates a `Cache` configured for user- or credential-scoped private caching
+    /// (`cache_private(true)` + [`Self::require_private_scope`]`(true)`).
+    ///
+    /// Unlike calling `.cache_private(true)` on [`Self::new`], `new_private` fails closed
+    /// at runtime if paired with an unscoped [`RequestIssuer`] (where
+    /// [`CacheIssuer::is_private_scoped`] is `false`), refusing to cache or replay requests
+    /// carrying `Authorization`/`Cookie` or responses carrying `Set-Cookie` /
+    /// `Cache-Control: private` so authenticated payloads can never leak across users.
+    #[inline]
+    #[must_use]
+    pub fn new_private(store: S, issuer: I) -> Self {
+        Self::new(store, issuer)
+            .cache_private(true)
+            .require_private_scope(true)
     }
     /// Sets skipper and returns a new `Cache`.
     #[inline]
@@ -964,6 +983,20 @@ where
     #[must_use]
     pub fn cache_private(mut self, cache_private: bool) -> Self {
         self.cache_private = cache_private;
+        self
+    }
+
+    /// Requires [`CacheIssuer::is_private_scoped`] to return `true` before admitting or
+    /// replaying private/credentialed requests and responses under [`Self::cache_private`].
+    ///
+    /// When enabled (`true`), pairing `cache_private(true)` with an unscoped [`RequestIssuer`]
+    /// fails closed (behaving as `cache_private(false)` and logging a warning) instead of
+    /// sharing private responses across users. Prefer [`Self::new_private`], which enables
+    /// this guard automatically.
+    #[inline]
+    #[must_use]
+    pub fn require_private_scope(mut self, require: bool) -> Self {
+        self.require_private_scope = require;
         self
     }
 
@@ -1237,6 +1270,21 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
+        let issuer_scoped = self.issuer.is_private_scoped();
+        if self.cache_private
+            && !issuer_scoped
+            && !self.warned_unscoped_private.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                require_private_scope = self.require_private_scope,
+                "Cache::cache_private(true) is active with an unscoped RequestIssuer; configure \
+                 RequestIssuer::with_vary_header or a custom user-scoped CacheIssuer (use \
+                 Cache::new_private to enforce fail-closed private isolation)"
+            );
+        }
+        let effective_cache_private =
+            self.cache_private && (!self.require_private_scope || issuer_scoped);
+
         if self.skipper.skipped(req, depot)
             || response_has_prepopulated_state(res)
             || request_disallows_reuse(req)
@@ -1247,20 +1295,10 @@ where
             || [IF_MATCH, IF_UNMODIFIED_SINCE, IF_NONE_MATCH, IF_MODIFIED_SINCE, IF_RANGE]
                 .iter()
                 .any(|header| req.headers().contains_key(header))
-            || (!self.cache_private && request_has_private_cache_headers(req))
+            || (!effective_cache_private && request_has_private_cache_headers(req))
         {
             ctrl.call_next(req, depot, res).await;
             return;
-        }
-        if self.cache_private
-            && !self.issuer.is_private_scoped()
-            && !self.warned_unscoped_private.swap(true, Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "Cache::cache_private(true) is active with an unscoped RequestIssuer; private or \
-                 authenticated responses may be shared across users unless RequestIssuer::with_vary_header \
-                 or a custom user-scoped CacheIssuer is configured"
-            );
         }
         let Some(key) = self.issuer.issue(req, depot).await else {
             // No cache key means "do not cache this request"; still run the rest
@@ -1310,7 +1348,7 @@ where
                 &self.store,
                 key,
                 CacheAdmissionPolicy {
-                    cache_private: self.cache_private,
+                    cache_private: effective_cache_private,
                     max_body_bytes: self.max_body_bytes,
                 },
                 req,
@@ -3320,5 +3358,52 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(bob.take_string().await.unwrap(), "hello:Bearer bob-token");
+
+        // `Cache::new_private` with an unscoped `RequestIssuer` fails closed and refuses to
+        // cache or leak authenticated or `Cache-Control: private` responses across users.
+        #[handler]
+        async fn private_header_only(req: &mut Request, res: &mut Response) {
+            let user = req
+                .headers()
+                .get("x-account")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("anon");
+            res.headers_mut().insert(
+                salvo_core::http::header::CACHE_CONTROL,
+                salvo_core::http::HeaderValue::from_static("private, max-age=60"),
+            );
+            res.render(format!("private:{user}"));
+        }
+
+        let unscoped_private_service = Service::new(
+            Router::new()
+                .hoop(Cache::new_private(
+                    RecordingStore::default(),
+                    RequestIssuer::new(),
+                ))
+                .push(Router::with_path("me").get(whoami))
+                .push(Router::with_path("acct").get(private_header_only)),
+        );
+        let mut r1 = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer alice", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(r1.take_string().await.unwrap(), "hello:Bearer alice");
+        let mut r2 = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer bob", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(r2.take_string().await.unwrap(), "hello:Bearer bob");
+
+        let mut p1 = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "alice", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(p1.take_string().await.unwrap(), "private:alice");
+        let mut p2 = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "bob", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(p2.take_string().await.unwrap(), "private:bob");
     }
 }

@@ -168,11 +168,22 @@ impl<K> MokaStore<K>
 where
     K: Hash + Eq + Send + Sync + Clone + 'static,
 {
-    /// Create a new `MokaStore`.
-    #[must_use] pub fn new(max_capacity: u64) -> Self {
+    /// Create a new `MokaStore` bounded by `max_capacity` cached entries.
+    ///
+    /// To bound aggregate memory by cached body + header bytes instead of entry count, use
+    /// [`Self::with_max_byte_capacity`] or [`Builder::max_byte_capacity`].
+    #[must_use]
+    pub fn new(max_capacity: u64) -> Self {
         Self {
             inner: MokaCache::new(max_capacity),
         }
+    }
+
+    /// Creates a `MokaStore` bounded by approximate total cached payload and header bytes
+    /// (`max_bytes`) rather than entry count.
+    #[must_use]
+    pub fn with_max_byte_capacity(max_bytes: u64) -> Self {
+        Self::builder().max_byte_capacity(max_bytes).build()
     }
 
     /// Returns a [`Builder`], which can build a `MokaStore`.
@@ -434,5 +445,16 @@ mod tests {
             evicted.load(Ordering::SeqCst),
             "outer_headers must be counted toward max_byte_capacity"
         );
+
+        let byte_store = MokaStore::<String>::with_max_byte_capacity(4096);
+        let key = "k".to_owned();
+        let entry = CachedEntry {
+            status: Some(StatusCode::OK),
+            headers: HeaderMap::new(),
+            body: CachedBody::Once("ok".into()),
+            outer_headers: None,
+        };
+        byte_store.save_entry(key.clone(), entry).await.unwrap();
+        assert!(byte_store.load_entry(&key).await.is_some());
     }
 }
