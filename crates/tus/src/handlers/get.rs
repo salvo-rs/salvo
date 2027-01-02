@@ -1,7 +1,11 @@
+use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use salvo_core::fs::NamedFile;
 use salvo_core::http::body::BytesFrame;
 use salvo_core::http::header::{
@@ -12,10 +16,176 @@ use salvo_core::{Depot, Request, Response, Router, handler};
 
 use crate::error::{ProtocolError, TusError};
 use crate::handlers::{Metadata, apply_common_headers, upload_expiration};
+use crate::lockers::LockGuard;
 use crate::method_override::TusMethodFilter;
 use crate::stores::ByteStream;
 use crate::utils::{check_tus_version, sanitize_path_component};
 use crate::{CancellationContext, H_TUS_RESUMABLE, H_TUS_VERSION, TUS_VERSION, Tus};
+
+type FrameStream = Pin<Box<dyn Stream<Item = io::Result<BytesFrame>> + Send + 'static>>;
+
+const DOWNLOAD_IDLE_TIMEOUT_MESSAGE: &str = "tus download stream idle timeout";
+
+struct InnerDownloadState {
+    stream: FrameStream,
+    lock: LockGuard,
+}
+
+impl InnerDownloadState {
+    fn close_ordered(self) {
+        let Self { stream, lock } = self;
+        // Close the underlying stream (including any open `NamedFile` /
+        // `tokio::fs::File` handle) strictly before releasing the TUS `LockGuard`
+        // so concurrent `DELETE` or `PATCH` requests on Windows never encounter
+        // an open-file sharing violation upon acquiring `write_lock`.
+        drop(stream);
+        drop(lock);
+    }
+}
+
+struct SharedDownloadState {
+    inner: Option<InnerDownloadState>,
+    last_polled: tokio::time::Instant,
+    timed_out: bool,
+    timeout_emitted: bool,
+    waker: Option<Waker>,
+}
+
+struct GuardedDownloadStream {
+    shared: Arc<Mutex<SharedDownloadState>>,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl GuardedDownloadStream {
+    fn new(stream: FrameStream, lock: LockGuard, idle_timeout: Option<Duration>) -> Self {
+        let shared = Arc::new(Mutex::new(SharedDownloadState {
+            inner: Some(InnerDownloadState { stream, lock }),
+            last_polled: tokio::time::Instant::now(),
+            timed_out: false,
+            timeout_emitted: false,
+            waker: None,
+        }));
+
+        let watchdog = idle_timeout.filter(|d| !d.is_zero()).map(|idle_timeout| {
+            let watchdog_shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                loop {
+                    let sleep_target = {
+                        let mut guard = watchdog_shared
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.inner.is_none() {
+                            return;
+                        }
+                        let Some(deadline) = guard.last_polled.checked_add(idle_timeout) else {
+                            return;
+                        };
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            let inner = guard.inner.take();
+                            guard.timed_out = true;
+                            let waker = guard.waker.take();
+                            drop(guard);
+                            if let Some(inner) = inner {
+                                inner.close_ordered();
+                            }
+                            if let Some(waker) = waker {
+                                waker.wake();
+                            }
+                            return;
+                        }
+                        let remaining = deadline - now;
+                        now.checked_add(remaining.max(Duration::from_millis(1)))
+                    };
+                    let Some(sleep_target) = sleep_target else {
+                        return;
+                    };
+                    tokio::time::sleep_until(sleep_target).await;
+                }
+            })
+        });
+
+        Self { shared, watchdog }
+    }
+}
+
+impl Stream for GuardedDownloadStream {
+    type Item = io::Result<BytesFrame>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let mut guard = this
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if guard.timed_out {
+            if !guard.timeout_emitted {
+                guard.timeout_emitted = true;
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    DOWNLOAD_IDLE_TIMEOUT_MESSAGE,
+                ))));
+            }
+            return Poll::Ready(None);
+        }
+
+        let Some(inner) = guard.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+
+        let poll = inner.stream.as_mut().poll_next(cx);
+        guard.last_polled = tokio::time::Instant::now();
+
+        match poll {
+            Poll::Ready(Some(item)) => {
+                guard.waker = None;
+                Poll::Ready(Some(item))
+            }
+            Poll::Ready(None) => {
+                let finished = guard.inner.take();
+                guard.waker = None;
+                drop(guard);
+                if let Some(handle) = this.watchdog.take() {
+                    handle.abort();
+                }
+                if let Some(inner) = finished {
+                    inner.close_ordered();
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if guard
+                    .waker
+                    .as_ref()
+                    .is_none_or(|existing| !existing.will_wake(cx.waker()))
+                {
+                    guard.waker = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Drop for GuardedDownloadStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.watchdog.take() {
+            handle.abort();
+        }
+        let inner = {
+            let mut guard = self
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.waker = None;
+            guard.inner.take()
+        };
+        if let Some(inner) = inner {
+            inner.close_ordered();
+        }
+    }
+}
 
 fn extract_safe_download_filename(metadata: Option<&Metadata>) -> Option<String> {
     let raw = metadata?.get_text("filename").ok().flatten()?.trim();
@@ -196,17 +366,16 @@ async fn get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             );
         }
         if res.body.is_stream() {
-            // Streaming outlives the handler. Keep the shared lock until EOF or
-            // response cancellation, so a writer cannot truncate this snapshot and
-            // DELETE/finalization cannot replace its backing file while it is read.
+            // Streaming outlives the handler. Keep the shared lock until EOF,
+            // response cancellation, or download idle timeout, so a writer cannot
+            // truncate this snapshot and DELETE/finalization cannot replace its
+            // backing file while it is read.
             let body = res.take_body();
-            res.stream(stream::unfold(
-                (body, lock),
-                |(mut body, lock)| async move {
-                    body.next()
-                        .await
-                        .map(|frame| (frame.map(BytesFrame), (body, lock)))
-                },
+            let frame_stream: FrameStream = Box::pin(body.map(|frame| frame.map(BytesFrame)));
+            res.stream(GuardedDownloadStream::new(
+                frame_stream,
+                lock,
+                opts.download_idle_timeout,
             ));
         }
         return;
@@ -247,14 +416,11 @@ async fn get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     }
 
     let capped = cap_stream_to_offset(reader, offset);
-    res.stream(stream::unfold(
-        (capped, lock),
-        |(mut stream, lock)| async move {
-            stream
-                .next()
-                .await
-                .map(|chunk| (chunk.map(BytesFrame::data), (stream, lock)))
-        },
+    let frame_stream: FrameStream = Box::pin(capped.map(|chunk| chunk.map(BytesFrame::data)));
+    res.stream(GuardedDownloadStream::new(
+        frame_stream,
+        lock,
+        opts.download_idle_timeout,
     ));
 }
 
