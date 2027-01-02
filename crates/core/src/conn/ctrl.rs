@@ -93,7 +93,13 @@ impl ConnCtrl {
         super::upgrades::UpgradeScope::new(self.clone(), receiver)
     }
 
-    #[cfg(any(feature = "rustls", feature = "native-tls", feature = "openssl"))]
+    #[cfg(any(
+        feature = "rustls",
+        feature = "quinn",
+        feature = "openssl",
+        feature = "native-tls",
+        test
+    ))]
     pub(crate) fn set_tls_protocol(&self, protocol: Option<&[u8]>) {
         let protocol = match protocol {
             None => 1,

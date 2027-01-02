@@ -169,11 +169,6 @@ impl<'a> PathState<'a> {
         Self::parse::<true>(path, false, false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_service(path: &'a str, reject_dot_segments: bool) -> Option<Self> {
-        Self::for_service_with_options(path, reject_dot_segments, false)
-    }
-
     pub(crate) fn for_service_with_options(
         path: &'a str,
         reject_dot_segments: bool,
