@@ -121,17 +121,20 @@ pub(crate) fn has_disallowed_address_cause(err: &(dyn std::error::Error + 'stati
 }
 
 pub(crate) fn is_globally_routable_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
+    match ip {
         IpAddr::V4(v4) => is_globally_routable_ipv4(v4),
         IpAddr::V6(v6) => is_globally_routable_ipv6(v6),
     }
 }
 
+/// Returns `true` only for unicast IPv4 destinations marked `Globally Reachable: True`
+/// under the IANA IPv4 Special-Purpose Address Registry (mirroring `Ipv4Addr::is_global`
+/// while also rejecting multicast `224.0.0.0/4`).
 fn is_globally_routable_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     if octets[0] == 0
-        || ip.is_loopback()
         || ip.is_private()
+        || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_multicast()
@@ -140,11 +143,16 @@ fn is_globally_routable_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
-    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000 {
         return false;
     }
-    // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24
-    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+    // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24, excluding globally reachable
+    // PCP Anycast (192.0.0.9/32, RFC 7723) and TURN Anycast (192.0.0.10/32, RFC 8155).
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 && octets[3] != 9 && octets[3] != 10 {
+        return false;
+    }
+    // RFC 6751 6a44-relay anycast: 192.88.99.2/32 (`Globally Reachable: False`).
+    if octets == [192, 88, 99, 2] {
         return false;
     }
     // RFC 2544 Benchmarking: 198.18.0.0/15
@@ -158,6 +166,10 @@ fn is_globally_routable_ipv4(ip: Ipv4Addr) -> bool {
     true
 }
 
+/// Returns `true` only for unicast IPv6 destinations marked `Globally Reachable: True`
+/// under the IANA IPv6 Special-Purpose Address Registry (mirroring `Ipv6Addr::is_global`,
+/// plus rejecting multicast `ff00::/8`, deprecated IPv4-compatible `::/96`, deprecated
+/// site-local `fec0::/10`, and `64:ff9b::/96` NAT64 addresses embedding non-global IPv4).
 fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified()
         || ip.is_loopback()
@@ -168,56 +180,65 @@ fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     let segs = ip.segments();
-    // Legacy IPv4-compatible IPv6 `::a.b.c.d`
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_globally_routable_ipv4(embedded);
-    }
-    // RFC 6052 Well-Known NAT64 Prefix (`64:ff9b::/96`) embeds IPv4 in bits 96..127.
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_globally_routable_ipv4(embedded);
-    }
-    // RFC 8215 Local-Use IPv4/IPv6 Translation Prefix (`64:ff9b:1::/48`) is non-globally
-    // routable by specification and permits `/48`, `/56`, `/64`, `/72`, and `/96` layouts.
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+    // IPv4-mapped (`::ffff:0:0/96`, IANA `Globally Reachable: False`) and deprecated
+    // IPv4-compatible (`::/96`, RFC 4291 §2.5.5.1) addresses.
+    if matches!(segs, [0, 0, 0, 0, 0, 0 | 0xffff, _, _]) {
         return false;
     }
-    // RFC 3056 6to4 (`2002::/16`) embeds the relay IPv4 destination in bits 16..47.
+    // RFC 6052 Well-Known NAT64 Prefix (`64:ff9b::/96`) is globally reachable only when
+    // its embedded IPv4 destination (bits 96..127) is itself globally routable.
+    if matches!(segs, [0x0064, 0xff9b, 0, 0, 0, 0, _, _]) {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_globally_routable_ipv4(embedded);
+    }
+    // RFC 8215 Local-Use IPv4/IPv6 Translation Prefix (`64:ff9b:1::/48`).
+    if matches!(segs, [0x0064, 0xff9b, 0x0001, ..]) {
+        return false;
+    }
+    // RFC 6666 Discard-Only (`100::/64`) and RFC 9780 Dummy IPv6 Prefix (`100:0:0:1::/64`).
+    if matches!(segs, [0x0100, 0, 0, 0 | 1, ..]) {
+        return false;
+    }
+    // RFC 2928 IETF Protocol Assignments (`2001::/23`): non-globally reachable (including
+    // Teredo `2001::/32`, Benchmarking `2001:2::/48`, and deprecated ORCHID `2001:10::/28`)
+    // except for explicit IANA `Globally Reachable: True` sub-allocations.
+    if segs[0] == 0x2001 && segs[1] < 0x0200 {
+        let raw = u128::from_be_bytes(ip.octets());
+        let allowed_suballocation =
+            // PCP Anycast (`2001:1::1/128`, RFC 7723), TURN Anycast (`2001:1::2/128`, RFC 8155),
+            // and DNS-SD SRP Anycast (`2001:1::3/128`, RFC 9665).
+            matches!(
+                raw,
+                0x2001_0001_0000_0000_0000_0000_0000_0001
+                    ..=0x2001_0001_0000_0000_0000_0000_0000_0003
+            )
+            // AMT (`2001:3::/32`, RFC 7450)
+            || segs[1] == 0x0003
+            // AS112-v6 (`2001:4:112::/48`, RFC 7535)
+            || (segs[1] == 0x0004 && segs[2] == 0x0112)
+            // ORCHIDv2 (`2001:20::/28`, RFC 7343) and DETs (`2001:30::/28`, RFC 9374)
+            || matches!(segs[1], 0x0020..=0x003f);
+        return allowed_suballocation;
+    }
+    // Documentation prefixes: RFC 3849 (`2001:db8::/32`) and RFC 9637 (`3fff::/20`).
+    if matches!(segs, [0x2001, 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..]) {
+        return false;
+    }
+    // RFC 3056 6to4 (`2002::/16`, IANA `Globally Reachable: N/A`).
     if segs[0] == 0x2002 {
-        let embedded = Ipv4Addr::new(
-            (segs[1] >> 8) as u8,
-            segs[1] as u8,
-            (segs[2] >> 8) as u8,
-            segs[2] as u8,
-        );
-        return is_globally_routable_ipv4(embedded);
-    }
-    // RFC 6890 IETF Protocol Assignments (`2001::/23`, including Teredo `2001::/32` and
-    // Benchmarking `2001:2::/48`) and ORCHID/ORCHIDv2 (`2001:10::/28`, `2001:20::/28`).
-    if segs[0] == 0x2001
-        && ((segs[1] & 0xfe00) == 0x0000
-            || (segs[1] & 0xfff0) == 0x0010
-            || (segs[1] & 0xfff0) == 0x0020)
-    {
         return false;
     }
-    // RFC 3849 Documentation: 2001:db8::/32
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+    // RFC 9602 Segment Routing (SRv6) SIDs (`5f00::/16`).
+    if segs[0] == 0x5f00 {
         return false;
     }
-    // RFC 6666 Discard-Only: 100::/64
-    if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
+    // RFC 3879 deprecated Site-Local Unicast (`fec0::/10`).
+    if (segs[0] & 0xffc0) == 0xfec0 {
         return false;
     }
     true
@@ -2284,9 +2305,25 @@ mod tests {
             "1.1.1.1",
             "8.8.8.8",
             "93.184.216.34",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.175.48.1",
             "2606:4700:4700::1111",
-            "::ffff:93.184.216.34",
             "64:ff9b::5db8:d822",
+            "100:0:0:2::1",
+            "2001:1::1",
+            "2001:1::2",
+            "2001:1::3",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::1",
+            "2001:30::1",
+            "2620:4f:8000::1",
+            "3fff:1000::1",
+            "5eff:ffff::1",
+            "6000::1",
         ] {
             let ip: IpAddr = global.parse().unwrap();
             assert!(is_globally_routable_ip(ip), "expected global: {global}");
@@ -2303,32 +2340,60 @@ mod tests {
             "169.254.169.254",
             "100.64.0.1",
             "100.127.255.254",
+            "192.0.0.0",
             "192.0.0.1",
+            "192.0.0.8",
+            "192.0.0.170",
+            "192.0.0.171",
             "192.0.2.1",
+            "192.88.99.2",
             "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "224.0.0.1",
             "240.0.0.1",
             "255.255.255.255",
             "::",
             "::1",
+            "::93.184.216.34",
+            "::ffff:0.0.0.0",
+            "::ffff:93.184.216.34",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
             "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
             "64:ff9b:1::7f00:1",
             "64:ff9b:1:0:a:808:800:0",
             "64:ff9b:1::5db8:d822",
+            "100::",
+            "100::1",
+            "100:0:0:1::",
+            "100:0:0:1::1",
+            "100:0:0:1:ffff:ffff:ffff:ffff",
+            "2001::1",
+            "2001:1::4",
+            "2001:2::1",
+            "2001:4:113::1",
+            "2001:10::1",
+            "2001:40::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002::1",
+            "2002:5db8:d822::1",
             "2002:7f00:1::1",
             "2002:a9fe:a9fe::1",
-            "2001::1",
-            "2001:2::1",
-            "2001:20::1",
+            "3fff::",
+            "3fff::1",
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f00::",
+            "5f00::1",
+            "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
             "fc00::1",
             "fd00:ec2::254",
             "fe80::1",
+            "fec0::1",
             "ff02::1",
-            "2001:db8::1",
-            "100::1",
         ] {
             let ip: IpAddr = disallowed.parse().unwrap();
             assert!(
