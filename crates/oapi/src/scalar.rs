@@ -117,7 +117,13 @@ impl Scalar {
     pub fn lib_url(mut self, lib_url: impl Into<Cow<'static, str>>) -> Self {
         let lib_url = lib_url.into();
         if !self.custom_integrity {
-            self.integrity = (lib_url == DEFAULT_LIB_URL).then_some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+            if lib_url == DEFAULT_LIB_URL && self.integrity.is_none() {
+                self.integrity = Some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+            } else if lib_url != DEFAULT_LIB_URL
+                && self.integrity.as_deref() == Some(DEFAULT_LIB_INTEGRITY)
+            {
+                self.integrity = None;
+            }
         }
         self.lib_url = lib_url;
         self
@@ -355,6 +361,21 @@ mod tests {
             .unwrap();
         assert!(html.contains(r#"<script src="/static/direct-mut.js"></script>"#));
         assert!(!html.contains("integrity="));
+
+        // Direct assignment to `pub integrity` followed by `.lib_url(...)` must preserve the
+        // caller's custom hash rather than clearing it.
+        let mut field_sri = Scalar::new("/openapi.json");
+        field_sri.integrity = Some("sha384-field-assigned".into());
+        let field_sri = field_sri.lib_url("/static/custom-with-field-sri.js");
+        let html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(field_sri))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(html.contains(
+            r#"<script src="/static/custom-with-field-sri.js" integrity="sha384-field-assigned" crossorigin="anonymous"></script>"#
+        ));
 
         let no_sri = Scalar::new("/openapi.json").without_integrity();
         let html = TestClient::get("http://127.0.0.1:5801/")

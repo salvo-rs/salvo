@@ -121,7 +121,13 @@ impl ReDoc {
     pub fn lib_url(mut self, lib_url: impl Into<Cow<'static, str>>) -> Self {
         let lib_url = lib_url.into();
         if !self.custom_integrity {
-            self.integrity = (lib_url == DEFAULT_LIB_URL).then_some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+            if lib_url == DEFAULT_LIB_URL && self.integrity.is_none() {
+                self.integrity = Some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+            } else if lib_url != DEFAULT_LIB_URL
+                && self.integrity.as_deref() == Some(DEFAULT_LIB_INTEGRITY)
+            {
+                self.integrity = None;
+            }
         }
         self.lib_url = lib_url;
         self
@@ -216,6 +222,19 @@ mod tests {
             .unwrap();
         assert!(custom_html.contains(r#"<script src="/local/redoc.js"></script>"#));
         assert!(!custom_html.contains("integrity="));
+
+        let mut field_sri = ReDoc::new("/openapi.json");
+        field_sri.integrity = Some("sha384-field-redoc".into());
+        let field_sri = field_sri.lib_url("/local/redoc.js");
+        let field_html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(field_sri))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(field_html.contains(
+            r#"<script src="/local/redoc.js" integrity="sha384-field-redoc" crossorigin="anonymous"></script>"#
+        ));
     }
 
     #[tokio::test]
