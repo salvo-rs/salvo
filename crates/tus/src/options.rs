@@ -175,6 +175,15 @@ pub struct TusOptions {
     /// Allow downloading uploaded files via `GET /{id}` (enabled by default).
     pub enable_download: bool,
 
+    /// Maximum idle time allowed between body polls on a streaming `GET /{id}`
+    /// download before a background watchdog closes the backing stream and
+    /// releases the shared upload read lock.
+    ///
+    /// Defaults to `Some(Duration::from_secs(60))`. Setting `None` (or passing
+    /// [`Duration::ZERO`](std::time::Duration::ZERO) to
+    /// [`Self::with_download_idle_timeout`]) disables the idle watchdog.
+    pub download_idle_timeout: Option<std::time::Duration>,
+
     /// Function to generate upload IDs.
     pub upload_id_naming_function: NamingFunction,
 
@@ -213,6 +222,7 @@ impl fmt::Debug for TusOptions {
                 &self.disable_termination_for_finished_uploads,
             )
             .field("enable_download", &self.enable_download)
+            .field("download_idle_timeout", &self.download_idle_timeout)
             .field("upload_id_naming_function", &"<callback>")
             .field(
                 "generate_url_function",
@@ -235,6 +245,24 @@ impl fmt::Debug for TusOptions {
 }
 
 impl TusOptions {
+    /// Sets the maximum idle time allowed between body polls on a streaming
+    /// `GET /{id}` download before closing the stream and releasing its shared
+    /// read lock.
+    ///
+    /// Passing [`std::time::Duration::ZERO`] disables the idle timeout.
+    #[must_use]
+    pub fn with_download_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.download_idle_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
+    }
+
+    /// Disables the streaming `GET /{id}` download idle timeout watchdog.
+    #[must_use]
+    pub fn without_download_idle_timeout(mut self) -> Self {
+        self.download_idle_timeout = None;
+        self
+    }
+
     /// Acquires a write lock for the given upload ID.
     pub async fn acquire_lock(
         &self,
@@ -465,6 +493,7 @@ impl Default for TusOptions {
             lock_drain_timeout: Some(3000),
             disable_termination_for_finished_uploads: false,
             enable_download: true,
+            download_idle_timeout: Some(std::time::Duration::from_secs(60)),
             upload_id_naming_function: Arc::new(|_req, _metadata| {
                 Box::pin(async move { Ok(uuid::Uuid::new_v4().to_string()) })
             }), // Default use uuid.
@@ -747,6 +776,11 @@ mod tests {
         assert!(options.allowed_origins.is_empty());
         assert_eq!(options.lock_drain_timeout, Some(3000));
         assert!(!options.disable_termination_for_finished_uploads);
+        assert!(options.enable_download);
+        assert_eq!(
+            options.download_idle_timeout,
+            Some(std::time::Duration::from_secs(60))
+        );
         assert!(options.generate_url_function.is_none());
         assert!(options.on_incoming_request.is_none());
         assert!(options.on_upload_create.is_none());

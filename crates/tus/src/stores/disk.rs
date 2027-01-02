@@ -230,6 +230,36 @@ impl DiskStore {
         }
     }
 
+    /// Spawns a background task that periodically sweeps expired unfinished uploads
+    /// from this [`DiskStore`], coordinating per-upload locks through `locker`.
+    ///
+    /// Call [`JoinHandle::abort`](tokio::task::JoinHandle::abort) on the returned
+    /// handle to stop the task during shutdown. Passing
+    /// [`std::time::Duration::ZERO`] clamps the sweep interval to `100ms`.
+    #[must_use]
+    pub fn spawn_cleanup_task(
+        &self,
+        locker: std::sync::Arc<dyn crate::Locker>,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.clone();
+        let period = if interval.is_zero() {
+            std::time::Duration::from_millis(100)
+        } else {
+            interval
+        };
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = store.sweep_expired(locker.as_ref()).await {
+                    warn!(error = %err, "periodic tus disk store expired-upload sweep failed");
+                }
+            }
+        })
+    }
+
     #[cfg(test)]
     async fn at_commit_stage(&self, stage: CommitStage) {
         if let Some(checkpoint) = &self.checkpoint

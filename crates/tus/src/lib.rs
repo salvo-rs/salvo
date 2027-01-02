@@ -45,10 +45,10 @@
 //!
 //! Downloads can read incomplete uploads, but expose only the committed offset
 //! reported by HEAD. Length, ranges and validators describe that same prefix.
-//! A streaming download holds a shared upload lock until its body reaches EOF or
-//! is dropped; PATCH and DELETE wait for it, preventing a changing file from
-//! invalidating the response. Applications should bound slow download lifetimes
-//! through their transport policy. Deployments sharing a store across processes
+//! A streaming download holds a shared upload lock until its body reaches EOF,
+//! is dropped, or exceeds [`Tus::with_download_idle_timeout`] (60 seconds by
+//! default); PATCH and DELETE wait for it, preventing a changing file from
+//! invalidating the response. Deployments sharing a store across processes
 //! must supply a locker shared by those processes.
 //!
 //! # Lifecycle Hooks
@@ -428,6 +428,25 @@ impl Tus {
         self
     }
 
+    /// Sets the maximum idle duration allowed between body polls on a streaming
+    /// `GET /{id}` download before closing the open file/reader stream and
+    /// releasing its shared upload read lock.
+    ///
+    /// Defaults to 60 seconds. Passing [`std::time::Duration::ZERO`] disables
+    /// the idle watchdog.
+    #[must_use]
+    pub fn with_download_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.options = self.options.with_download_idle_timeout(timeout);
+        self
+    }
+
+    /// Disables the idle timeout watchdog on streaming `GET /{id}` downloads.
+    #[must_use]
+    pub fn without_download_idle_timeout(mut self) -> Self {
+        self.options = self.options.without_download_idle_timeout();
+        self
+    }
+
     /// Sets the [`DataStore`] used to persist uploads.
     #[must_use]
     pub fn store(mut self, store: impl DataStore) -> Self {
@@ -468,6 +487,34 @@ impl Tus {
         self.store
             .delete_expired(self.options.locker.as_ref())
             .await
+    }
+
+    /// Spawns a background task that periodically purges expired unfinished
+    /// uploads from the configured [`DataStore`], coordinating per-upload locks
+    /// through this service's [`Locker`].
+    ///
+    /// Call [`JoinHandle::abort`](tokio::task::JoinHandle::abort) on the
+    /// returned handle to cancel the periodic task during shutdown. Passing
+    /// [`std::time::Duration::ZERO`] clamps the sweep interval to `100ms`.
+    #[must_use]
+    pub fn spawn_cleanup_task(&self, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let store = Arc::clone(&self.store);
+        let locker = Arc::clone(&self.options.locker);
+        let period = if interval.is_zero() {
+            std::time::Duration::from_millis(100)
+        } else {
+            interval
+        };
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = store.delete_expired(locker.as_ref()).await {
+                    tracing::warn!(error = %err, "periodic tus expired-upload cleanup failed");
+                }
+            }
+        })
     }
 
     /// Builds the Salvo router that serves the configured tus endpoints.
