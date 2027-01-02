@@ -113,13 +113,14 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter, Write};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use salvo_core::handler::Skipper;
 use salvo_core::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, IF_MATCH, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, RANGE, SET_COOKIE, VARY,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, HeaderName, HeaderValue, IF_MATCH,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, RANGE, SET_COOKIE, VARY,
 };
 use salvo_core::http::{BufferedBody, HeaderMap, ResBody, StatusCode};
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, async_trait, cfg_feature};
@@ -145,6 +146,16 @@ pub trait CacheIssuer: Send + Sync + 'static {
         req: &mut Request,
         depot: &Depot,
     ) -> impl Future<Output = Option<Self::Key>> + Send;
+
+    /// Returns `true` when keys produced by this issuer incorporate user-, session-,
+    /// or credential-identifying context suitable for [`Cache::cache_private`].
+    ///
+    /// Custom [`CacheIssuer`] implementations default to `true`; [`RequestIssuer`]
+    /// returns `false` unless at least one header was added via
+    /// [`RequestIssuer::with_vary_header`].
+    fn is_private_scoped(&self) -> bool {
+        true
+    }
 }
 impl<F, K> CacheIssuer for F
 where
@@ -188,6 +199,7 @@ pub struct RequestIssuer {
     normalize_path: bool,
     use_query: bool,
     use_method: bool,
+    vary_headers: Vec<HeaderName>,
 }
 impl Default for RequestIssuer {
     fn default() -> Self {
@@ -205,6 +217,7 @@ impl RequestIssuer {
             normalize_path: false,
             use_query: true,
             use_method: true,
+            vary_headers: Vec::new(),
         }
     }
     /// Whether to use the request's URI scheme when generating the key.
@@ -256,6 +269,38 @@ impl RequestIssuer {
     pub fn use_method(mut self, value: bool) -> Self {
         self.use_method = value;
         self
+    }
+
+    /// Include all values of `header` in the generated cache key so representations are
+    /// isolated per header value (for example `Authorization`, `Cookie`, or a tenant header
+    /// when [`Cache::cache_private`] is enabled).
+    #[must_use]
+    pub fn with_vary_header(mut self, header: HeaderName) -> Self {
+        if !self.vary_headers.contains(&header) {
+            self.vary_headers.push(header);
+        }
+        self
+    }
+
+    /// Include all values of each header in `headers` in the generated cache key.
+    #[must_use]
+    pub fn with_vary_headers<I>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = HeaderName>,
+    {
+        for header in headers {
+            if !self.vary_headers.contains(&header) {
+                self.vary_headers.push(header);
+            }
+        }
+        self
+    }
+
+    /// Returns `true` if at least one request header was added via [`Self::with_vary_header`]
+    /// or [`Self::with_vary_headers`].
+    #[must_use]
+    pub fn has_vary_headers(&self) -> bool {
+        !self.vary_headers.is_empty()
     }
 }
 
@@ -358,7 +403,30 @@ impl CacheIssuer for RequestIssuer {
         if self.use_method {
             push_component(&mut key, req.method().as_str());
         }
+        if !self.vary_headers.is_empty() {
+            let _ = write!(key, "{}:", self.vary_headers.len());
+            for header_name in &self.vary_headers {
+                push_component(&mut key, header_name.as_str());
+                let values: Vec<&[u8]> = req
+                    .headers()
+                    .get_all(header_name)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .collect();
+                let _ = write!(key, "{}:", values.len());
+                for val_bytes in values {
+                    let _ = write!(key, "{}:", val_bytes.len());
+                    for &b in val_bytes {
+                        let _ = write!(key, "{b:02x}");
+                    }
+                }
+            }
+        }
         Some(key)
+    }
+
+    fn is_private_scoped(&self) -> bool {
+        self.has_vary_headers()
     }
 }
 
@@ -830,6 +898,7 @@ where
     /// Skipper.
     pub skipper: Box<dyn Skipper>,
     cache_private: bool,
+    warned_unscoped_private: AtomicBool,
     max_body_bytes: Option<usize>,
     in_flight: Arc<InFlight<S::Key>>,
 }
@@ -862,6 +931,7 @@ where
             issuer,
             skipper: Box::new(skipper),
             cache_private: false,
+            warned_unscoped_private: AtomicBool::new(false),
             max_body_bytes: None,
             in_flight: Arc::new(InFlight::default()),
         }
@@ -1181,6 +1251,16 @@ where
         {
             ctrl.call_next(req, depot, res).await;
             return;
+        }
+        if self.cache_private
+            && !self.issuer.is_private_scoped()
+            && !self.warned_unscoped_private.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "Cache::cache_private(true) is active with an unscoped RequestIssuer; private or \
+                 authenticated responses may be shared across users unless RequestIssuer::with_vary_header \
+                 or a custom user-scoped CacheIssuer is configured"
+            );
         }
         let Some(key) = self.issuer.issue(req, depot).await else {
             // No cache key means "do not cache this request"; still run the rest
@@ -3202,5 +3282,43 @@ mod tests {
         assert_eq!(big.status_code, Some(StatusCode::OK));
         assert_eq!(big.take_string().await.unwrap().len(), 17);
         assert_eq!(store.saves(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_issuer_with_vary_header_isolates_private_cached_responses_per_user() {
+        #[handler]
+        async fn whoami(req: &mut Request, res: &mut Response) {
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("anon");
+            res.render(format!("hello:{auth}"));
+        }
+
+        let unvaried = RequestIssuer::new();
+        assert!(!unvaried.is_private_scoped());
+
+        let scoped_issuer =
+            RequestIssuer::new().with_vary_header(salvo_core::http::header::AUTHORIZATION);
+        assert!(scoped_issuer.is_private_scoped());
+
+        let cache = Cache::new(RecordingStore::default(), scoped_issuer).cache_private(true);
+        let service = Service::new(Router::with_path("me").hoop(cache).get(whoami));
+
+        let mut alice = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer alice-token", true)
+            .send(&service)
+            .await;
+        assert_eq!(
+            alice.take_string().await.unwrap(),
+            "hello:Bearer alice-token"
+        );
+
+        let mut bob = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer bob-token", true)
+            .send(&service)
+            .await;
+        assert_eq!(bob.take_string().await.unwrap(), "hello:Bearer bob-token");
     }
 }

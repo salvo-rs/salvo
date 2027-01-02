@@ -13,6 +13,11 @@ use tokio::sync::RwLock;
 
 use super::{ChallengeType, DistributedHttp01, LETS_ENCRYPT_PRODUCTION};
 
+/// Default bounded in-memory certificate cache capacity applied automatically when
+/// [`AcmeConfigBuilder::on_demand`] is enabled without an explicit
+/// [`AcmeConfigBuilder::cache_capacity`] call.
+pub(crate) const DEFAULT_ON_DEMAND_CACHE_CAPACITY: usize = 1_024;
+
 /// ACME configuration.
 #[allow(dead_code)]
 pub struct AcmeConfig {
@@ -23,6 +28,7 @@ pub struct AcmeConfig {
     pub(crate) challenge_type: ChallengeType,
     pub(crate) cache_path: Option<PathBuf>,
     pub(crate) cache_capacity: usize,
+    pub(crate) cache_capacity_explicit: bool,
     pub(crate) keys_for_http01: Option<Arc<RwLock<HashMap<String, String>>>>,
     pub(crate) http01_distributed: Arc<std::sync::RwLock<DistributedHttp01>>,
     pub(crate) renewal_window_ratio: f64,
@@ -91,6 +97,7 @@ impl AcmeConfigBuilder {
             challenge_type: ChallengeType::TlsAlpn01,
             cache_path: None,
             cache_capacity: 0,
+            cache_capacity_explicit: false,
             keys_for_http01: None,
             http01_distributed: Default::default(),
             renewal_window_ratio: certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
@@ -277,6 +284,7 @@ impl AcmeConfigBuilder {
     #[must_use]
     pub fn cache_capacity(mut self, capacity: usize) -> Self {
         self.cache_capacity = capacity;
+        self.cache_capacity_explicit = true;
         self
     }
 
@@ -401,7 +409,14 @@ impl AcmeConfigBuilder {
     /// Computes the effective [`certon::CertCache`] capacity so pre-configured static
     /// [`domains`](Self::domains) never lose residency or synchronous TLS serving capability.
     pub(crate) fn effective_cache_capacity(&self) -> usize {
-        if self.cache_capacity == 0 {
+        let configured = if self.cache_capacity_explicit {
+            self.cache_capacity
+        } else if self.on_demand.is_some() {
+            DEFAULT_ON_DEMAND_CACHE_CAPACITY
+        } else {
+            self.cache_capacity
+        };
+        if configured == 0 {
             return 0;
         }
         let unique_static_domains = self
@@ -416,7 +431,7 @@ impl AcmeConfigBuilder {
         } else {
             unique_static_domains
         };
-        self.cache_capacity.max(min_capacity)
+        configured.max(min_capacity)
     }
 
     pub(crate) fn sync_http01_distributed(&self) {
@@ -605,6 +620,26 @@ mod tests {
             obtain_func: None,
         }));
         assert_eq!(with_on_demand.effective_cache_capacity(), 3);
+
+        // Enabling `on_demand` without an explicit `.cache_capacity(...)` bounds the
+        // in-memory certificate cache to `DEFAULT_ON_DEMAND_CACHE_CAPACITY` by default,
+        // while an explicit `.cache_capacity(0)` opts back into unlimited caching.
+        let default_on_demand = AcmeConfig::builder()
+            .add_domain("example.com")
+            .on_demand(Arc::new(OnDemandConfig {
+                decision_func: None,
+                host_allowlist: None,
+                rate_limit: None,
+                obtain_func: None,
+            }))
+            .build()
+            .unwrap();
+        assert_eq!(
+            default_on_demand.effective_cache_capacity(),
+            DEFAULT_ON_DEMAND_CACHE_CAPACITY
+        );
+        let explicit_unlimited_on_demand = default_on_demand.cache_capacity(0);
+        assert_eq!(explicit_unlimited_on_demand.effective_cache_capacity(), 0);
     }
     #[test]
     fn invalid_renewal_window_is_rejected_before_binding() {
