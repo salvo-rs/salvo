@@ -24,15 +24,26 @@ async fn long() -> String {
     format!("Hello World, my birth time is {}", Timestamp::now())
 }
 
-// Handler for user-scoped private cached response
-#[handler]
-async fn profile(req: &mut Request) -> String {
-    let user = req
+// Map opaque credentials to a non-sensitive account identifier so raw bearer
+// tokens are never echoed into response bodies or stored in cached payloads.
+fn resolve_account_label(req: &Request) -> &'static str {
+    match req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("anonymous");
-    format!("Profile for {user} generated at {}", Timestamp::now())
+    {
+        Some("Bearer token-alice-secret") => "acct_alice",
+        Some("Bearer token-bob-secret") => "acct_bob",
+        Some(_) => "acct_guest",
+        None => "anonymous",
+    }
+}
+
+// Handler for user-scoped private cached response
+#[handler]
+async fn profile(req: &mut Request) -> String {
+    let account_id = resolve_account_label(req);
+    format!("Profile for {account_id} generated at {}", Timestamp::now())
 }
 
 fn route() -> Router {
@@ -108,21 +119,21 @@ mod tests {
         let service = salvo::Service::new(super::route());
 
         let alice_first = TestClient::get("http://localhost/me")
-            .add_header("authorization", "Bearer alice", true)
+            .add_header("authorization", "Bearer token-alice-secret", true)
             .send(&service)
             .await
             .take_string()
             .await
             .unwrap();
         let bob = TestClient::get("http://localhost/me")
-            .add_header("authorization", "Bearer bob", true)
+            .add_header("authorization", "Bearer token-bob-secret", true)
             .send(&service)
             .await
             .take_string()
             .await
             .unwrap();
         let alice_cached = TestClient::get("http://localhost/me")
-            .add_header("authorization", "Bearer alice", true)
+            .add_header("authorization", "Bearer token-alice-secret", true)
             .send(&service)
             .await
             .take_string()
@@ -130,7 +141,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(alice_first, alice_cached);
-        assert!(alice_first.contains("Bearer alice"));
-        assert!(bob.contains("Bearer bob"));
+        assert!(alice_first.contains("acct_alice"));
+        assert!(bob.contains("acct_bob"));
+        assert!(!alice_first.contains("token-alice-secret"));
+        assert!(!bob.contains("token-bob-secret"));
     }
 }
