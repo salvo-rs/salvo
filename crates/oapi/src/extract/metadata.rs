@@ -741,12 +741,14 @@ fn walk_container(
                             }
                             | ExtractFieldOapiOverride::Required { explicit: true, .. }
                     );
+                let child_defaults =
+                    metadata.flattened_field_defaults(meta_field, inherited_defaults);
                 let start_idx = body_acc.fields.len();
                 walk_container(
                     operation,
                     child_container,
                     &qualified_field,
-                    defaults,
+                    child_defaults,
                     WalkFlags {
                         optional: child_optional,
                         inner_optional: child_inner_optional,

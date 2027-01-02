@@ -457,6 +457,7 @@ mod path_params;
 pub use path_params::PathParams;
 mod path_state;
 pub use path_state::PathState;
+pub(crate) use path_state::normalize_request_path;
 mod flow_ctrl;
 use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};

@@ -43,6 +43,7 @@ struct FieldInfo {
     serde_rename: Option<String>,
     serde_aliases: Vec<String>,
     flatten: bool,
+    inherit_default_sources: Option<bool>,
     has_default: bool,
     is_optional: bool,
 }
@@ -56,6 +57,7 @@ impl TryFrom<&Field> for FieldInfo {
         let mut aliases = Vec::with_capacity(field.attrs.len());
         let mut rename = None;
         let mut flatten = None;
+        let mut inherit_default_sources = None;
         let mut oapi_required_false = false;
         let mut oapi_has_source = false;
         for attr in attrs {
@@ -70,6 +72,9 @@ impl TryFrom<&Field> for FieldInfo {
                 }
                 if info.flatten.is_some() {
                     flatten = info.flatten;
+                }
+                if info.inherit_default_sources.is_some() {
+                    inherit_default_sources = info.inherit_default_sources;
                 }
                 if let Some((req_false, has_src)) = info.oapi_meta {
                     oapi_required_false = req_false;
@@ -129,6 +134,11 @@ impl TryFrom<&Field> for FieldInfo {
                     "flatten field should not define aliases.",
                 ));
             }
+        } else if inherit_default_sources.is_some() {
+            return Err(Error::new_spanned(
+                ident,
+                "`no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
+            ));
         }
 
         let is_optional = unwrap_option_type(&field.ty).is_some();
@@ -142,10 +152,50 @@ impl TryFrom<&Field> for FieldInfo {
             serde_rename,
             serde_aliases,
             flatten,
+            inherit_default_sources,
             has_default,
             is_optional,
         })
     }
+}
+
+fn parse_bool_expr(expr: &Expr) -> syn::Result<bool> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Bool(b), ..
+        }) => Ok(b.value()),
+        _ => Err(Error::new_spanned(expr, "expected boolean literal")),
+    }
+}
+
+fn parse_flatten_options(input: ParseStream) -> syn::Result<Option<bool>> {
+    if !input.peek(syn::token::Paren) {
+        return Ok(None);
+    }
+    let content;
+    syn::parenthesized!(content in input);
+    let mut inherit = None;
+    while !content.is_empty() {
+        let key: Ident = content.parse()?;
+        match key.to_string().as_str() {
+            "no_inherit" => {
+                inherit = Some(false);
+            }
+            "inherit" | "inherit_default_sources" => {
+                content.parse::<Token![=]>()?;
+                let expr: Expr = content.parse()?;
+                inherit = Some(parse_bool_expr(&expr)?);
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    key,
+                    "unexpected `flatten(...)` option; expected `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
+                ));
+            }
+        }
+        let _ = content.parse::<Token![,]>();
+    }
+    Ok(inherit)
 }
 
 #[derive(Default, Debug)]
@@ -154,6 +204,7 @@ struct ExtractFieldInfo {
     aliases: Vec<String>,
     rename: Option<String>,
     flatten: Option<bool>,
+    inherit_default_sources: Option<bool>,
     oapi_meta: Option<(bool, bool)>,
 }
 impl Parse for ExtractFieldInfo {
@@ -179,6 +230,17 @@ impl Parse for ExtractFieldInfo {
                 }
                 "flatten" => {
                     extract.flatten = Some(true);
+                    if let Some(inherit) = parse_flatten_options(input)? {
+                        extract.inherit_default_sources = Some(inherit);
+                    }
+                }
+                "no_inherit" => {
+                    extract.inherit_default_sources = Some(false);
+                }
+                "inherit_default_sources" => {
+                    input.parse::<Token![=]>()?;
+                    let expr = input.parse::<Expr>()?;
+                    extract.inherit_default_sources = Some(parse_bool_expr(&expr)?);
                 }
                 "oapi" => {
                     extract.oapi_meta = Some(parse_oapi_field_override(input)?);
@@ -241,6 +303,7 @@ struct ExtractibleArgs {
     fields: Vec<FieldInfo>,
 
     default_sources: Vec<SourceInfo>,
+    inherit_default_sources: bool,
     rename_all: Option<RenameRule>,
     serde_rename_all: Option<RenameRule>,
     serde_default: bool,
@@ -268,6 +331,7 @@ impl ExtractibleArgs {
             fields.push(field.try_into()?);
         }
         let mut default_sources = Vec::new();
+        let mut inherit_default_sources = true;
         let mut rename_all = None;
         for attr in &attrs {
             if attr.path().is_ident("salvo")
@@ -278,6 +342,12 @@ impl ExtractibleArgs {
                     match meta {
                         Meta::List(meta) if meta.path.is_ident("default_source") => {
                             default_sources.push(meta.parse_args()?);
+                        }
+                        Meta::Path(path) if path.is_ident("no_inherit") => {
+                            inherit_default_sources = false;
+                        }
+                        Meta::NameValue(meta) if meta.path.is_ident("inherit_default_sources") => {
+                            inherit_default_sources = parse_bool_expr(&meta.value)?;
                         }
                         Meta::NameValue(meta) if meta.path.is_ident("rename_all") => {
                             rename_all =
@@ -320,6 +390,7 @@ impl ExtractibleArgs {
             generics,
             fields,
             default_sources,
+            inherit_default_sources,
             rename_all,
             serde_rename_all,
             serde_default,
@@ -433,6 +504,11 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
             metadata = metadata.deny_unknown_fields(true);
         }
     });
+    let inherit_default_sources = (!args.inherit_default_sources).then(|| {
+        quote! {
+            metadata = metadata.inherit_default_sources(false);
+        }
+    });
 
     for field in &mut args.fields {
         let field_ident = field
@@ -512,9 +588,15 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
                 field = field.is_optional(true);
             }
         });
+        let field_inherit_defaults = (field.inherit_default_sources == Some(false)).then(|| {
+            quote! {
+                field = field.inherit_default_sources(false);
+            }
+        });
         fields.push(quote! {
             let mut field = #salvo::extract::metadata::Field::new(#field_ident);
             #nested_metadata
+            #field_inherit_defaults
             #(#sources)*
             #(#aliases)*
             #rename
@@ -530,6 +612,7 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
     let initialize_metadata = quote! {
         let mut metadata = #salvo::extract::Metadata::new(#mt);
         #(#default_sources)*
+        #inherit_default_sources
         #rename_all
         #serde_rename_all
         #serde_default

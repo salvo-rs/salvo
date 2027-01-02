@@ -70,11 +70,23 @@ pub(crate) enum ParsedFieldOapiOverride {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParsedExtractContainer {
     pub(crate) default_sources: Vec<(String, String)>,
+    pub(crate) inherit_default_sources: bool,
     pub(crate) rename_all: Option<RenameRule>,
     pub(crate) explicit_oapi: bool,
+}
+
+impl Default for ParsedExtractContainer {
+    fn default() -> Self {
+        Self {
+            default_sources: Vec::new(),
+            inherit_default_sources: true,
+            rename_all: None,
+            explicit_oapi: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +95,7 @@ pub(crate) struct ParsedExtractField {
     pub(crate) aliases: Vec<String>,
     pub(crate) rename: Option<String>,
     pub(crate) flatten: bool,
+    pub(crate) inherit_default_sources: Option<bool>,
     pub(crate) oapi_override: ParsedFieldOapiOverride,
 }
 
@@ -262,6 +275,24 @@ pub(crate) fn parse_extract_container_attrs(
                             .map_err(Diagnostic::from)?;
                         out.default_sources.push(src);
                     }
+                    Meta::Path(path) if path.is_ident("no_inherit") => {
+                        out.inherit_default_sources = false;
+                    }
+                    Meta::NameValue(nv) if nv.path.is_ident("inherit_default_sources") => {
+                        let val = match &nv.value {
+                            Expr::Lit(ExprLit {
+                                lit: Lit::Bool(b), ..
+                            }) => b.value(),
+                            other => {
+                                return Err(Diagnostic::spanned(
+                                    other.span(),
+                                    DiagLevel::Error,
+                                    "expected boolean literal for `inherit_default_sources`",
+                                ));
+                            }
+                        };
+                        out.inherit_default_sources = val;
+                    }
                     Meta::NameValue(nv) if nv.path.is_ident("rename_all") => {
                         let rule = parse_expr_str(&nv.value)
                             .and_then(|s| {
@@ -329,6 +360,60 @@ pub(crate) fn parse_extract_field_attrs(attrs: &[Attribute]) -> DiagResult<Parse
                     }
                     "flatten" => {
                         parsed.flatten = true;
+                        if input.peek(syn::token::Paren) {
+                            let content;
+                            syn::parenthesized!(content in input);
+                            while !content.is_empty() {
+                                let key: Ident = content.parse()?;
+                                match key.to_string().as_str() {
+                                    "no_inherit" => {
+                                        parsed.inherit_default_sources = Some(false);
+                                    }
+                                    "inherit" | "inherit_default_sources" => {
+                                        content.parse::<Token![=]>()?;
+                                        let expr: Expr = content.parse()?;
+                                        let val = match expr {
+                                            Expr::Lit(ExprLit {
+                                                lit: Lit::Bool(b), ..
+                                            }) => b.value(),
+                                            other => {
+                                                return Err(syn::Error::new_spanned(
+                                                    other,
+                                                    "expected boolean literal",
+                                                ));
+                                            }
+                                        };
+                                        parsed.inherit_default_sources = Some(val);
+                                    }
+                                    _ => {
+                                        return Err(syn::Error::new_spanned(
+                                            key,
+                                            "unexpected `flatten(...)` option; expected `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
+                                        ));
+                                    }
+                                }
+                                let _ = content.parse::<Token![,]>();
+                            }
+                        }
+                    }
+                    "no_inherit" => {
+                        parsed.inherit_default_sources = Some(false);
+                    }
+                    "inherit_default_sources" => {
+                        input.parse::<Token![=]>()?;
+                        let expr: Expr = input.parse()?;
+                        let val = match expr {
+                            Expr::Lit(ExprLit {
+                                lit: Lit::Bool(b), ..
+                            }) => b.value(),
+                            other => {
+                                return Err(syn::Error::new_spanned(
+                                    other,
+                                    "expected boolean literal",
+                                ));
+                            }
+                        };
+                        parsed.inherit_default_sources = Some(val);
                     }
                     "oapi" => {
                         parsed.oapi_override = parse_oapi_override(input)?;
@@ -360,10 +445,20 @@ pub(crate) fn parse_extract_field_attrs(attrs: &[Attribute]) -> DiagResult<Parse
             if step.flatten {
                 out.flatten = true;
             }
+            if step.inherit_default_sources.is_some() {
+                out.inherit_default_sources = step.inherit_default_sources;
+            }
             if step.oapi_override != ParsedFieldOapiOverride::None {
                 out.oapi_override = step.oapi_override;
             }
         }
+    }
+    if !out.flatten && out.inherit_default_sources.is_some() {
+        return Err(Diagnostic::spanned(
+            oapi_span,
+            DiagLevel::Error,
+            "`no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
+        ));
     }
     out.sources.dedup();
     out.aliases.dedup();
@@ -659,6 +754,9 @@ pub(crate) fn derive_endpoint_arg_register(input: DeriveInput) -> DiagResult<Tok
                 .iter()
                 .all(|(from, _)| from == "depot")
             && !matches!(effective_override, ParsedFieldOapiOverride::Pin { .. });
+        let is_uninheritable_sourceless = !container_extract.inherit_default_sources
+            && effective_static_sources.is_empty()
+            && !matches!(effective_override, ParsedFieldOapiOverride::Pin { .. });
 
         if container_no_recursion
             && !schema_features
@@ -718,7 +816,7 @@ pub(crate) fn derive_endpoint_arg_register(input: DeriveInput) -> DiagResult<Tok
             .as_ref()
             .map(|dep| quote! { .deprecated(#dep) });
 
-        if is_skipped || is_depot_only {
+        if is_skipped || is_depot_only || is_uninheritable_sourceless {
             field_builders.push(quote! {
                 #oapi::oapi::extract::ExtractFieldOapi::new(#decl_name)
                     #desc_tokens

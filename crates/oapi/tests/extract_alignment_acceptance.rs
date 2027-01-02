@@ -1433,3 +1433,65 @@ async fn to_parameters_json_parser_aliases_oapi_overrides_optional_path_and_flat
         );
     }
 }
+
+#[test]
+fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body() {
+    #[derive(Debug, Default)]
+    struct NonSchemaInternalFlag(bool);
+
+    impl<'de> Deserialize<'de> for NonSchemaInternalFlag {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            bool::deserialize(deserializer).map(Self)
+        }
+    }
+
+    #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
+    #[salvo(extract(no_inherit))]
+    struct IsolatedAuditCtx {
+        #[salvo(extract(source(from = "header"), rename = "x-request-id"))]
+        request_id: String,
+        // Does NOT implement `ToSchema`, and must NOT appear in OpenAPI requestBody!
+        #[serde(default)]
+        internal_admin: NonSchemaInternalFlag,
+    }
+
+    #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
+    #[salvo(extract(default_source(from = "body", parse = "json")))]
+    struct CreateWidgetReq {
+        widget_name: String,
+        #[salvo(extract(flatten))]
+        audit: IsolatedAuditCtx,
+    }
+
+    #[salvo_oapi::endpoint]
+    async fn create_widget(payload: CreateWidgetReq) -> String {
+        format!(
+            "{}:{}:{}",
+            payload.widget_name, payload.audit.request_id, payload.audit.internal_admin.0
+        )
+    }
+
+    let router = Router::with_path("/widgets").post(create_widget);
+    let doc = OpenApi::new("test", "1.0.0").merge_router(&router);
+    let spec = serde_json::to_value(&doc).unwrap();
+    let op = &spec["paths"]["/widgets"]["post"];
+    let params = op["parameters"].as_array().unwrap();
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "x-request-id" && p["in"] == "header"),
+        "explicit header field in no_inherit child must still register: {op}"
+    );
+    let props = &op["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    assert!(
+        props.get("widget_name").is_some(),
+        "parent body field missing: {props}"
+    );
+    assert!(
+        props.get("internal_admin").is_none(),
+        "uninherited child field leaked into OpenAPI requestBody: {props}"
+    );
+}

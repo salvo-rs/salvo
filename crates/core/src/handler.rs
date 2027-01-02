@@ -490,6 +490,127 @@ pub fn none_skipper(_req: &mut Request, _depot: &Depot) -> bool {
     false
 }
 
+/// Normalization-aware, fail-closed path [`Skipper`] for security middlewares
+/// (authentication, CSRF, rate limiting, etc.).
+///
+/// Unlike ad-hoc raw `req.uri().path().starts_with(...)` checks, [`PathSkipper`]
+/// evaluates patterns exclusively against [`Request::normalized_path`]:
+///
+/// - **Path-traversal / encoding alignment**: `/public/%2e%2e/admin` and
+///   `/%70%75%62%6c%69%63/%2e%2e/admin` normalize to `/admin`, so a `.skip_prefix("/public")` rule
+///   does **not** skip security middleware on requests that route to `/admin`.
+/// - **Segment-boundary prefix matching**: `.skip_prefix("/public")` matches `/public`, `/public/`,
+///   and `/public/logo.png`, while **never** matching sibling prefixes such as `/public-admin`.
+/// - **Fail-closed on malformed paths**: When [`Request::normalized_path`] returns `None` (e.g.
+///   `%00` NUL bytes, raw `\`, or invalid UTF-8 percent-escapes), [`Skipper::skipped`] returns
+///   `false` so security middleware is never bypassed.
+#[derive(Clone, Debug, Default)]
+pub struct PathSkipper {
+    exact: Vec<String>,
+    prefixes: Vec<String>,
+}
+
+impl PathSkipper {
+    /// Creates an empty [`PathSkipper`] that skips no requests.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_pattern(pattern: &str) -> Option<String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "*" {
+            return Some("*".to_owned());
+        }
+        let with_slash;
+        let candidate = if trimmed.starts_with('/') {
+            trimmed
+        } else {
+            with_slash = format!("/{trimmed}");
+            with_slash.as_str()
+        };
+        crate::routing::normalize_request_path(candidate).map(|cow| cow.into_owned())
+    }
+
+    /// Skips requests whose normalized path equals `path` (for example `"/healthz"`).
+    ///
+    /// Invalid patterns containing NUL bytes, backslashes, or invalid UTF-8 percent-escapes
+    /// are ignored with a warning so misconfiguration fails closed.
+    #[must_use]
+    pub fn skip_exact(mut self, path: impl AsRef<str>) -> Self {
+        match Self::normalize_pattern(path.as_ref()) {
+            Some(norm) => {
+                if !self.exact.contains(&norm) {
+                    self.exact.push(norm);
+                }
+            }
+            None => {
+                tracing::warn!(
+                    pattern = path.as_ref(),
+                    "ignoring invalid PathSkipper::skip_exact pattern"
+                );
+            }
+        }
+        self
+    }
+
+    /// Skips requests whose normalized path equals `prefix` or lies beneath `prefix/` on a
+    /// path-segment boundary (for example `"/public"` matches `"/public"` and
+    /// `"/public/assets/app.js"`, but not `"/public-admin"`).
+    ///
+    /// Invalid patterns containing NUL bytes, backslashes, or invalid UTF-8 percent-escapes
+    /// are ignored with a warning so misconfiguration fails closed.
+    #[must_use]
+    pub fn skip_prefix(mut self, prefix: impl AsRef<str>) -> Self {
+        match Self::normalize_pattern(prefix.as_ref()) {
+            Some(norm) if norm != "*" => {
+                if !self.prefixes.contains(&norm) {
+                    self.prefixes.push(norm);
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    pattern = prefix.as_ref(),
+                    "ignoring invalid PathSkipper::skip_prefix pattern"
+                );
+            }
+        }
+        self
+    }
+
+    /// Checks whether a request matches any configured exact or prefix skip rule.
+    #[must_use]
+    pub fn matches(&self, req: &Request) -> bool {
+        let Some(norm) = req.normalized_path() else {
+            return false;
+        };
+        let norm = norm.as_ref();
+        if self.exact.iter().any(|exact| exact == norm) {
+            return true;
+        }
+        self.prefixes.iter().any(|prefix| {
+            if prefix == "/" {
+                norm.starts_with('/')
+            } else {
+                norm == prefix
+                    || (norm.starts_with(prefix.as_str())
+                        && norm.as_bytes().get(prefix.len()) == Some(&b'/'))
+            }
+        })
+    }
+}
+
+impl Skipper for PathSkipper {
+    #[inline]
+    fn skipped(&self, req: &mut Request, _depot: &Depot) -> bool {
+        self.matches(req)
+    }
+}
+
 macro_rules! handler_tuple_impls {
     ($(
         $Tuple:tt {
@@ -661,5 +782,51 @@ mod tests {
         assert_eq!(res404.status_code, Some(StatusCode::NOT_FOUND));
         assert_eq!(res404.headers().get("x-caught").unwrap(), "1");
         assert_eq!(res404.take_string().await.unwrap(), "custom-404");
+    }
+
+    #[test]
+    fn path_skipper_prevents_dot_segment_and_prefix_collision_bypasses_and_fails_closed() {
+        let skipper = PathSkipper::new()
+            .skip_exact("healthz")
+            .skip_prefix("/public/")
+            .skip_prefix("/bad\\pattern");
+        let depot = Depot::new();
+
+        for allowed_skip in [
+            "/healthz",
+            "/healthz/",
+            "/%68%65%61%6c%74%68%7a",
+            "/public",
+            "/public/",
+            "/public/assets/logo.png",
+            "/public/sub/../assets/logo.png",
+        ] {
+            let mut req = Request::new();
+            *req.uri_mut() = allowed_skip.parse().unwrap();
+            assert!(
+                skipper.skipped(&mut req, &depot),
+                "expected skip for {allowed_skip}"
+            );
+        }
+
+        for must_not_skip in [
+            "/admin",
+            "/public/../admin",
+            "/public/%2e%2e/admin",
+            "/public/%2E%2E/admin",
+            "/public-admin",
+            "/public-admin/users",
+            "/healthz/sub",
+            "/public/%00/logo.png",
+            "/public/%ff/logo.png",
+            "*",
+        ] {
+            let mut req = Request::new();
+            *req.uri_mut() = must_not_skip.parse().unwrap();
+            assert!(
+                !skipper.skipped(&mut req, &depot),
+                "must NOT skip security middleware for {must_not_skip}"
+            );
+        }
     }
 }
