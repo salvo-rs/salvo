@@ -494,20 +494,25 @@ pub fn none_skipper(_req: &mut Request, _depot: &Depot) -> bool {
 /// (authentication, CSRF, rate limiting, etc.).
 ///
 /// Unlike ad-hoc raw `req.uri().path().starts_with(...)` checks, [`PathSkipper`]
-/// evaluates patterns exclusively against [`Request::normalized_path`]:
+/// compares the router's decoded [`PathState`](crate::routing::PathState) segment sequence
+/// directly:
 ///
 /// - **Path-traversal / encoding alignment**: `/public/%2e%2e/admin` and
-///   `/%70%75%62%6c%69%63/%2e%2e/admin` normalize to `/admin`, so a `.skip_prefix("/public")` rule
+///   `/%70%75%62%6c%69%63/%2e%2e/admin` resolve to `["admin"]`, so a `.skip_prefix("/public")` rule
 ///   does **not** skip security middleware on requests that route to `/admin`.
+/// - **Collision-free encoded-slash handling**: single-pass segment decoding distinguishes
+///   `/files/a%2Fb` (`["files", "a/b"]`) from `/files/a%252Fb` (`["files", "a%2Fb"]`), matching
+///   exact router parameter semantics without string-reserialization collisions.
 /// - **Segment-boundary prefix matching**: `.skip_prefix("/public")` matches `/public`, `/public/`,
 ///   and `/public/logo.png`, while **never** matching sibling prefixes such as `/public-admin`.
-/// - **Fail-closed on malformed paths**: When [`Request::normalized_path`] returns `None` (e.g.
-///   `%00` NUL bytes, raw `\`, or invalid UTF-8 percent-escapes), [`Skipper::skipped`] returns
-///   `false` so security middleware is never bypassed.
+/// - **Fail-closed on malformed paths**: When the request path is invalid (e.g. `%00` NUL bytes,
+///   raw `\`, invalid UTF-8 percent-escapes, or non-origin-form paths), [`Skipper::skipped`]
+///   returns `false` so security middleware is never bypassed.
 #[derive(Clone, Debug, Default)]
 pub struct PathSkipper {
-    exact: Vec<String>,
-    prefixes: Vec<String>,
+    exact_asterisk: bool,
+    exact_segments: Vec<Vec<String>>,
+    prefix_segments: Vec<Vec<String>>,
 }
 
 impl PathSkipper {
@@ -518,13 +523,10 @@ impl PathSkipper {
         Self::default()
     }
 
-    fn normalize_pattern(pattern: &str) -> Option<String> {
+    fn parse_pattern_segments(pattern: &str) -> Option<Vec<String>> {
         let trimmed = pattern.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == "*" {
             return None;
-        }
-        if trimmed == "*" {
-            return Some("*".to_owned());
         }
         let with_slash;
         let candidate = if trimmed.starts_with('/') {
@@ -533,24 +535,34 @@ impl PathSkipper {
             with_slash = format!("/{trimmed}");
             with_slash.as_str()
         };
-        crate::routing::normalize_request_path(candidate).map(|cow| cow.into_owned())
+        let state = crate::routing::PathState::from_borrowed_path(candidate);
+        if !state.is_valid_path() {
+            return None;
+        }
+        Some(state.parts().map(str::to_owned).collect())
     }
 
-    /// Skips requests whose normalized path equals `path` (for example `"/healthz"`).
+    /// Skips requests whose normalized decoded segment sequence equals `path` (for example
+    /// `"/healthz"`).
     ///
     /// Invalid patterns containing NUL bytes, backslashes, or invalid UTF-8 percent-escapes
     /// are ignored with a warning so misconfiguration fails closed.
     #[must_use]
     pub fn skip_exact(mut self, path: impl AsRef<str>) -> Self {
-        match Self::normalize_pattern(path.as_ref()) {
-            Some(norm) => {
-                if !self.exact.contains(&norm) {
-                    self.exact.push(norm);
+        let raw = path.as_ref();
+        if raw.trim() == "*" {
+            self.exact_asterisk = true;
+            return self;
+        }
+        match Self::parse_pattern_segments(raw) {
+            Some(segs) => {
+                if !self.exact_segments.contains(&segs) {
+                    self.exact_segments.push(segs);
                 }
             }
             None => {
                 tracing::warn!(
-                    pattern = path.as_ref(),
+                    pattern = raw,
                     "ignoring invalid PathSkipper::skip_exact pattern"
                 );
             }
@@ -558,23 +570,24 @@ impl PathSkipper {
         self
     }
 
-    /// Skips requests whose normalized path equals `prefix` or lies beneath `prefix/` on a
-    /// path-segment boundary (for example `"/public"` matches `"/public"` and
+    /// Skips requests whose normalized decoded segment sequence equals `prefix` or lies beneath
+    /// `prefix` on a path-segment boundary (for example `"/public"` matches `"/public"` and
     /// `"/public/assets/app.js"`, but not `"/public-admin"`).
     ///
     /// Invalid patterns containing NUL bytes, backslashes, or invalid UTF-8 percent-escapes
     /// are ignored with a warning so misconfiguration fails closed.
     #[must_use]
     pub fn skip_prefix(mut self, prefix: impl AsRef<str>) -> Self {
-        match Self::normalize_pattern(prefix.as_ref()) {
-            Some(norm) if norm != "*" => {
-                if !self.prefixes.contains(&norm) {
-                    self.prefixes.push(norm);
+        let raw = prefix.as_ref();
+        match Self::parse_pattern_segments(raw) {
+            Some(segs) => {
+                if !self.prefix_segments.contains(&segs) {
+                    self.prefix_segments.push(segs);
                 }
             }
-            _ => {
+            None => {
                 tracing::warn!(
-                    pattern = prefix.as_ref(),
+                    pattern = raw,
                     "ignoring invalid PathSkipper::skip_prefix pattern"
                 );
             }
@@ -585,21 +598,29 @@ impl PathSkipper {
     /// Checks whether a request matches any configured exact or prefix skip rule.
     #[must_use]
     pub fn matches(&self, req: &Request) -> bool {
-        let Some(norm) = req.normalized_path() else {
+        let raw_path = req.uri().path();
+        if raw_path == "*" {
+            return self.exact_asterisk;
+        }
+        if !raw_path.starts_with('/') {
             return false;
-        };
-        let norm = norm.as_ref();
-        if self.exact.iter().any(|exact| exact == norm) {
+        }
+        let state = crate::routing::PathState::from_borrowed_path(raw_path);
+        if !state.is_valid_path() {
+            return false;
+        }
+        let req_len = state.parts_len();
+        if self.exact_segments.iter().any(|exact| {
+            exact.len() == req_len && state.parts().eq(exact.iter().map(String::as_str))
+        }) {
             return true;
         }
-        self.prefixes.iter().any(|prefix| {
-            if prefix == "/" {
-                norm.starts_with('/')
-            } else {
-                norm == prefix
-                    || (norm.starts_with(prefix.as_str())
-                        && norm.as_bytes().get(prefix.len()) == Some(&b'/'))
-            }
+        self.prefix_segments.iter().any(|prefix| {
+            req_len >= prefix.len()
+                && state
+                    .parts()
+                    .take(prefix.len())
+                    .eq(prefix.iter().map(String::as_str))
         })
     }
 }
@@ -788,7 +809,9 @@ mod tests {
     fn path_skipper_prevents_dot_segment_and_prefix_collision_bypasses_and_fails_closed() {
         let skipper = PathSkipper::new()
             .skip_exact("healthz")
+            .skip_exact("/files/a%2Fb")
             .skip_prefix("/public/")
+            .skip_prefix("/scoped/x%2Fy")
             .skip_prefix("/bad\\pattern");
         let depot = Depot::new();
 
@@ -796,10 +819,14 @@ mod tests {
             "/healthz",
             "/healthz/",
             "/%68%65%61%6c%74%68%7a",
+            "/files/a%2Fb",
+            "/files/a%2fb",
             "/public",
             "/public/",
             "/public/assets/logo.png",
             "/public/sub/../assets/logo.png",
+            "/scoped/x%2Fy",
+            "/scoped/x%2fy/child",
         ] {
             let mut req = Request::new();
             *req.uri_mut() = allowed_skip.parse().unwrap();
@@ -817,6 +844,12 @@ mod tests {
             "/public-admin",
             "/public-admin/users",
             "/healthz/sub",
+            // Double-encoded `%252F` decodes to `"a%2Fb"`, distinct from `"a/b"`.
+            "/files/a%252Fb",
+            "/files/a/b",
+            "/scoped/x%252Fy",
+            "/scoped/x%252Fy/child",
+            "/scoped/x/y/child",
             "/public/%00/logo.png",
             "/public/%ff/logo.png",
             "*",
