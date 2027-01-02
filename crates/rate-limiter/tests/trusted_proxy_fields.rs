@@ -30,7 +30,7 @@ async fn repeated_forwarded_fields_are_one_ordered_chain() {
     for (fields, expected) in [
         (vec!["192.0.2.1", "198.51.100.7"], "198.51.100.7"),
         (vec!["192.0.2.1", "198.51.100.7, 10.0.0.5"], "198.51.100.7"),
-        (vec!["192.0.2.1", "2001:db8::7", "10.0.0.5"], "2001:db8::7"),
+        (vec!["192.0.2.1", "2001:db8::7", "10.0.0.5"], "2001:db8::"),
         (vec!["unknown", "198.51.100.7"], "198.51.100.7"),
         (vec!["unknown, 198.51.100.7", "10.0.0.5"], "198.51.100.7"),
     ] {
@@ -47,6 +47,18 @@ async fn repeated_forwarded_fields_are_one_ordered_chain() {
             Some(expected)
         );
     }
+
+    // Opting into `.per_host()` retains the exact `/128` IPv6 address.
+    assert_eq!(
+        issuer()
+            .per_host()
+            .issue(
+                &mut request(&["192.0.2.1", "2001:db8::7", "10.0.0.5"]),
+                &Depot::new()
+            )
+            .await,
+        Some("2001:db8::7".parse().unwrap())
+    );
 }
 
 #[tokio::test]

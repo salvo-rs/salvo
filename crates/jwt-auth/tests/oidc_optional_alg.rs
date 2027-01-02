@@ -79,6 +79,7 @@ async fn provider(jwk: Value, validation: Option<Validation>) -> (OidcDecoder, S
     let client = Client::builder(TokioExecutor::new()).build(connector);
     let mut builder = OidcDecoder::builder(&issuer)
         .audience("client")
+        .allow_non_global_ips(true)
         .http_client(client);
     if let Some(validation) = validation {
         builder = builder.validation(validation);

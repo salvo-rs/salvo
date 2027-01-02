@@ -215,6 +215,14 @@ let decoder = OidcDecoder::builder("https://issuer.example.com")
     .await?;
 ```
 
+By default, `OidcDecoder::new` and `OidcDecoder::builder` enforce `https://` and
+reject non-global IP destinations (including loopback, RFC 1918 private ranges,
+RFC 4193 unique-local IPv6, link-local / cloud metadata endpoints, and DNS
+responses resolving to non-global addresses) on both discovery and JWKS fetches.
+To connect to a trusted internal enterprise IdP on a private network (or when
+supplying a custom `.http_client(...)`), opt out explicitly with
+`.allow_non_global_ips(true)` (or `.reject_non_global_ips(false)`).
+
 Passing `.validation(Validation::new(Algorithm::RS256))` also restricts accepted
 JWK algorithms to RS256. A JWK may omit the optional `alg` field: the decoder then
 uses only algorithms already allowed by the validation policy and compatible with
