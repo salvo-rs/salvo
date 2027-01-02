@@ -116,10 +116,27 @@ use tokio_tungstenite::tungstenite::protocol::{self, WebSocketConfig};
 /// Default maximum WebSocket write buffer size (4 MiB) before applying backpressure / failing.
 const DEFAULT_MAX_WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
+/// Default maximum incoming reassembled WebSocket message size (8 MiB).
+const DEFAULT_MAX_MESSAGE_SIZE: usize = 8 * 1024 * 1024;
+
+/// Default maximum incoming single WebSocket frame payload size (2 MiB).
+const DEFAULT_MAX_FRAME_SIZE: usize = 2 * 1024 * 1024;
+
+/// Default maximum incoming message size for [`WebSocketUpgrade::browser_safe`] (4 MiB).
+const BROWSER_SAFE_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// Default maximum incoming frame size for [`WebSocketUpgrade::browser_safe`] (1 MiB).
+const BROWSER_SAFE_MAX_FRAME_SIZE: usize = 1024 * 1024;
+
+/// Default inbound idle timeout for [`WebSocketUpgrade::browser_safe`] (60 seconds).
+const BROWSER_SAFE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[inline]
 fn default_websocket_config() -> WebSocketConfig {
     let mut config = WebSocketConfig::default();
     config.max_write_buffer_size = DEFAULT_MAX_WRITE_BUFFER_SIZE;
+    config.max_message_size = Some(DEFAULT_MAX_MESSAGE_SIZE);
+    config.max_frame_size = Some(DEFAULT_MAX_FRAME_SIZE);
     config
 }
 
@@ -338,6 +355,26 @@ impl WebSocketUpgrade {
             pong_timeout: None,
             idle_timeout: None,
         }
+    }
+
+    /// Creates a hardened `WebSocketUpgrade` preset recommended for browser-facing and
+    /// cookie/session-authenticated endpoints:
+    ///
+    /// - [`Self::require_same_origin`] to block Cross-Site WebSocket Hijacking (CSWSH)
+    /// - [`Self::idle_timeout`] set to `60s` so abandoned post-upgrade sockets are reclaimed
+    /// - [`Self::max_message_size`] bounded to `4 MiB` and [`Self::max_frame_size`] to `1 MiB`
+    /// - Outbound `max_write_buffer_size` bounded to `4 MiB`
+    ///
+    /// Any setting can be customized afterwards (e.g. `.allowed_origins(&["https://app.example"])`
+    /// or `.idle_timeout(Duration::from_secs(120))`).
+    #[inline]
+    #[must_use]
+    pub fn browser_safe() -> Self {
+        Self::new()
+            .require_same_origin()
+            .idle_timeout(BROWSER_SAFE_IDLE_TIMEOUT)
+            .max_message_size(BROWSER_SAFE_MAX_MESSAGE_SIZE)
+            .max_frame_size(BROWSER_SAFE_MAX_FRAME_SIZE)
     }
 
     /// Creates a new `WebSocketUpgrade` with config.
@@ -566,9 +603,9 @@ impl WebSocketUpgrade {
         self
     }
 
-    /// The maximum size of an incoming message. `None` means no size limit. The default
-    /// value is 64 MiB which is large enough for normal workloads while bounding memory
-    /// allocation per message.
+    /// The maximum size of an incoming message. `None` means no size limit. Salvo defaults
+    /// this to `8 MiB` (`4 MiB` in [`Self::browser_safe`]) to bound per-connection message
+    /// reassembly memory; pass a larger value (or `None`) for large binary transfers.
     ///
     /// Accepts either `Option<usize>` (e.g. `Some(64 * 1024)` or `None`) or `usize`
     /// while preserving Salvo's bounded `max_write_buffer_size` default (`4 MiB`).
@@ -582,8 +619,8 @@ impl WebSocketUpgrade {
     }
 
     /// The maximum size of a single incoming message frame. `None` means no size limit.
-    /// The limit applies to frame payload excluding the frame header. The default value
-    /// is 16 MiB.
+    /// The limit applies to frame payload excluding the frame header. Salvo defaults this
+    /// to `2 MiB` (`1 MiB` in [`Self::browser_safe`]).
     ///
     /// Accepts either `Option<usize>` (e.g. `Some(16 * 1024)` or `None`) or `usize`
     /// while preserving Salvo's bounded `max_write_buffer_size` default (`4 MiB`).
@@ -2460,11 +2497,38 @@ mod tests {
     fn test_default_websocket_config_bounds_max_write_buffer_size() {
         let cfg = super::default_websocket_config();
         assert_eq!(cfg.max_write_buffer_size, super::DEFAULT_MAX_WRITE_BUFFER_SIZE);
+        assert_eq!(cfg.max_message_size, Some(super::DEFAULT_MAX_MESSAGE_SIZE));
+        assert_eq!(cfg.max_frame_size, Some(super::DEFAULT_MAX_FRAME_SIZE));
 
         let upgraded = WebSocketUpgrade::new().write_buffer_size(8 * 1024 * 1024);
         let custom_cfg = upgraded.config.unwrap();
         assert_eq!(custom_cfg.write_buffer_size, 8 * 1024 * 1024);
         assert!(custom_cfg.max_write_buffer_size > custom_cfg.write_buffer_size);
+        assert_eq!(
+            custom_cfg.max_message_size,
+            Some(super::DEFAULT_MAX_MESSAGE_SIZE)
+        );
+        assert_eq!(
+            custom_cfg.max_frame_size,
+            Some(super::DEFAULT_MAX_FRAME_SIZE)
+        );
+
+        let browser = WebSocketUpgrade::browser_safe();
+        assert!(matches!(browser.origin_check, Some(super::OriginCheck::SameOrigin)));
+        assert_eq!(browser.idle_timeout, Some(super::BROWSER_SAFE_IDLE_TIMEOUT));
+        let browser_cfg = browser.config.unwrap();
+        assert_eq!(
+            browser_cfg.max_message_size,
+            Some(super::BROWSER_SAFE_MAX_MESSAGE_SIZE)
+        );
+        assert_eq!(
+            browser_cfg.max_frame_size,
+            Some(super::BROWSER_SAFE_MAX_FRAME_SIZE)
+        );
+        assert_eq!(
+            browser_cfg.max_write_buffer_size,
+            super::DEFAULT_MAX_WRITE_BUFFER_SIZE
+        );
     }
 
     #[test]
@@ -4009,5 +4073,38 @@ mod tests {
 
         drop(raw);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_safe_preset_blocks_cross_origin_and_missing_origin_handshakes() {
+        #[handler]
+        async fn ws_endpoint(req: &mut Request, res: &mut Response) -> Result<(), StatusError> {
+            WebSocketUpgrade::browser_safe()
+                .upgrade(req, res, |_ws| async {})
+                .await
+        }
+
+        let service = Service::new(Router::with_path("ws").goal(ws_endpoint));
+
+        // Missing Origin is rejected with 403 Forbidden.
+        let no_origin = TestClient::get("https://app.example.com/ws")
+            .add_header(CONNECTION, "Upgrade", true)
+            .add_header(UPGRADE, "websocket", true)
+            .add_header(SEC_WEBSOCKET_VERSION, "13", true)
+            .add_header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==", true)
+            .send(&service)
+            .await;
+        assert_eq!(no_origin.status_code, Some(StatusCode::FORBIDDEN));
+
+        // Cross-site Origin is rejected with 403 Forbidden.
+        let cross_origin = TestClient::get("https://app.example.com/ws")
+            .add_header(ORIGIN, "https://evil.example.com", true)
+            .add_header(CONNECTION, "Upgrade", true)
+            .add_header(UPGRADE, "websocket", true)
+            .add_header(SEC_WEBSOCKET_VERSION, "13", true)
+            .add_header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==", true)
+            .send(&service)
+            .await;
+        assert_eq!(cross_origin.status_code, Some(StatusCode::FORBIDDEN));
     }
 }
