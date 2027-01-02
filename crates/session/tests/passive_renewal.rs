@@ -8,7 +8,9 @@ use std::time::Duration;
 use salvo_core::http::header::{COOKIE, SET_COOKIE};
 use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
-use salvo_session::{MemoryStore, Session, SessionDepotExt, SessionHandler, SessionStore};
+use salvo_session::{
+    MemoryStore, Session, SessionDepotExt, SessionHandler, SessionStore, SessionStoreAuth,
+};
 
 #[derive(Clone)]
 struct RenewalStore {
@@ -54,6 +56,8 @@ impl SessionStore for RenewalStore {
         self.inner.clear_store().await
     }
 }
+
+impl SessionStoreAuth for RenewalStore {}
 
 async fn seeded_store() -> RenewalStore {
     let inner = MemoryStore::new();

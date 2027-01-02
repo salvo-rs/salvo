@@ -60,7 +60,9 @@ use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 /// the request URI or forwarded headers. Applications behind a TLS-terminating
 /// proxy must validate the proxy before overriding the scheme with trusted
 /// middleware, or use a [`skipper`](Self::skipper) for that deployment policy.
-#[derive(Default)]
+///
+/// Fails closed with `400 Bad Request` by default when neither
+/// [`Self::canonical_host`] nor [`Self::trust_host_header`] is configured.
 pub struct ForceHttps {
     https_port: Option<u16>,
     canonical_host: Option<String>,
@@ -68,6 +70,19 @@ pub struct ForceHttps {
     fail_closed: bool,
     skipper: Option<Box<dyn Skipper>>,
     no_op_warned: AtomicBool,
+}
+
+impl Default for ForceHttps {
+    fn default() -> Self {
+        Self {
+            https_port: None,
+            canonical_host: None,
+            trust_host_header: false,
+            fail_closed: true,
+            skipper: None,
+            no_op_warned: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Debug for ForceHttps {
@@ -122,6 +137,9 @@ impl ForceHttps {
     /// Reject non-HTTPS requests with `400 Bad Request` instead of passing them through
     /// over plaintext HTTP when neither [`Self::canonical_host`] nor
     /// [`Self::trust_host_header`] provides a redirect host.
+    ///
+    /// Enabled (`true`) by default. Pass `false` only if unconfigured HTTP requests
+    /// should fall through over plaintext HTTP.
     #[must_use]
     pub fn fail_closed(self, fail_closed: bool) -> Self {
         Self {
@@ -377,15 +395,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_redirect_handler_does_not_trust_host_by_default() {
-        let router = Router::with_hoop(ForceHttps::new()).goal(hello);
+        let router = Router::with_hoop(leak_plaintext)
+            .hoop(ForceHttps::new())
+            .goal(hello);
         let mut response = TestClient::get("http://127.0.0.1:8698/")
             .add_header(HOST, "attacker.example", true)
             .send(router)
             .await;
 
-        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
         assert_eq!(response.headers().get(LOCATION), None);
-        assert_eq!(response.take_string().await.unwrap(), "Hello World");
+        assert_ne!(
+            response.take_string().await.unwrap_or_default(),
+            "leaked plaintext"
+        );
+
+        let pass_through = Router::with_hoop(ForceHttps::new().fail_closed(false)).goal(hello);
+        let mut open_res = TestClient::get("http://127.0.0.1:8698/")
+            .add_header(HOST, "attacker.example", true)
+            .send(pass_through)
+            .await;
+        assert_eq!(open_res.status_code, Some(StatusCode::OK));
+        assert_eq!(open_res.headers().get(LOCATION), None);
+        assert_eq!(open_res.take_string().await.unwrap(), "Hello World");
     }
 
     #[tokio::test]

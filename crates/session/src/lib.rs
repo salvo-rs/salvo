@@ -90,6 +90,7 @@ use sha2::Sha256;
 const BASE64_DIGEST_LEN: usize = 44;
 const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
 const DEFAULT_COOKIE_NAME: &str = "salvo.session.id";
+const HOST_PREFIXED_COOKIE_NAME: &str = "__Host-salvo.session.id";
 const MAX_SIGNATURE_CHECKS: usize = 32;
 const MAX_STORE_LOADS: usize = 4;
 
@@ -210,6 +211,223 @@ pub enum StoreErrorPolicy {
     Ignore,
 }
 
+/// Explicit authentication capability declaration for [`SessionStore`]s used
+/// without an outer [`SessionHandler`] HMAC layer.
+///
+/// By default, [`Self::authenticates_cookie`] delegates to
+/// [`StoreCapabilities::is_server_side`]: stateful server-side stores issue
+/// opaque server-validated identifiers and return `true`, whereas stateless
+/// client-side cookie codecs serialize session state directly into the browser
+/// cookie and return `false` unless they override [`Self::authenticates_cookie`]
+/// to attest that every cookie payload is cryptographically authenticated
+/// (as [`SignedCookieStore`] and `EncryptedCookieStore` do).
+///
+/// For type-erased dynamic stores and external backend adapters:
+/// - `Arc<dyn DynSessionStore>` accepts server-side stores (`is_server_side() == true`) and rejects
+///   client-side codecs (such as a type-erased [`CookieStore`]), because [`DynSessionStore`] does
+///   not carry client-codec authentication proof.
+/// - [`AuthenticatedDynStore`] (wrapping `Arc<dyn AuthenticatedDynSessionStore>`) preserves
+///   [`Self::authenticates_cookie`] across type erasure so dynamic [`SignedCookieStore`] /
+///   `EncryptedCookieStore` instances remain usable while dynamic [`CookieStore`] instances are
+///   still rejected.
+/// - [`ServerSideStore`] wraps external server-side [`SessionStore`] backends (whose crates cannot
+///   implement [`SessionStoreAuth`] directly due to orphan rules) while still rejecting any wrapped
+///   client-side codec.
+pub trait SessionStoreAuth: SessionStore {
+    /// Returns `true` when cookie values accepted by this store are safe to load
+    /// without an outer middleware HMAC signature.
+    fn authenticates_cookie(&self) -> bool {
+        self.capabilities().is_server_side()
+    }
+}
+
+impl SessionStoreAuth for CookieStore {}
+impl SessionStoreAuth for MemoryStore {}
+
+impl SessionStoreAuth for SignedCookieStore {
+    fn authenticates_cookie(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "encrypted-cookie")]
+#[cfg_attr(docsrs, doc(cfg(feature = "encrypted-cookie")))]
+impl SessionStoreAuth for EncryptedCookieStore {
+    fn authenticates_cookie(&self) -> bool {
+        true
+    }
+}
+
+impl SessionStoreAuth for std::sync::Arc<dyn DynSessionStore> {}
+
+/// Zero-cost adapter that derives [`SessionStoreAuth`] from
+/// [`StoreCapabilities::is_server_side`] for external server-side [`SessionStore`]
+/// types (such as optional `saysion` database backends) that cannot implement
+/// [`SessionStoreAuth`] directly due to Rust's orphan rules.
+///
+/// Wrapping a client-side store (`is_server_side() == false`, such as
+/// [`CookieStore`]) still reports `authenticates_cookie() == false` and is
+/// rejected by [`HandlerBuilder::without_signing`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServerSideStore<S>(pub S);
+
+impl<S> ServerSideStore<S> {
+    /// Wraps `store` so its [`SessionStoreAuth`] capability is checked via
+    /// [`StoreCapabilities::is_server_side`].
+    #[inline]
+    #[must_use]
+    pub const fn new(store: S) -> Self {
+        Self(store)
+    }
+
+    /// Unwraps the inner store.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> S {
+        self.0
+    }
+}
+
+impl<S: SessionStore> SessionStore for ServerSideStore<S> {
+    fn capabilities(&self) -> StoreCapabilities {
+        SessionStore::capabilities(&self.0)
+    }
+
+    fn load_session(
+        &self,
+        cookie_value: String,
+    ) -> impl std::future::Future<Output = SessionResult<Option<Session>>> + Send {
+        SessionStore::load_session(&self.0, cookie_value)
+    }
+
+    fn store_session(
+        &self,
+        session: Session,
+    ) -> impl std::future::Future<Output = SessionResult<Option<String>>> + Send {
+        SessionStore::store_session(&self.0, session)
+    }
+
+    fn touch_session(
+        &self,
+        session: Session,
+    ) -> impl std::future::Future<Output = SessionResult<Option<String>>> + Send {
+        SessionStore::touch_session(&self.0, session)
+    }
+
+    fn destroy_session(
+        &self,
+        session: Session,
+    ) -> impl std::future::Future<Output = SessionResult> + Send {
+        SessionStore::destroy_session(&self.0, session)
+    }
+
+    fn clear_store(&self) -> impl std::future::Future<Output = SessionResult> + Send {
+        SessionStore::clear_store(&self.0)
+    }
+}
+
+impl<S: SessionStore> SessionStoreAuth for ServerSideStore<S> {}
+
+/// Object-safe dynamic-dispatch adapter for [`SessionStore`]s that implement
+/// [`SessionStoreAuth`], preserving their [`SessionStoreAuth::authenticates_cookie`]
+/// capability declaration across type erasure.
+pub trait AuthenticatedDynSessionStore: DynSessionStore {
+    /// Returns `true` when cookie values accepted by this store are safe to load
+    /// without an outer middleware HMAC signature.
+    fn authenticates_cookie(&self) -> bool;
+}
+
+impl<T: SessionStoreAuth + Send + Sync> AuthenticatedDynSessionStore for T {
+    fn authenticates_cookie(&self) -> bool {
+        SessionStoreAuth::authenticates_cookie(self)
+    }
+}
+
+/// Type-erased dynamic [`SessionStore`] adapter that preserves explicit
+/// [`SessionStoreAuth::authenticates_cookie`] declarations across dynamic dispatch.
+///
+/// Unlike `Arc<dyn DynSessionStore>`, which only knows [`StoreCapabilities`] and
+/// therefore rejects all client-side codecs under [`HandlerBuilder::without_signing`],
+/// `AuthenticatedDynStore` retains [`SessionStoreAuth::authenticates_cookie`] so
+/// dynamic [`SignedCookieStore`] and `EncryptedCookieStore` instances remain
+/// usable while dynamic [`CookieStore`] instances are still rejected.
+#[derive(Clone)]
+pub struct AuthenticatedDynStore(std::sync::Arc<dyn AuthenticatedDynSessionStore>);
+
+impl fmt::Debug for AuthenticatedDynStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedDynStore")
+            .field("capabilities", &self.0.capabilities())
+            .field("authenticates_cookie", &self.0.authenticates_cookie())
+            .finish()
+    }
+}
+
+impl AuthenticatedDynStore {
+    /// Wraps a concrete [`SessionStoreAuth`] in a type-erased [`AuthenticatedDynStore`].
+    #[inline]
+    #[must_use]
+    pub fn new<S>(store: S) -> Self
+    where
+        S: SessionStoreAuth + Send + Sync + 'static,
+    {
+        Self(std::sync::Arc::new(store))
+    }
+
+    /// Wraps an existing `Arc<dyn AuthenticatedDynSessionStore>`.
+    #[inline]
+    #[must_use]
+    pub fn from_arc(store: std::sync::Arc<dyn AuthenticatedDynSessionStore>) -> Self {
+        Self(store)
+    }
+
+    /// Returns a reference to the underlying trait object.
+    #[inline]
+    #[must_use]
+    pub fn as_dyn(&self) -> &dyn AuthenticatedDynSessionStore {
+        &*self.0
+    }
+}
+
+impl From<std::sync::Arc<dyn AuthenticatedDynSessionStore>> for AuthenticatedDynStore {
+    #[inline]
+    fn from(store: std::sync::Arc<dyn AuthenticatedDynSessionStore>) -> Self {
+        Self(store)
+    }
+}
+
+impl SessionStore for AuthenticatedDynStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        self.0.capabilities()
+    }
+
+    async fn load_session(&self, cookie_value: String) -> SessionResult<Option<Session>> {
+        self.0.load_session(cookie_value).await
+    }
+
+    async fn store_session(&self, session: Session) -> SessionResult<Option<String>> {
+        self.0.store_session(session).await
+    }
+
+    async fn touch_session(&self, session: Session) -> SessionResult<Option<String>> {
+        self.0.touch_session(session).await
+    }
+
+    async fn destroy_session(&self, session: Session) -> SessionResult {
+        self.0.destroy_session(session).await
+    }
+
+    async fn clear_store(&self) -> SessionResult {
+        self.0.clear_store().await
+    }
+}
+
+impl SessionStoreAuth for AuthenticatedDynStore {
+    fn authenticates_cookie(&self) -> bool {
+        self.0.authenticates_cookie()
+    }
+}
+
 /// Type alias for [`HandlerBuilder`].
 pub type SessionHandlerBuilder<S> = HandlerBuilder<S>;
 
@@ -227,6 +445,7 @@ pub struct HandlerBuilder<S> {
     key: Option<Key>,
     fallback_keys: Vec<Key>,
     cookie_context_binder: Option<fn(S, &str) -> S>,
+    store_auth_checker: Option<fn(&S) -> bool>,
 }
 impl<S> fmt::Debug for HandlerBuilder<S>
 where
@@ -300,6 +519,7 @@ where
             key: Some(key),
             fallback_keys: vec![],
             cookie_context_binder: None,
+            store_auth_checker: None,
         })
     }
 
@@ -313,12 +533,17 @@ where
     ///
     /// # Security Warning
     ///
-    /// Never pass an unauthenticated client-side codec such as [`CookieStore`]
-    /// to `without_signing`; clients would be able to forge arbitrary session
-    /// contents.
+    /// `store` must declare cookie authentication capability via
+    /// [`SessionStoreAuth`]. Unauthenticated client-side codecs such as
+    /// [`CookieStore`] (including when type-erased behind
+    /// [`Arc<dyn DynSessionStore>`](DynSessionStore), [`AuthenticatedDynStore`],
+    /// or [`ServerSideStore`]) are rejected by [`Self::build`].
     #[inline]
     #[must_use]
-    pub fn without_signing(store: S) -> Self {
+    pub fn without_signing(store: S) -> Self
+    where
+        S: SessionStoreAuth,
+    {
         Self {
             store,
             save_unchanged: true,
@@ -332,6 +557,7 @@ where
             key: None,
             fallback_keys: vec![],
             cookie_context_binder: None,
+            store_auth_checker: Some(S::authenticates_cookie),
         }
     }
 
@@ -451,8 +677,31 @@ where
         self
     }
 
+    /// Configures the session cookie with the RFC 6265bis `__Host-` prefix
+    /// (`"__Host-salvo.session.id"`), `Path=/`, no `Domain` attribute, and
+    /// [`SecureCookiePolicy::Always`] so sibling subdomains and plaintext HTTP
+    /// origins cannot plant or overwrite the session cookie.
+    #[inline]
+    #[must_use]
+    pub fn host_prefixed(mut self) -> Self {
+        self.cookie_name = HOST_PREFIXED_COOKIE_NAME.into();
+        self.cookie_path = "/".into();
+        self.cookie_domain = None;
+        self.secure_cookie_policy = SecureCookiePolicy::Always;
+        self
+    }
+
     /// Build `SessionHandler`
     pub fn build(self) -> Result<SessionHandler<S>, Error> {
+        if self.key.is_none()
+            && !self
+                .store_auth_checker
+                .is_some_and(|check| check(&self.store))
+        {
+            return Err(Error::Other(
+                "session store does not declare cookie authentication capability and cannot be used with without_signing; provide a signing secret or use SignedCookieStore / EncryptedCookieStore".into(),
+            ));
+        }
         if self.cookie_name.starts_with("__Host-")
             && (self.cookie_path != "/" || self.cookie_domain.is_some())
         {
@@ -473,6 +722,7 @@ where
             key,
             fallback_keys,
             cookie_context_binder,
+            store_auth_checker: _,
         } = self;
         let store = match cookie_context_binder {
             Some(bind) => bind(store, &cookie_name),
@@ -746,7 +996,10 @@ where
     ///
     /// See [`HandlerBuilder::without_signing`] for security requirements.
     #[must_use]
-    pub fn without_signing(store: S) -> HandlerBuilder<S> {
+    pub fn without_signing(store: S) -> HandlerBuilder<S>
+    where
+        S: SessionStoreAuth,
+    {
         HandlerBuilder::without_signing(store)
     }
     #[inline]
@@ -1351,6 +1604,141 @@ mod tests {
                 .unwrap();
             assert_eq!(handler.secure_cookie_policy, SecureCookiePolicy::Always);
         }
+
+        let host_handler = HandlerBuilder::new(MemoryStore::new(), &[42; 64])
+            .cookie_domain("example.com")
+            .cookie_path("/legacy")
+            .host_prefixed()
+            .build()
+            .unwrap();
+        assert_eq!(host_handler.cookie_name, "__Host-salvo.session.id");
+        assert_eq!(host_handler.cookie_path, "/");
+        assert_eq!(host_handler.cookie_domain, None);
+        assert_eq!(
+            host_handler.secure_cookie_policy,
+            SecureCookiePolicy::Always
+        );
+    }
+
+    #[test]
+    fn without_signing_enforces_explicit_store_auth_capability_across_concrete_and_dynamic_stores()
+    {
+        use std::sync::Arc;
+
+        use super::{
+            AuthenticatedDynSessionStore, AuthenticatedDynStore, DynSessionStore, ServerSideStore,
+            SessionResult, SessionStoreAuth, SignedCookieStore, StoreCapabilities,
+        };
+
+        // 1. Concrete unauthenticated `CookieStore` is rejected.
+        let err = HandlerBuilder::without_signing(CookieStore::new())
+            .build()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cookie authentication capability"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            SessionHandler::without_signing(CookieStore::new())
+                .build()
+                .is_err()
+        );
+
+        // 2. Type-erased `Arc<dyn DynSessionStore>` wrapping `CookieStore` is ALSO rejected,
+        //    whereas `Arc<dyn DynSessionStore>` wrapping server-side `MemoryStore` is accepted.
+        let dyn_cookie: Arc<dyn DynSessionStore> = Arc::new(CookieStore::new());
+        assert!(SessionHandler::without_signing(dyn_cookie).build().is_err());
+        let dyn_memory: Arc<dyn DynSessionStore> = Arc::new(MemoryStore::new());
+        assert!(SessionHandler::without_signing(dyn_memory).build().is_ok());
+
+        // 3. `AuthenticatedDynStore` (and `Arc<dyn AuthenticatedDynSessionStore>::into()`)
+        //    preserves explicit client-codec auth declarations (`SignedCookieStore` succeeds,
+        //    `CookieStore` still fails).
+        let auth_dyn_cookie = AuthenticatedDynStore::new(CookieStore::new());
+        assert!(
+            SessionHandler::without_signing(auth_dyn_cookie)
+                .build()
+                .is_err()
+        );
+        let auth_arc_signed: Arc<dyn AuthenticatedDynSessionStore> =
+            Arc::new(SignedCookieStore::new([33_u8; 32]).unwrap());
+        let auth_dyn_signed = AuthenticatedDynStore::from(auth_arc_signed);
+        assert!(auth_dyn_signed.as_dyn().authenticates_cookie());
+        assert!(
+            SessionHandler::without_signing(auth_dyn_signed)
+                .build()
+                .is_ok()
+        );
+
+        // 4. `ServerSideStore` accepts server-side backends while still rejecting client codecs.
+        assert!(
+            SessionHandler::without_signing(ServerSideStore::new(CookieStore::new()))
+                .build()
+                .is_err()
+        );
+        assert!(
+            SessionHandler::without_signing(ServerSideStore::new(MemoryStore::new()))
+                .build()
+                .is_ok()
+        );
+
+        // 5. Custom client-side wrapper/adapter without explicit `authenticates_cookie() == true`
+        //    is rejected both concretely and through dynamic adapters.
+        #[derive(Clone, Debug)]
+        struct CustomClientAdapter(CookieStore);
+        impl SessionStore for CustomClientAdapter {
+            fn capabilities(&self) -> StoreCapabilities {
+                SessionStore::capabilities(&self.0)
+            }
+            async fn load_session(&self, v: String) -> SessionResult<Option<Session>> {
+                SessionStore::load_session(&self.0, v).await
+            }
+            async fn store_session(&self, s: Session) -> SessionResult<Option<String>> {
+                SessionStore::store_session(&self.0, s).await
+            }
+        }
+        impl SessionStoreAuth for CustomClientAdapter {}
+
+        assert!(
+            SessionHandler::without_signing(CustomClientAdapter(CookieStore::new()))
+                .build()
+                .is_err()
+        );
+        let dyn_custom: Arc<dyn DynSessionStore> =
+            Arc::new(CustomClientAdapter(CookieStore::new()));
+        assert!(SessionHandler::without_signing(dyn_custom).build().is_err());
+        let auth_dyn_custom = AuthenticatedDynStore::new(CustomClientAdapter(CookieStore::new()));
+        assert!(
+            SessionHandler::without_signing(auth_dyn_custom)
+                .build()
+                .is_err()
+        );
+
+        // 6. Concrete server-side `MemoryStore` and `SignedCookieStore` succeed.
+        assert!(
+            SessionHandler::without_signing(MemoryStore::new())
+                .build()
+                .is_ok()
+        );
+        assert!(
+            SessionHandler::without_signing(SignedCookieStore::new([44_u8; 32]).unwrap())
+                .build()
+                .is_ok()
+        );
+        #[cfg(feature = "encrypted-cookie")]
+        assert!(
+            SessionHandler::without_signing(super::EncryptedCookieStore::new([55_u8; 32]).unwrap())
+                .build()
+                .is_ok()
+        );
+        #[cfg(feature = "encrypted-cookie")]
+        assert!(
+            SessionHandler::without_signing(AuthenticatedDynStore::new(
+                super::EncryptedCookieStore::new([55_u8; 32]).unwrap()
+            ))
+            .build()
+            .is_ok()
+        );
     }
 
     #[test]

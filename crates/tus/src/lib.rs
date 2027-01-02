@@ -444,12 +444,12 @@ impl Tus {
         self
     }
 
-    /// Sets the local disk root directory used by the default [`DiskStore`].
+    /// Sets the local disk root directory used by the [`DiskStore`].
     ///
-    /// This is a convenience for the common case of just changing where uploaded
-    /// files are stored on disk. It replaces the current store with a fresh
-    /// [`DiskStore`] rooted at `root`, so call it before any [`Self::store`]
-    /// invocation if you want to combine it with a custom store.
+    /// If the current store is already a [`DiskStore`], its configured
+    /// [`DiskStore::max_uploads`] and [`DiskStore::expiration`] policies are
+    /// preserved under the new `root`. Otherwise, this replaces the custom store
+    /// with a [`DiskStore`] rooted at `root`.
     ///
     /// # Example
     ///
@@ -460,7 +460,50 @@ impl Tus {
     /// ```
     #[must_use]
     pub fn storage_root(self, root: impl Into<PathBuf>) -> Self {
-        self.store(DiskStore::new().disk_root(root))
+        let updated = match (self.store.as_ref() as &dyn std::any::Any).downcast_ref::<DiskStore>()
+        {
+            Some(existing) => existing.clone().disk_root(root),
+            None => DiskStore::new().disk_root(root),
+        };
+        self.store(updated)
+    }
+
+    /// Sets the maximum number of active uploads when using [`DiskStore`].
+    ///
+    /// If a custom non-[`DiskStore`] backend is configured, it is left unchanged
+    /// and a warning is logged.
+    #[must_use]
+    pub fn max_uploads(self, max_uploads: usize) -> Self {
+        if let Some(existing) =
+            (self.store.as_ref() as &dyn std::any::Any).downcast_ref::<DiskStore>()
+        {
+            let updated = existing.clone().max_uploads(max_uploads);
+            self.store(updated)
+        } else {
+            tracing::warn!(
+                "Tus::max_uploads applies only to DiskStore; configure custom DataStore limits directly"
+            );
+            self
+        }
+    }
+
+    /// Sets the unfinished-upload expiration window when using [`DiskStore`].
+    ///
+    /// If a custom non-[`DiskStore`] backend is configured, it is left unchanged
+    /// and a warning is logged.
+    #[must_use]
+    pub fn upload_expiration(self, expiration: std::time::Duration) -> Self {
+        if let Some(existing) =
+            (self.store.as_ref() as &dyn std::any::Any).downcast_ref::<DiskStore>()
+        {
+            let updated = existing.clone().expiration(expiration);
+            self.store(updated)
+        } else {
+            tracing::warn!(
+                "Tus::upload_expiration applies only to DiskStore; configure custom DataStore expiration directly"
+            );
+            self
+        }
     }
 
     /// Sets the [`Locker`] used to serialize concurrent writes to the same upload.
@@ -910,6 +953,44 @@ mod tests {
             stored_path.starts_with(&*temp_dir.path().to_string_lossy()),
             "expected upload to live under custom root, got {stored_path}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tus_storage_root_preserves_disk_store_limits_and_expiration() {
+        let initial_dir = tempfile::TempDir::new().unwrap();
+        let relocated_dir = tempfile::TempDir::new().unwrap();
+        let store =
+            DiskStore::with_limits(initial_dir.path(), 1, std::time::Duration::from_secs(600));
+        let tus = Tus::new().store(store).storage_root(relocated_dir.path());
+
+        assert_eq!(
+            tus.store.get_expiration(),
+            Some(std::time::Duration::from_secs(600))
+        );
+        tus.store
+            .create(UploadInfo {
+                id: "first-slot".to_owned(),
+                size: Some(0),
+                offset: Some(0),
+                metadata: None,
+                storage: None,
+                creation_date: "2024-01-01T00:00:00Z".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tus.store
+                .create(UploadInfo {
+                    id: "second-slot".to_owned(),
+                    size: Some(0),
+                    offset: Some(0),
+                    metadata: None,
+                    storage: None,
+                    creation_date: "2024-01-01T00:00:00Z".to_owned(),
+                })
+                .await,
+            Err(TusError::PayloadTooLarge)
+        ));
     }
 
     #[test]

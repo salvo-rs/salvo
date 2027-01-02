@@ -156,6 +156,15 @@ impl AllowOrigin {
         matches!(&self.0, HeaderValueListInner::Exact(v) if v == WILDCARD)
     }
 
+    pub(super) fn has_null_origin(&self) -> bool {
+        let is_null = |v: &HeaderValue| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null");
+        match &self.0 {
+            HeaderValueListInner::Exact(v) => is_null(v),
+            HeaderValueListInner::List(list) => list.iter().any(is_null),
+            HeaderValueListInner::Dynamic(_) | HeaderValueListInner::DynamicAsync(_) => false,
+        }
+    }
+
     pub(super) async fn to_header(
         &self,
         origin: Option<&HeaderValue>,

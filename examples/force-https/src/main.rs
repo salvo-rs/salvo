@@ -11,7 +11,11 @@ async fn main() {
     tracing_subscriber::fmt().init();
 
     let router = Router::new().get(hello);
-    let service = Service::new(router).hoop(ForceHttps::new().https_port(5443));
+    let service = Service::new(router).hoop(
+        ForceHttps::new()
+            .canonical_host("localhost")
+            .https_port(5443),
+    );
 
     let config = RustlsConfig::new(
         Keycert::new()

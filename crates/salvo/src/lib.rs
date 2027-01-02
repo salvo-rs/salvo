@@ -310,7 +310,7 @@ pub mod prelude {
     }
     cfg_feature! {
         #![feature = "session"]
-        pub use salvo_session::{SessionDepotExt, SessionHandler, SessionStore};
+        pub use salvo_session::{SessionDepotExt, SessionHandler, SessionStore, SessionStoreAuth};
     }
     cfg_feature! {
         #![feature = "concurrency-limiter"]

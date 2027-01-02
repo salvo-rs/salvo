@@ -1,29 +1,55 @@
-use std::fs::create_dir_all;
-use std::path::Path;
+use std::fs::{File, OpenOptions, create_dir_all};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use salvo::prelude::*;
+use uuid::Uuid;
 
 #[handler]
 async fn index(res: &mut Response) {
     res.render(Text::Html(INDEX_HTML));
 }
+
+fn persist_upload_uniquely(src: &Path) -> io::Result<PathBuf> {
+    for _ in 0..8 {
+        let dest = Path::new("temp").join(format!("{}.bin", Uuid::new_v4()));
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut out) => {
+                let mut input = File::open(src)?;
+                if let Err(err) = io::copy(&mut input, &mut out) {
+                    drop(out);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err);
+                }
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique upload filename",
+    ))
+}
+
 #[handler]
 async fn upload(req: &mut Request, res: &mut Response) {
     let file = req.file("file").await;
     if let Some(file) = file {
-        let dest = format!("temp/{}", file.name().unwrap_or("file"));
-        println!("{dest}");
-        let info = if let Err(e) = std::fs::copy(file.path(), Path::new(&dest)) {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            format!("file not found in request: {e}")
-        } else {
-            format!("File uploaded to {dest}")
+        let info = match persist_upload_uniquely(file.path()) {
+            Ok(dest) => format!("File uploaded to {}", dest.display()),
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to persist uploaded file");
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                "failed to store uploaded file".to_owned()
+            }
         };
         res.render(Text::Plain(info));
     } else {
         res.status_code(StatusCode::BAD_REQUEST);
         res.render(Text::Plain("file not found in request"));
-    };
+    }
 }
 
 #[tokio::main]

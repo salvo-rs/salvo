@@ -1,24 +1,51 @@
-use std::fs::create_dir_all;
-use std::path::Path;
+use std::fs::{File, OpenOptions, create_dir_all};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
+use uuid::Uuid;
 
 #[handler]
 async fn index(res: &mut Response) {
     res.render(Text::Html(INDEX_HTML));
 }
 
+fn persist_upload_uniquely(src: &Path) -> io::Result<PathBuf> {
+    for _ in 0..8 {
+        let dest = Path::new("temp").join(format!("{}.bin", Uuid::new_v4()));
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut out) => {
+                let mut input = File::open(src)?;
+                if let Err(err) = io::copy(&mut input, &mut out) {
+                    drop(out);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err);
+                }
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique upload filename",
+    ))
+}
+
 #[endpoint]
 async fn upload(files: FormFiles, res: &mut Response) {
     let mut msgs = Vec::with_capacity(files.len());
     for file in files.into_inner() {
-        let dest = format!("temp/{}", file.name().unwrap_or("file"));
-        if let Err(e) = std::fs::copy(file.path(), Path::new(&dest)) {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Text::Plain(format!("file not found in request: {e}")));
-        } else {
-            msgs.push(dest);
+        match persist_upload_uniquely(file.path()) {
+            Ok(dest) => msgs.push(dest.display().to_string()),
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to persist uploaded file");
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Text::Plain("failed to store uploaded file"));
+                return;
+            }
         }
     }
     res.render(Text::Plain(format!(

@@ -1,11 +1,14 @@
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{self, EncodingKey};
-use salvo::http::{Method, StatusError};
-use salvo::jwt_auth::{ConstDecoder, QueryFinder};
+use salvo::http::header::SET_COOKIE;
+use salvo::http::{HeaderValue, Method, StatusError};
+use salvo::jwt_auth::{ConstDecoder, CookieFinder, HeaderFinder};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
-const SECRET_KEY: &str = "YOUR SECRET_KEY";
+// Demo-only key; in production load at least 32 cryptographically random bytes
+// from a secret manager or environment variable instead of hardcoding.
+const SECRET_KEY: &str = "demo-only-replace-with-32-byte-random-secret";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JwtClaims {
@@ -21,9 +24,8 @@ async fn main() {
         ConstDecoder::from_secret(SECRET_KEY.as_bytes()).expect("JWT secret must not be empty"),
     )
     .finders(vec![
-        // Box::new(HeaderFinder::new()),
-        Box::new(QueryFinder::new("jwt_token")),
-        // Box::new(CookieFinder::new("jwt_token")),
+        Box::new(HeaderFinder::new()),
+        Box::new(CookieFinder::new("jwt_token")),
     ])
     .force_passed(true);
 
@@ -53,7 +55,16 @@ async fn index(req: &mut Request, depot: &mut Depot, res: &mut Response) -> anyh
             &claim,
             &EncodingKey::from_secret(SECRET_KEY.as_bytes())?,
         )?;
-        res.render(Redirect::other(format!("/?jwt_token={token}")));
+        // Store the JWT in an HttpOnly cookie (add `; Secure` when serving over HTTPS)
+        // instead of a query parameter so tokens are not leaked via URLs, Referer headers,
+        // or access logs.
+        res.headers_mut().insert(
+            SET_COOKIE,
+            HeaderValue::from_str(&format!(
+                "jwt_token={token}; HttpOnly; SameSite=Lax; Path=/"
+            ))?,
+        );
+        res.render(Redirect::other("/"));
     } else {
         match depot.jwt_auth_state() {
             JwtAuthState::Authorized => {

@@ -28,6 +28,18 @@ use salvo_core::{Depot, FlowCtrl, Handler, async_trait};
 /// Key used to store the request id in the depot.
 pub const REQUEST_ID_KEY: &str = "::salvo::request_id";
 
+/// Maximum accepted length for a client-supplied request id when `overwrite` is `false`.
+const MAX_CLIENT_REQUEST_ID_LEN: usize = 128;
+
+fn is_valid_client_request_id(value: &HeaderValue) -> bool {
+    value.to_str().is_ok_and(|s| {
+        !s.is_empty()
+            && s.len() <= MAX_CLIENT_REQUEST_ID_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    })
+}
+
 /// Extension trait that exposes the current request id stored on the [`Depot`].
 pub trait RequestIdDepotExt {
     /// Get a reference to the request id from the depot, if one has been set.
@@ -183,22 +195,20 @@ impl Handler for RequestId {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let request_id = match req.headers().get(&self.header_name) {
-            None => self.generate_id(req, depot),
-            Some(value) => {
-                if self.overwrite {
-                    self.generate_id(req, depot)
-                } else {
-                    value.clone()
-                }
+        let request_id = if self.overwrite {
+            self.generate_id(req, depot)
+        } else {
+            let mut values = req.headers().get_all(&self.header_name).iter();
+            match (values.next(), values.next()) {
+                (Some(value), None) if is_valid_client_request_id(value) => value.clone(),
+                _ => self.generate_id(req, depot),
             }
         };
 
-        // Overwrite (not append) so the request carries exactly the resolved id:
-        // appending left a client-supplied id in place when `overwrite` generated a
-        // new one (downstream `req.header(..)` then read the stale value), and
-        // duplicated the header in the pass-through case.
-        let _ = req.add_header(self.header_name.clone(), &request_id, true);
+        // Replace all existing occurrences so downstream handlers observe only the
+        // single validated or freshly generated request id.
+        req.headers_mut()
+            .insert(self.header_name.clone(), request_id.clone());
 
         let span = tracing::info_span!("request", ?request_id);
         if !self.defer_response_header {
@@ -258,11 +268,86 @@ mod tests {
         let service = Service::new(router);
 
         let response = TestClient::get("http://127.0.0.1:8698/")
-            .add_header("x-request-id", "existing-id", true)
+            .add_header("x-request-id", "existing-id_01.trace:span", true)
             .send(&service)
             .await;
         assert_eq!(response.status_code, Some(StatusCode::OK));
-        assert_eq!(response.headers.get("x-request-id").unwrap(), "existing-id");
+        assert_eq!(
+            response.headers.get("x-request-id").unwrap(),
+            "existing-id_01.trace:span"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_id_no_overwrite_rejects_malformed_oversized_or_duplicate_headers() {
+        #[handler]
+        async fn echo_headers(req: &mut Request) -> String {
+            let count = req.headers().get_all("x-request-id").iter().count();
+            let val = req
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            format!("{count}:{val}")
+        }
+
+        let service = Service::new(
+            Router::new()
+                .hoop(RequestId::new().overwrite(false))
+                .get(echo_headers),
+        );
+
+        let oversized = "a".repeat(MAX_CLIENT_REQUEST_ID_LEN + 1);
+        for invalid in [
+            "",
+            "id with spaces",
+            "id;injected=1",
+            "id\"quoted\"",
+            oversized.as_str(),
+        ] {
+            let mut res = TestClient::get("http://127.0.0.1:8698/")
+                .add_header("x-request-id", invalid, true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            let header_id = res
+                .headers
+                .get("x-request-id")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(header_id, invalid);
+            assert_eq!(header_id.len(), 26);
+            assert_eq!(
+                res.take_string().await.unwrap(),
+                format!("1:{header_id}")
+            );
+        }
+
+        // Duplicate client `x-request-id` headers must be rejected and collapsed to one ULID.
+        let mut dup_req = TestClient::get("http://127.0.0.1:8698/").build();
+        dup_req
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static("first-id"));
+        dup_req
+            .headers_mut()
+            .append("x-request-id", HeaderValue::from_static("second-id"));
+        let mut dup_res = service.handle(dup_req).await;
+        let dup_id = dup_res
+            .headers
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(dup_id, "first-id");
+        assert_ne!(dup_id, "second-id");
+        assert_eq!(dup_id.len(), 26);
+        assert_eq!(
+            dup_res.take_string().await.unwrap(),
+            format!("1:{dup_id}")
+        );
     }
 
     #[tokio::test]
