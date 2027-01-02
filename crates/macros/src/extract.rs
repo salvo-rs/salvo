@@ -137,7 +137,7 @@ impl TryFrom<&Field> for FieldInfo {
         } else if inherit_default_sources.is_some() {
             return Err(Error::new_spanned(
                 ident,
-                "`no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
+                "`inherit` / `no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
             ));
         }
 
@@ -181,7 +181,16 @@ fn parse_flatten_options(input: ParseStream) -> syn::Result<Option<bool>> {
             "no_inherit" => {
                 inherit = Some(false);
             }
-            "inherit" | "inherit_default_sources" => {
+            "inherit" => {
+                if content.peek(Token![=]) {
+                    content.parse::<Token![=]>()?;
+                    let expr: Expr = content.parse()?;
+                    inherit = Some(parse_bool_expr(&expr)?);
+                } else {
+                    inherit = Some(true);
+                }
+            }
+            "inherit_default_sources" => {
                 content.parse::<Token![=]>()?;
                 let expr: Expr = content.parse()?;
                 inherit = Some(parse_bool_expr(&expr)?);
@@ -189,7 +198,7 @@ fn parse_flatten_options(input: ParseStream) -> syn::Result<Option<bool>> {
             _ => {
                 return Err(Error::new_spanned(
                     key,
-                    "unexpected `flatten(...)` option; expected `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
+                    "unexpected `flatten(...)` option; expected `inherit`, `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
                 ));
             }
         }
@@ -232,6 +241,15 @@ impl Parse for ExtractFieldInfo {
                     extract.flatten = Some(true);
                     if let Some(inherit) = parse_flatten_options(input)? {
                         extract.inherit_default_sources = Some(inherit);
+                    }
+                }
+                "inherit" => {
+                    if input.peek(Token![=]) {
+                        input.parse::<Token![=]>()?;
+                        let expr = input.parse::<Expr>()?;
+                        extract.inherit_default_sources = Some(parse_bool_expr(&expr)?);
+                    } else {
+                        extract.inherit_default_sources = Some(true);
                     }
                 }
                 "no_inherit" => {
@@ -588,9 +606,9 @@ pub(crate) fn generate(args: DeriveInput) -> Result<TokenStream, Error> {
                 field = field.is_optional(true);
             }
         });
-        let field_inherit_defaults = (field.inherit_default_sources == Some(false)).then(|| {
+        let field_inherit_defaults = field.inherit_default_sources.map(|inherit| {
             quote! {
-                field = field.inherit_default_sources(false);
+                field = field.inherit_default_sources(#inherit);
             }
         });
         fields.push(quote! {

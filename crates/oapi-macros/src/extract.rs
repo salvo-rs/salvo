@@ -369,7 +369,27 @@ pub(crate) fn parse_extract_field_attrs(attrs: &[Attribute]) -> DiagResult<Parse
                                     "no_inherit" => {
                                         parsed.inherit_default_sources = Some(false);
                                     }
-                                    "inherit" | "inherit_default_sources" => {
+                                    "inherit" => {
+                                        if content.peek(Token![=]) {
+                                            content.parse::<Token![=]>()?;
+                                            let expr: Expr = content.parse()?;
+                                            let val = match expr {
+                                                Expr::Lit(ExprLit {
+                                                    lit: Lit::Bool(b), ..
+                                                }) => b.value(),
+                                                other => {
+                                                    return Err(syn::Error::new_spanned(
+                                                        other,
+                                                        "expected boolean literal",
+                                                    ));
+                                                }
+                                            };
+                                            parsed.inherit_default_sources = Some(val);
+                                        } else {
+                                            parsed.inherit_default_sources = Some(true);
+                                        }
+                                    }
+                                    "inherit_default_sources" => {
                                         content.parse::<Token![=]>()?;
                                         let expr: Expr = content.parse()?;
                                         let val = match expr {
@@ -388,12 +408,32 @@ pub(crate) fn parse_extract_field_attrs(attrs: &[Attribute]) -> DiagResult<Parse
                                     _ => {
                                         return Err(syn::Error::new_spanned(
                                             key,
-                                            "unexpected `flatten(...)` option; expected `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
+                                            "unexpected `flatten(...)` option; expected `inherit`, `no_inherit`, `inherit = <bool>`, or `inherit_default_sources = <bool>`",
                                         ));
                                     }
                                 }
                                 let _ = content.parse::<Token![,]>();
                             }
+                        }
+                    }
+                    "inherit" => {
+                        if input.peek(Token![=]) {
+                            input.parse::<Token![=]>()?;
+                            let expr: Expr = input.parse()?;
+                            let val = match expr {
+                                Expr::Lit(ExprLit {
+                                    lit: Lit::Bool(b), ..
+                                }) => b.value(),
+                                other => {
+                                    return Err(syn::Error::new_spanned(
+                                        other,
+                                        "expected boolean literal",
+                                    ));
+                                }
+                            };
+                            parsed.inherit_default_sources = Some(val);
+                        } else {
+                            parsed.inherit_default_sources = Some(true);
                         }
                     }
                     "no_inherit" => {
@@ -457,7 +497,7 @@ pub(crate) fn parse_extract_field_attrs(attrs: &[Attribute]) -> DiagResult<Parse
         return Err(Diagnostic::spanned(
             oapi_span,
             DiagLevel::Error,
-            "`no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
+            "`inherit` / `no_inherit` / `inherit_default_sources` on a field is only valid with `flatten`",
         ));
     }
     out.sources.dedup();

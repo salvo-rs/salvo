@@ -28,7 +28,10 @@
 //! ```
 //!
 //! Extracted types can be nested. Use `#[salvo(extract(flatten))]` when a nested
-//! extractible type should be parsed from the same request. (`#[serde(flatten)]`
+//! extractible type should be parsed from the same request using its own declared
+//! `default_source` and field `source(...)` attributes (parent `default_source` is not
+//! inherited by default; use `#[salvo(extract(flatten(inherit)))]` to propagate the
+//! parent's `default_source` into a sourceless child struct). (`#[serde(flatten)]`
 //! is not supported on `#[derive(Extractible)]` fields — it conflicts with
 //! Salvo's extraction and is rejected at compile time; use the attribute below.)
 //!
