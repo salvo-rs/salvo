@@ -83,8 +83,8 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use salvo_core::http::body::ResBody;
 use salvo_core::http::header::{
-    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, HeaderValue,
+    ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, COOKIE, ETAG, HeaderValue, SET_COOKIE,
 };
 use salvo_core::http::headers::{ContentLength, HeaderMapExt};
 use salvo_core::http::{self, Method, Mime, StatusCode, append_vary_header, mime};
@@ -214,6 +214,11 @@ pub struct Compression {
     /// Ignore the client's algorithm order in `Accept-Encoding` and always use the server's
     /// configured priority.
     pub force_priority: bool,
+    /// Skip compressing sensitive or credentialed responses (`Set-Cookie`,
+    /// `Cache-Control: private`, or responses to `Cookie`/`Authorization` requests
+    /// without `Cache-Control: public`) to mitigate BREACH / CRIME compression
+    /// length side-channel attacks.
+    pub skip_sensitive: bool,
 }
 
 static DEFAULT_CONTENT_TYPES: LazyLock<Vec<Mime>> = LazyLock::new(|| {
@@ -245,6 +250,7 @@ impl Default for Compression {
             content_types: DEFAULT_CONTENT_TYPES.clone(),
             min_length: 1024,
             force_priority: false,
+            skip_sensitive: false,
         }
     }
 }
@@ -364,6 +370,21 @@ impl Compression {
     #[must_use]
     pub fn content_types(mut self, content_types: &[Mime]) -> Self {
         self.content_types = content_types.to_vec();
+        self
+    }
+
+    /// Skip compressing sensitive or credentialed responses to mitigate
+    /// BREACH / CRIME compression length side-channel attacks.
+    ///
+    /// When enabled (`true`), responses are left uncompressed (`identity`) if:
+    /// - the response sets any cookie (`Set-Cookie`),
+    /// - the response carries `Cache-Control: private`, or
+    /// - the request carried ambient credentials (`Cookie` or `Authorization`) and the response is
+    ///   not explicitly marked `Cache-Control: public`.
+    #[inline]
+    #[must_use]
+    pub fn skip_sensitive(mut self, skip_sensitive: bool) -> Self {
+        self.skip_sensitive = skip_sensitive;
         self
     }
 
@@ -534,6 +555,7 @@ impl Compression {
         if ceased
             || no_transform(req.headers())
             || no_transform(res.headers())
+            || (self.skip_sensitive && is_sensitive_exchange(req, res))
             || res.headers().contains_key(CONTENT_ENCODING)
             || res.headers().contains_key(CONTENT_RANGE)
             || res.status_code == Some(StatusCode::PARTIAL_CONTENT)
@@ -805,12 +827,16 @@ fn strip_digests(headers: &mut http::HeaderMap) {
     }
 }
 
-fn no_transform(headers: &http::HeaderMap) -> bool {
+fn has_cache_control_directive(
+    headers: &http::HeaderMap,
+    target: &[u8],
+    allow_parameter: bool,
+) -> bool {
     headers.get_all(CACHE_CONTROL).iter().any(|value| {
         // Extension directive values can contain commas and escaped quotes.
         // Quoted strings also permit obs-text, so scan bytes rather than reject
         // an entire field value because an extension is not ASCII text.
-        // Only a directive name outside a quoted value can prohibit a transform.
+        // Only a directive name outside a quoted value matches.
         let mut quoted = false;
         let mut escaped = false;
         value
@@ -835,9 +861,30 @@ fn no_transform(headers: &http::HeaderMap) -> bool {
                 while matches!(directive.last(), Some(b' ' | b'\t')) {
                     directive = &directive[..directive.len() - 1];
                 }
-                directive.eq_ignore_ascii_case(b"no-transform")
+                if allow_parameter && let Some(eq) = directive.iter().position(|&b| b == b'=') {
+                    let mut name = &directive[..eq];
+                    while matches!(name.last(), Some(b' ' | b'\t')) {
+                        name = &name[..name.len() - 1];
+                    }
+                    return name.eq_ignore_ascii_case(target);
+                }
+                directive.eq_ignore_ascii_case(target)
             })
     })
+}
+
+fn no_transform(headers: &http::HeaderMap) -> bool {
+    has_cache_control_directive(headers, b"no-transform", false)
+}
+
+fn is_sensitive_exchange(req: &Request, res: &Response) -> bool {
+    if res.headers().contains_key(SET_COOKIE)
+        || has_cache_control_directive(res.headers(), b"private", true)
+    {
+        return true;
+    }
+    (req.headers().contains_key(COOKIE) || req.headers().contains_key(AUTHORIZATION))
+        && !has_cache_control_directive(res.headers(), b"public", false)
 }
 
 fn weaken_etag(res: &mut Response) {
@@ -2171,6 +2218,86 @@ mod tests {
             let decoded_three = decompress(&body_three);
             assert_eq!(decoded_three.len(), 25 * 1024, "encoding={encoding}");
             assert_eq!(decoded_three, expected_three, "encoding={encoding}");
+        }
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn skip_sensitive_avoids_compressing_cookie_auth_and_private_responses_unless_public() {
+        #[handler]
+        async fn plain_page(res: &mut Response) {
+            res.render("A".repeat(2048));
+        }
+
+        #[handler]
+        async fn set_cookie_page(res: &mut Response) {
+            res.headers_mut()
+                .insert(SET_COOKIE, HeaderValue::from_static("sid=secret; HttpOnly"));
+            res.render("B".repeat(2048));
+        }
+
+        #[handler]
+        async fn private_page(res: &mut Response) {
+            res.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("max-age=0, private=\"X-Secret\""),
+            );
+            res.render("C".repeat(2048));
+        }
+
+        #[handler]
+        async fn public_page(res: &mut Response) {
+            res.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            res.render("D".repeat(2048));
+        }
+
+        let service = salvo_core::Service::new(
+            Router::with_hoop(Compression::new().skip_sensitive(true))
+                .push(Router::with_path("plain").get(plain_page))
+                .push(Router::with_path("set-cookie").get(set_cookie_page))
+                .push(Router::with_path("private").get(private_page))
+                .push(Router::with_path("public").get(public_page)),
+        );
+
+        // Anonymous public/plain page is still compressed.
+        let anon = TestClient::get("http://127.0.0.1:5801/plain")
+            .add_header(ACCEPT_ENCODING, "gzip", true)
+            .send(&service)
+            .await;
+        assert_eq!(anon.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+
+        // `Set-Cookie` and `Cache-Control: private` are NOT compressed.
+        for path in ["set-cookie", "private"] {
+            let mut res = TestClient::get(format!("http://127.0.0.1:5801/{path}"))
+                .add_header(ACCEPT_ENCODING, "gzip", true)
+                .send(&service)
+                .await;
+            assert!(
+                !res.headers().contains_key(CONTENT_ENCODING),
+                "{path} must remain uncompressed when skip_sensitive is enabled"
+            );
+            assert_eq!(res.take_string().await.unwrap().len(), 2048);
+        }
+
+        // Requests carrying `Cookie` or `Authorization` skip compression unless `Cache-Control:
+        // public`.
+        for (hdr, val) in [("cookie", "sid=123"), ("authorization", "Bearer tok")] {
+            let cred_plain = TestClient::get("http://127.0.0.1:5801/plain")
+                .add_header(ACCEPT_ENCODING, "gzip", true)
+                .add_header(hdr, val, true)
+                .send(&service)
+                .await;
+            assert!(!cred_plain.headers().contains_key(CONTENT_ENCODING));
+
+            let cred_public = TestClient::get("http://127.0.0.1:5801/public")
+                .add_header(ACCEPT_ENCODING, "gzip", true)
+                .add_header(hdr, val, true)
+                .send(&service)
+                .await;
+            assert_eq!(cred_public.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
         }
     }
 }

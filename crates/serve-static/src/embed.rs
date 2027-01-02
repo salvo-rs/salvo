@@ -131,8 +131,13 @@ fn render_embedded_data(
     // Determine Content-Type once from the resolved asset path (`source_path`)
     // rather than `req.uri().path()`, so an extensionless fallback never inherits
     // an unmatched request URI's extension.
-    let content_type =
-        if let Some(mut mime) = mime.or_else(|| mime_infer::from_last_extension(source_path).first()) {
+    let content_type = if let Some(mut mime) = mime.or_else(|| {
+        Path::new(source_path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| ext.is_ascii())
+            .and_then(|ext| mime_infer::from_ext(ext).first())
+    }) {
             // Encoded bytes cannot tell us the charset of the decoded text.
             if inferred_encoding.is_none() && !res.headers().contains_key(CONTENT_ENCODING) {
                 fill_mime_charset_if_need(&mut mime, &data);

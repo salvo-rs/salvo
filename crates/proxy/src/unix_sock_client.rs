@@ -14,7 +14,7 @@ use salvo_core::http::header::{CONNECTION, HeaderMap, UPGRADE};
 use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
 use salvo_core::{BoxedError, Error};
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
 #[cfg(unix)]
@@ -404,6 +404,10 @@ where
         .extensions()
         .get::<salvo_core::conn::ConnCtrl>()
         .cloned();
+    let upgrade_idle_timeout = proxied_request
+        .extensions()
+        .get::<crate::UpgradeIdleTimeout>()
+        .map(|cfg| cfg.0);
     let allow_pool = is_request_poolable(&proxied_request, request_upgrade.is_some());
     let pool_key = normalize_socket_key(&socket_path);
 
@@ -471,7 +475,10 @@ where
                 Ok(request_upgraded) => {
                     let mut incoming = TokioIo::new(request_upgraded);
                     let mut outgoing = TokioIo::new(response_upgraded);
-                    if let Err(error) = copy_bidirectional(&mut incoming, &mut outgoing).await {
+                    if let Err(error) =
+                        crate::copy_upgraded_tunnel(&mut incoming, &mut outgoing, upgrade_idle_timeout)
+                            .await
+                    {
                         tracing::error!(?error, "Unix socket upgrade transfer failed");
                     }
                 }

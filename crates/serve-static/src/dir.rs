@@ -977,7 +977,14 @@ impl Handler for StaticDir {
             // The selected representation or a 406 can depend on Accept-Encoding,
             // including files whose extension implies a stored content coding.
             let mut varies_on_accept_encoding = true;
-            let content_type = mime_infer::from_last_extension(&logical_path).first();
+            // Match only ASCII extensions (consistent with `extension_content_encoding`)
+            // so Unicode case-folding lookalikes (e.g. `.ſhtml` or `.ſvgz`) cannot alias
+            // `text/html` or `image/svg+xml`.
+            let content_type = logical_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|ext| ext.is_ascii())
+                .and_then(|ext| mime_infer::from_ext(ext).first());
             // Captured before the compressed-variant lookup may replace the path:
             // a download must be named after the resource that was requested, not
             // after the sidecar the bytes happen to be read from.
@@ -1865,5 +1872,47 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(dir_res.status_code, Some(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn unicode_case_folding_lookalike_extensions_do_not_infer_active_mime_types() {
+        use salvo_core::prelude::*;
+        use salvo_core::test::TestClient;
+
+        use super::{StaticDir, StatusCode, http};
+
+        let dir = tempfile::tempdir().unwrap();
+        // `\u{017f}` (Latin small letter long s) folds to `'s'` under Unicode case folding.
+        std::fs::write(
+            dir.path().join("payload.\u{017f}html"),
+            "<script>alert(1)</script>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("icon.\u{017f}vg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+
+        let service = Service::new(
+            Router::with_path("files/{**}").get(StaticDir::new(dir.path().to_path_buf())),
+        );
+
+        for url in [
+            "http://localhost/files/payload.%C5%BFhtml",
+            "http://localhost/files/icon.%C5%BFvg",
+        ] {
+            let res = TestClient::get(url).send(&service).await;
+            assert_eq!(res.status_code, Some(StatusCode::OK), "url={url}");
+            let ct = res
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                !ct.starts_with("text/html") && !ct.starts_with("image/svg+xml"),
+                "Unicode lookalike extension must not infer active media type ({ct}) for {url}"
+            );
+        }
     }
 }

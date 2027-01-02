@@ -145,11 +145,18 @@ cfg_feature! {
     #![feature = "ccp-cipher"]
 
     mod ccp_cipher;
+    mod xccp_cipher;
     pub use ccp_cipher::CcpCipher;
+    pub use xccp_cipher::XCcpCipher;
 
     /// Helper function to create a `Csrf` use `CcpCipher`.
     pub fn ccp_csrf<S>(aead_key: [u8; 32], store: S, finder: impl CsrfTokenFinder) -> Csrf<CcpCipher, S> where S: CsrfStore {
         Csrf::new(CcpCipher::new(aead_key), store, finder)
+    }
+
+    /// Helper function to create a `Csrf` using 192-bit extended-nonce [`XCcpCipher`] (`XChaCha20Poly1305`).
+    pub fn xccp_csrf<S>(aead_key: [u8; 32], store: S, finder: impl CsrfTokenFinder) -> Csrf<XCcpCipher, S> where S: CsrfStore {
+        Csrf::new(XCcpCipher::new(aead_key), store, finder)
     }
 }
 cfg_feature! {
@@ -158,12 +165,22 @@ cfg_feature! {
     pub fn ccp_cookie_csrf(aead_key: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<CcpCipher, CookieStore> {
         Csrf::new(CcpCipher::new(aead_key), CookieStore::new(), finder)
     }
+
+    /// Helper function to create a `Csrf` using 192-bit extended-nonce [`XCcpCipher`] and [`CookieStore`].
+    pub fn xccp_cookie_csrf(aead_key: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<XCcpCipher, CookieStore> {
+        Csrf::new(XCcpCipher::new(aead_key), CookieStore::new(), finder)
+    }
 }
 cfg_feature! {
     #![all(feature = "ccp-cipher", feature = "session-store")]
     /// Helper function to create a `Csrf` use `CcpCipher` and `SessionStore`.
     pub fn ccp_session_csrf(aead_key: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<CcpCipher, SessionStore> {
         Csrf::new(CcpCipher::new(aead_key), SessionStore::new(), finder)
+    }
+
+    /// Helper function to create a `Csrf` using 192-bit extended-nonce [`XCcpCipher`] and [`SessionStore`].
+    pub fn xccp_session_csrf(aead_key: [u8; 32], finder: impl CsrfTokenFinder) -> Csrf<XCcpCipher, SessionStore> {
+        Csrf::new(XCcpCipher::new(aead_key), SessionStore::new(), finder)
     }
 }
 
@@ -183,6 +200,14 @@ pub enum CsrfRotationPolicy {
 
 fn default_skipper(req: &mut Request, _depot: &Depot) -> bool {
     req.method().is_safe()
+}
+
+fn bodyless_safe_skipper(req: &mut Request, _depot: &Depot) -> bool {
+    use salvo_core::http::Method;
+    matches!(
+        *req.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    )
 }
 
 /// Storage backend for CSRF `(token, proof)` pairs.
@@ -328,6 +353,19 @@ impl<C: CsrfCipher, S: CsrfStore> Csrf<C, S> {
     #[must_use]
     pub fn skipper(mut self, skipper: impl Skipper) -> Self {
         self.skipper = Box::new(skipper);
+        self
+    }
+
+    /// Require CSRF token verification on `QUERY` requests as well, restricting
+    /// automatic CSRF exemption strictly to bodyless `GET`, `HEAD`, `OPTIONS`, and
+    /// `TRACE` requests.
+    ///
+    /// Recommended whenever endpoints are registered via `Router::goal` (which
+    /// matches every HTTP method including `QUERY`) and perform state mutations.
+    #[inline]
+    #[must_use]
+    pub fn protect_query(mut self) -> Self {
+        self.skipper = Box::new(bodyless_safe_skipper);
         self
     }
 
@@ -1314,5 +1352,60 @@ mod tests {
         assert!(!verify_masked_csrf_token(&masked, "short"));
         assert!(!verify_masked_csrf_token(raw, raw));
         assert!(!verify_masked_csrf_token("m.not-valid-b64!!!", raw));
+    }
+
+    #[test]
+    fn protect_query_requires_csrf_on_query_method() {
+        use salvo_core::http::Method;
+
+        struct NoopStore;
+        impl CsrfStore for NoopStore {
+            type Error = std::convert::Infallible;
+            async fn load<C: CsrfCipher>(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                _cipher: &C,
+            ) -> Option<(String, String)> {
+                None
+            }
+            async fn save(
+                &self,
+                _req: &mut Request,
+                _depot: &mut Depot,
+                _res: &mut Response,
+                _token: &str,
+                _proof: &str,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let csrf = Csrf::new(
+            TestCipher::default(),
+            NoopStore,
+            HeaderFinder::new("x-csrf"),
+        )
+        .protect_query();
+        let depot = Depot::new();
+        for safe in [Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE] {
+            let mut req = Request::new();
+            *req.method_mut() = safe;
+            assert!(csrf.skipper.skipped(&mut req, &depot));
+        }
+        for protected in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::QUERY,
+        ] {
+            let mut req = Request::new();
+            *req.method_mut() = protected.clone();
+            assert!(
+                !csrf.skipper.skipped(&mut req, &depot),
+                "method {protected} must require CSRF when protect_query() is enabled"
+            );
+        }
     }
 }
