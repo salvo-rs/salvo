@@ -862,6 +862,16 @@ impl CachedEntry {
     fn matches_outer_headers(&self, current: &HeaderMap) -> bool {
         self.outer_headers.as_deref() == Some(current)
     }
+
+    fn is_replayable(&self, current_outer: &HeaderMap, allow_private: bool) -> bool {
+        self.matches_outer_headers(current_outer)
+            && (allow_private
+                || (!response_has_private_cache_headers(&self.headers)
+                    && !self
+                        .outer_headers
+                        .as_deref()
+                        .is_some_and(response_has_private_cache_headers)))
+    }
 }
 
 /// Cache middleware.
@@ -1312,7 +1322,7 @@ where
                 .store
                 .load_entry(&key)
                 .await
-                .filter(|entry| entry.matches_outer_headers(res.headers()))
+                .filter(|entry| entry.is_replayable(res.headers(), effective_cache_private))
             {
                 respond_from_cache(res, cache);
                 ctrl.skip_rest();
@@ -1334,7 +1344,7 @@ where
                     }
                     if let Some(cache) = flight
                         .entry()
-                        .filter(|entry| entry.matches_outer_headers(res.headers()))
+                        .filter(|entry| entry.is_replayable(res.headers(), effective_cache_private))
                     {
                         respond_from_cache(res, cache);
                         ctrl.skip_rest();
@@ -3405,5 +3415,34 @@ mod tests {
             .send(&unscoped_private_service)
             .await;
         assert_eq!(p2.take_string().await.unwrap(), "private:bob");
+
+        // Pre-populated private entry in a shared/persistent store must also NOT be replayed
+        // when `Cache::new_private` runs with an unscoped `RequestIssuer`.
+        let shared_store = RecordingStore::default();
+        let legacy_populate_service = Service::new(
+            Router::with_path("acct")
+                .hoop(Cache::new(shared_store.clone(), RequestIssuer::new()).cache_private(true))
+                .get(private_header_only),
+        );
+        let mut seeded = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "seeded-secret", true)
+            .send(&legacy_populate_service)
+            .await;
+        assert_eq!(seeded.take_string().await.unwrap(), "private:seeded-secret");
+
+        let fail_closed_replay_service = Service::new(
+            Router::with_path("acct")
+                .hoop(Cache::new_private(shared_store, RequestIssuer::new()))
+                .get(private_header_only),
+        );
+        let mut unauthenticated_lookup = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "fresh-viewer", true)
+            .send(&fail_closed_replay_service)
+            .await;
+        assert_eq!(
+            unauthenticated_lookup.take_string().await.unwrap(),
+            "private:fresh-viewer",
+            "pre-existing private store entry must not be replayed under unscoped Cache::new_private"
+        );
     }
 }
