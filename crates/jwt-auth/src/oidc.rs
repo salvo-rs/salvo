@@ -778,15 +778,28 @@ impl OidcDecoder {
     }
 
     /// Triggers an immediate update from the JWKS URL
-    /// Publishes response age, restrictions, and key material under one write lock.
+    /// Pre-decodes JWK cryptographic material outside the write lock, then publishes
+    /// response age, restrictions, and key material atomically under one write lock.
     async fn update_cache(&self) -> Result<UpdateAction, JwtAuthError> {
         let fetch = self.get_jwks().await;
         match fetch {
             Ok(fetch) => {
+                let predecoded = if fetch.restrictions.no_store {
+                    Some(std::collections::HashMap::new())
+                } else {
+                    let (needs_decode, validation, allow_symmetric) = {
+                        let read = self.cache.read().await;
+                        let (validation, allow_symmetric) = read.validation_policy();
+                        (read.jwks != fetch.jwks, validation, allow_symmetric)
+                    };
+                    needs_decode.then(|| {
+                        JwkSetStore::build_decoding_map(&fetch.jwks, &validation, allow_symmetric)
+                    })
+                };
                 let mut write = self.cache.write().await;
                 self.cache_state.set_response_age(fetch.initial_age);
                 self.cache_state.set_is_error(false);
-                let action = write.update_fetch(fetch);
+                let action = write.apply_prepared_fetch(fetch, predecoded);
                 if matches!(
                     action,
                     UpdateAction::JwksUpdate | UpdateAction::JwksAndCacheUpdate(_)
@@ -915,19 +928,38 @@ impl OidcDecoder {
                 return Err(error);
             }
         };
-        let mut cache = self.cache.write().await;
-        // A zero fresh lifetime still permits the initiating request to use the
-        // response it just revalidated (the request sent Cache-Control:no-cache).
-        // Other requests must continue to obey the zero cache reuse window.
-        let effective_max_age = fetch.cache_policy.unwrap_or(cache.cache_policy).max_age;
+        let (fallback_policy, needs_decode, validation, allow_symmetric) = {
+            let read = self.cache.read().await;
+            let (validation, allow_symmetric) = read.validation_policy();
+            (
+                read.cache_policy,
+                !fetch.restrictions.no_store && read.jwks != fetch.jwks,
+                validation,
+                allow_symmetric,
+            )
+        };
+        let effective_max_age = fetch.cache_policy.unwrap_or(fallback_policy).max_age;
         let initial_age = fetch.initial_age;
         let per_use = fetch.restrictions.revalidate
             || fetch.restrictions.no_store
             || effective_max_age.is_zero();
-        let key = per_use.then(|| cache.transient_key(&fetch.jwks, kid)).flatten();
+        let key = per_use
+            .then(|| {
+                JwkSetStore::decode_transient_key(&fetch.jwks, kid, &validation, allow_symmetric)
+            })
+            .flatten();
+        let predecoded = if fetch.restrictions.no_store {
+            Some(std::collections::HashMap::new())
+        } else {
+            needs_decode.then(|| {
+                JwkSetStore::build_decoding_map(&fetch.jwks, &validation, allow_symmetric)
+            })
+        };
+
+        let mut cache = self.cache.write().await;
         self.cache_state.set_response_age(initial_age);
         self.cache_state.set_is_error(false);
-        let action = cache.update_fetch(fetch);
+        let action = cache.apply_prepared_fetch(fetch, predecoded);
         if matches!(
             action,
             UpdateAction::JwksUpdate | UpdateAction::JwksAndCacheUpdate(_)

@@ -203,6 +203,7 @@ pub enum UpdateAction {
 
 const NEGATIVE_KID_CAPACITY: usize = 256;
 const NEGATIVE_KID_MAX_LEN: usize = 256;
+pub(super) const MAX_OIDC_JWKS_KEYS: usize = 256;
 
 #[derive(Debug, Default)]
 struct NegativeKidCache {
@@ -453,21 +454,53 @@ impl JwkSetStore {
         &self.jwks
     }
 
-    /// Replaces the JWKS and rebuilds its decoding index using this store's policy.
-    pub fn update_jwks(&mut self, new_jwks: JwkSet) {
-        self.jwks = new_jwks;
-        let allow_symmetric = self.allow_symmetric_jwks;
-        let keys = self
-            .jwks
+    pub(super) fn validation_policy(&self) -> (Validation, bool) {
+        (self.validation.clone(), self.allow_symmetric_jwks)
+    }
+
+    pub(super) fn build_decoding_map(
+        jwks: &JwkSet,
+        validation: &Validation,
+        allow_symmetric: bool,
+    ) -> HashMap<String, Arc<DecodingInfo>> {
+        if jwks.keys.len() > MAX_OIDC_JWKS_KEYS {
+            tracing::warn!(
+                total_keys = jwks.keys.len(),
+                max_keys = MAX_OIDC_JWKS_KEYS,
+                "OIDC JWKS exceeds maximum key count; indexing only the first {MAX_OIDC_JWKS_KEYS} keys"
+            );
+        }
+        let mut map = HashMap::with_capacity(jwks.keys.len().min(MAX_OIDC_JWKS_KEYS));
+        for key in jwks
             .keys
             .iter()
-            .filter_map(|i| decode_jwk(i, &self.validation, allow_symmetric).ok());
-        // Clear our cache of decoding keys
-        self.decoding_map.clear();
-        // Load the keys back into our hashmap cache.
-        for key in keys {
-            self.decoding_map.insert(key.0, Arc::new(key.1));
+            .take(MAX_OIDC_JWKS_KEYS)
+            .filter_map(|i| decode_jwk(i, validation, allow_symmetric).ok())
+        {
+            map.insert(key.0, Arc::new(key.1));
         }
+        map
+    }
+
+    pub(super) fn decode_transient_key(
+        jwks: &JwkSet,
+        kid: &str,
+        validation: &Validation,
+        allow_symmetric: bool,
+    ) -> Option<Arc<DecodingInfo>> {
+        jwks.keys
+            .iter()
+            .take(MAX_OIDC_JWKS_KEYS)
+            .filter_map(|jwk| decode_jwk(jwk, validation, allow_symmetric).ok())
+            .rfind(|(id, _)| id == kid)
+            .map(|(_, info)| Arc::new(info))
+    }
+
+    /// Replaces the JWKS and rebuilds its decoding index using this store's policy.
+    pub fn update_jwks(&mut self, new_jwks: JwkSet) {
+        self.decoding_map =
+            Self::build_decoding_map(&new_jwks, &self.validation, self.allow_symmetric_jwks);
+        self.jwks = new_jwks;
     }
 
     /// Get the DecodingInfo for a given kid
@@ -476,16 +509,12 @@ impl JwkSetStore {
         self.decoding_map.get(kid).cloned()
     }
 
-    pub(super) fn transient_key(&self, jwks: &JwkSet, kid: &str) -> Option<Arc<DecodingInfo>> {
-        jwks.keys
-            .iter()
-            .filter_map(|jwk| decode_jwk(jwk, &self.validation, self.allow_symmetric_jwks).ok())
-            .rfind(|(id, _)| id == kid)
-            .map(|(_, info)| Arc::new(info))
-    }
-
-    pub(crate) fn update_fetch(&mut self, fetch: JwkSetFetch) -> UpdateAction {
-        tracing::debug!("Decoding JWKS");
+    pub(crate) fn apply_prepared_fetch(
+        &mut self,
+        fetch: JwkSetFetch,
+        predecoded: Option<HashMap<String, Arc<DecodingInfo>>>,
+    ) -> UpdateAction {
+        tracing::debug!("Applying decoded JWKS");
         let time = Instant::now();
         self.restrictions = fetch.restrictions;
         let new_jwks = if fetch.restrictions.no_store {
@@ -493,39 +522,46 @@ impl JwkSetStore {
         } else {
             fetch.jwks
         };
-        // If we didn't parse out a cache policy from the last request
-        // Assume that it is the same as the last
         let cache_policy = fetch.cache_policy.unwrap_or(self.cache_policy);
+        let apply_jwks = |store: &mut Self, new_jwks: JwkSet, predecoded| {
+            if let Some(map) = predecoded {
+                store.decoding_map = map;
+                store.jwks = new_jwks;
+            } else {
+                store.update_jwks(new_jwks);
+            }
+        };
         let result = match (self.jwks == new_jwks, self.cache_policy == cache_policy) {
-            // Everything is the same
             (true, true) => {
                 tracing::debug!("JWKS Content has not changed since last update");
                 UpdateAction::NoUpdate
             }
-            // The JWKS changed but the cache policy hasn't
             (false, true) => {
                 tracing::info!("JWKS Content has changed since last update");
-                self.update_jwks(new_jwks);
+                apply_jwks(self, new_jwks, predecoded);
                 UpdateAction::JwksUpdate
             }
-            // The cache policy changed, but the JWKS hasn't
             (true, false) => {
                 self.cache_policy = cache_policy;
                 UpdateAction::CacheUpdate(cache_policy)
             }
-            // Both the cache and the JWKS have changed
             (false, false) => {
                 tracing::info!(
                     "cache-control header and JWKS content has changed since last update"
                 );
-                self.update_jwks(new_jwks);
+                apply_jwks(self, new_jwks, predecoded);
                 self.cache_policy = cache_policy;
                 UpdateAction::JwksAndCacheUpdate(cache_policy)
             }
         };
         let elapsed = time.elapsed();
-        tracing::debug!("Decoded and parsed JWKS in {:#?}", elapsed);
+        tracing::debug!("Applied JWKS cache update in {:#?}", elapsed);
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_fetch(&mut self, fetch: JwkSetFetch) -> UpdateAction {
+        self.apply_prepared_fetch(fetch, None)
     }
 }
 
@@ -664,5 +700,40 @@ mod tests {
 
         *state.last_revalidation.lock().unwrap() = Some(Instant::now() - interval);
         assert!(clone.begin_revalidation_after(interval));
+    }
+
+    #[test]
+    fn build_decoding_map_caps_indexed_jwks_at_max_keys() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use jsonwebtoken::jwk::{AlgorithmParameters, CommonParameters, Jwk, OctetKeyParameters};
+
+        let make_oct = |idx: usize| Jwk {
+            common: CommonParameters {
+                key_id: Some(format!("kid-{idx}")),
+                ..CommonParameters::default()
+            },
+            algorithm: AlgorithmParameters::OctetKey(OctetKeyParameters {
+                key_type: jsonwebtoken::jwk::OctetKeyType::Octet,
+                value: URL_SAFE_NO_PAD.encode(format!("secret-material-for-key-{idx:04}")),
+            }),
+        };
+
+        let keys = (0..(MAX_OIDC_JWKS_KEYS + 40)).map(make_oct).collect();
+        let jwks = JwkSet { keys };
+        let store = JwkSetStore::new(jwks, CachePolicy::default(), Validation::default())
+            .with_allow_symmetric_jwks(true);
+
+        assert!(store.get_key("kid-0").is_some());
+        assert!(
+            store
+                .get_key(&format!("kid-{}", MAX_OIDC_JWKS_KEYS - 1))
+                .is_some()
+        );
+        assert!(
+            store
+                .get_key(&format!("kid-{MAX_OIDC_JWKS_KEYS}"))
+                .is_none()
+        );
     }
 }

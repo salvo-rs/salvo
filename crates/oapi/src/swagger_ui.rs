@@ -17,7 +17,7 @@ use salvo_core::routing::redirect_to_dir_url;
 use salvo_core::{Depot, Error, FlowCtrl, Handler, Request, Response, Router, async_trait};
 use serde::Serialize;
 
-use crate::html::{description_meta, escape_html, keywords_meta, script_safe_json};
+use crate::html::{description_meta, escape_html, keywords_meta, sanitize_ui_url, script_safe_json};
 
 #[derive(RustEmbed)]
 #[folder = "src/swagger_ui/v5.34.0"]
@@ -239,6 +239,10 @@ impl Handler for SwaggerUi {
                     header::CONTENT_TYPE,
                     HeaderValue::from_str(&file.content_type).expect("content type parse failed"),
                 );
+                res.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
                 let bytes = match file.bytes {
                     Cow::Borrowed(bytes) => Bytes::from_static(bytes),
                     Cow::Owned(bytes) => Bytes::from(bytes),
@@ -382,9 +386,27 @@ pub fn serve<'a>(
     };
 
     let bytes = if path == "index.html" {
+        let mut sanitized_config = config.clone();
+        if let Some(url) = sanitized_config.url.as_mut() {
+            *url = sanitize_ui_url(url).to_owned();
+        }
+        for item in &mut sanitized_config.urls {
+            item.url = Cow::Owned(sanitize_ui_url(&item.url).to_owned());
+        }
+        if let Some(config_url) = sanitized_config.config_url.as_mut() {
+            *config_url = sanitize_ui_url(config_url).to_owned();
+        }
+        if let Some(oauth2_redirect_url) = sanitized_config.oauth2_redirect_url.as_mut() {
+            *oauth2_redirect_url = sanitize_ui_url(oauth2_redirect_url).to_owned();
+        }
+        if let Some(validator_url) = sanitized_config.validator_url.as_mut()
+            && validator_url != "none"
+        {
+            *validator_url = sanitize_ui_url(validator_url).to_owned();
+        }
         // The config is embedded into an inline `<script>` block, so escape any
         // characters that could break out of the script context (e.g. `</script>`).
-        let config_json = script_safe_json(serde_json::to_string(&config)?);
+        let config_json = script_safe_json(serde_json::to_string(&sanitized_config)?);
 
         let oauth_script = if let Some(oauth) = &config.oauth {
             let json = script_safe_json(serde_json::to_string(oauth)?);
@@ -461,6 +483,30 @@ mod tests {
             html.contains("\\u003c/script\\u003e"),
             "`<` must be escaped to \\u003c inside the config json"
         );
+    }
+
+    #[tokio::test]
+    async fn swagger_ui_neutralizes_executable_url_schemes_and_sets_nosniff() {
+        use salvo_core::test::{ResponseExt, TestClient};
+
+        let config = Config::new(["javascript:alert(1)"])
+            .config_url("data:application/json,{}")
+            .oauth2_redirect_url("vbscript:msgbox(1)")
+            .validator_url("javascript:evil()");
+        let swagger = SwaggerUi::new(config);
+        let router = swagger.into_router("/swagger-ui");
+        let mut res = TestClient::get("http://127.0.0.1:5801/swagger-ui/")
+            .send(router)
+            .await;
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        let html = res.take_string().await.unwrap();
+        assert!(!html.contains("javascript:"));
+        assert!(!html.contains("vbscript:"));
+        assert!(!html.contains("data:application/json"));
+        assert!(html.contains(r#""url":"about:blank""#));
+        assert!(html.contains(r#""configUrl":"about:blank""#));
+        assert!(html.contains(r#""oauth2RedirectUrl":"about:blank""#));
+        assert!(html.contains(r#""validatorUrl":"about:blank""#));
     }
 
     /// The `url`, `urls` and `urls.primaryName` settings handed to Swagger UI.

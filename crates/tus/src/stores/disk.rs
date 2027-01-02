@@ -165,13 +165,21 @@ impl Default for DiskStore {
 }
 
 impl DiskStore {
-    /// Creates a disk store rooted at `./tus-upload-files`.
+    /// Default upper bound on active uploads stored on disk (`10_000`) to prevent
+    /// unbounded metadata/inode exhaustion when `max_uploads` is not overridden.
+    pub const DEFAULT_MAX_UPLOADS: usize = 10_000;
+
+    /// Creates a disk store rooted at `./tus-upload-files` with a default active
+    /// upload cap of [`Self::DEFAULT_MAX_UPLOADS`].
+    ///
+    /// Use [`Self::max_uploads`] to customize the cap or [`Self::without_max_uploads`]
+    /// to disable the upload count cap explicitly.
     #[must_use]
     pub fn new() -> Self {
         Self {
             root: "./tus-upload-files".into(),
             expiration: None,
-            max_uploads: None,
+            max_uploads: Some(Self::DEFAULT_MAX_UPLOADS),
             create_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             checkpoint: None,
@@ -217,13 +225,21 @@ impl DiskStore {
 
     /// Sets an upper bound on the number of active uploads stored on disk.
     ///
-    /// When [`DataStore::create`] is called at or above `max_uploads`, creation is
-    /// rejected with [`TusError::PayloadTooLarge`]. The [`Tus`](crate::Tus) `POST`
-    /// creation handler (and [`Self::create_with_locker`]) sweeps expired unfinished
+    /// Defaults to [`Self::DEFAULT_MAX_UPLOADS`]. When [`DataStore::create`] is
+    /// called at or above `max_uploads`, creation is rejected with
+    /// [`TusError::PayloadTooLarge`]. The [`Tus`](crate::Tus) `POST` creation
+    /// handler (and [`Self::create_with_locker`]) sweeps expired unfinished
     /// uploads under [`Locker`](crate::Locker) protection before retrying once.
     #[must_use]
     pub fn max_uploads(mut self, max_uploads: usize) -> Self {
         self.max_uploads = Some(max_uploads);
+        self
+    }
+
+    /// Removes the active upload count limit from this [`DiskStore`].
+    #[must_use]
+    pub fn without_max_uploads(mut self) -> Self {
+        self.max_uploads = None;
         self
     }
 

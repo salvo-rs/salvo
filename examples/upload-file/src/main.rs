@@ -7,23 +7,32 @@ use salvo::prelude::*;
 async fn index(res: &mut Response) {
     res.render(Text::Html(INDEX_HTML));
 }
+fn safe_upload_dest(raw_name: Option<&str>) -> std::path::PathBuf {
+    let base = raw_name
+        .and_then(|n| Path::new(n).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.starts_with('.'))
+        .unwrap_or("upload.bin");
+    Path::new("temp").join(base)
+}
+
 #[handler]
 async fn upload(req: &mut Request, res: &mut Response) {
     let file = req.file("file").await;
     if let Some(file) = file {
-        let dest = format!("temp/{}", file.name().unwrap_or("file"));
-        println!("{dest}");
-        let info = if let Err(e) = std::fs::copy(file.path(), Path::new(&dest)) {
+        let dest = safe_upload_dest(file.name());
+        let info = if let Err(e) = std::fs::copy(file.path(), &dest) {
+            tracing::error!(error = ?e, "failed to persist uploaded file");
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            format!("file not found in request: {e}")
+            "failed to store uploaded file".to_owned()
         } else {
-            format!("File uploaded to {dest}")
+            format!("File uploaded to {}", dest.display())
         };
         res.render(Text::Plain(info));
     } else {
         res.status_code(StatusCode::BAD_REQUEST);
         res.render(Text::Plain("file not found in request"));
-    };
+    }
 }
 
 #[tokio::main]

@@ -156,7 +156,7 @@ impl Extension {
 /// See the tus protocol extension docs:
 /// <https://tus.io/protocols/resumable-upload#protocol-extensions>
 #[async_trait]
-pub trait DataStore: Send + Sync + 'static {
+pub trait DataStore: std::any::Any + Send + Sync + 'static {
     /// Returns the tus extensions supported by this storage backend.
     ///
     /// Only extensions also implemented by the tus handlers can be served.

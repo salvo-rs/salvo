@@ -90,6 +90,7 @@ use sha2::Sha256;
 const BASE64_DIGEST_LEN: usize = 44;
 const COOKIE_MAC_DOMAIN: &[u8] = b"salvo-session:cookie-v2:";
 const DEFAULT_COOKIE_NAME: &str = "salvo.session.id";
+const HOST_PREFIXED_COOKIE_NAME: &str = "__Host-salvo.session.id";
 const MAX_SIGNATURE_CHECKS: usize = 32;
 const MAX_STORE_LOADS: usize = 4;
 
@@ -451,8 +452,28 @@ where
         self
     }
 
+    /// Configures the session cookie with the RFC 6265bis `__Host-` prefix
+    /// (`"__Host-salvo.session.id"`), `Path=/`, no `Domain` attribute, and
+    /// [`SecureCookiePolicy::Always`] so sibling subdomains and plaintext HTTP
+    /// origins cannot plant or overwrite the session cookie.
+    #[inline]
+    #[must_use]
+    pub fn host_prefixed(mut self) -> Self {
+        self.cookie_name = HOST_PREFIXED_COOKIE_NAME.into();
+        self.cookie_path = "/".into();
+        self.cookie_domain = None;
+        self.secure_cookie_policy = SecureCookiePolicy::Always;
+        self
+    }
+
     /// Build `SessionHandler`
     pub fn build(self) -> Result<SessionHandler<S>, Error> {
+        if self.key.is_none() && std::any::type_name::<S>() == std::any::type_name::<CookieStore>()
+        {
+            return Err(Error::Other(
+                "CookieStore is unauthenticated and cannot be used with without_signing; provide a signing secret or use SignedCookieStore / EncryptedCookieStore".into(),
+            ));
+        }
         if self.cookie_name.starts_with("__Host-")
             && (self.cookie_path != "/" || self.cookie_domain.is_some())
         {
@@ -1351,6 +1372,41 @@ mod tests {
                 .unwrap();
             assert_eq!(handler.secure_cookie_policy, SecureCookiePolicy::Always);
         }
+
+        let host_handler = HandlerBuilder::new(MemoryStore::new(), &[42; 64])
+            .cookie_domain("example.com")
+            .cookie_path("/legacy")
+            .host_prefixed()
+            .build()
+            .unwrap();
+        assert_eq!(host_handler.cookie_name, "__Host-salvo.session.id");
+        assert_eq!(host_handler.cookie_path, "/");
+        assert_eq!(host_handler.cookie_domain, None);
+        assert_eq!(
+            host_handler.secure_cookie_policy,
+            SecureCookiePolicy::Always
+        );
+    }
+
+    #[test]
+    fn without_signing_rejects_unauthenticated_cookie_store() {
+        let err = HandlerBuilder::without_signing(CookieStore::new())
+            .build()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CookieStore is unauthenticated"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            SessionHandler::without_signing(CookieStore::new())
+                .build()
+                .is_err()
+        );
+        assert!(
+            SessionHandler::without_signing(MemoryStore::new())
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]

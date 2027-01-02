@@ -92,6 +92,9 @@ pub enum CorsError {
     /// `Access-Control-Allow-Origin: *`.
     CredentialsWithWildcardOrigin,
     /// `Access-Control-Allow-Credentials: true` cannot be combined with
+    /// `Access-Control-Allow-Origin: null`.
+    CredentialsWithNullOrigin,
+    /// `Access-Control-Allow-Credentials: true` cannot be combined with
     /// `Access-Control-Expose-Headers: *`.
     CredentialsWithWildcardExposeHeaders,
 }
@@ -113,6 +116,9 @@ impl Display for CorsError {
             ),
             Self::CredentialsWithWildcardOrigin => f.write_str(
                 "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Origin: *`",
+            ),
+            Self::CredentialsWithNullOrigin => f.write_str(
+                "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Origin: null`",
             ),
             Self::CredentialsWithWildcardExposeHeaders => f.write_str(
                 "Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Expose-Headers: *`",
@@ -540,6 +546,9 @@ impl Cors {
             if self.allow_origin.is_wildcard() {
                 return Err(CorsError::CredentialsWithWildcardOrigin);
             }
+            if self.allow_origin.has_null_origin() {
+                return Err(CorsError::CredentialsWithNullOrigin);
+            }
             if self.expose_headers.is_wildcard() {
                 return Err(CorsError::CredentialsWithWildcardExposeHeaders);
             }
@@ -739,6 +748,21 @@ fn enforce_credentials_safety(res: &mut Response, is_preflight: bool) {
         .iter()
         .any(|v| v == "true");
     if !credentials {
+        return;
+    }
+
+    if res
+        .headers()
+        .get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .iter()
+        .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null"))
+    {
+        tracing::error!(
+            "CORS misconfiguration: `Access-Control-Allow-Credentials: true` cannot be combined \
+             with `access-control-allow-origin: null`; dropping the credentials header"
+        );
+        res.headers_mut()
+            .remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
         return;
     }
 
@@ -1463,6 +1487,26 @@ mod tests {
             .send(&explicit_null_mirror)
             .await;
         assert_eq!(opted_in.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+
+        // Even when `mirror_request_including_null()` or a dynamic origin callback reflects
+        // `null`, the runtime credentials guard must drop `Access-Control-Allow-Credentials: true`.
+        let null_mirror_with_creds = Service::new(Router::new().get(secret)).hoop(
+            Cors::new()
+                .allow_origin(AllowOrigin::mirror_request_including_null())
+                .allow_credentials(true)
+                .allow_methods([Method::GET])
+                .into_handler(),
+        );
+        let guarded = TestClient::get("http://localhost/")
+            .add_header(ORIGIN, "null", true)
+            .send(&null_mirror_with_creds)
+            .await;
+        assert_eq!(guarded.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+        assert!(
+            !guarded
+                .headers()
+                .contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
     }
 
     #[test]
@@ -1512,6 +1556,21 @@ mod tests {
             expose_err,
             CorsError::CredentialsWithWildcardExposeHeaders
         ));
+
+        for null_cfg in [
+            Cors::new().allow_origin("null").allow_credentials(true),
+            Cors::new()
+                .allow_origin(["https://trusted.example", "NULL"])
+                .allow_credentials(true),
+        ] {
+            let null_err = null_cfg.try_into_handler().unwrap_err();
+            assert!(matches!(null_err, CorsError::CredentialsWithNullOrigin));
+            assert!(
+                null_err
+                    .to_string()
+                    .contains("Access-Control-Allow-Origin: null")
+            );
+        }
 
         let valid = Cors::new()
             .allow_origin(AllowOrigin::try_exact("https://trusted.example").unwrap())

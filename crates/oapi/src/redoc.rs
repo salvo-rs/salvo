@@ -193,6 +193,10 @@ impl Handler for ReDoc {
                 ("{{spec_url}}", &spec_url),
             ],
         );
+        res.headers_mut().insert(
+            salvo_core::http::header::X_CONTENT_TYPE_OPTIONS,
+            salvo_core::http::HeaderValue::from_static("nosniff"),
+        );
         res.render(Text::Html(html));
     }
 }

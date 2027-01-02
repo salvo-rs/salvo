@@ -287,7 +287,22 @@ impl Handler for Http01Handler {
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
+        if !matches!(
+            *req.method(),
+            salvo_core::http::Method::GET | salvo_core::http::Method::HEAD
+        ) {
+            res.headers_mut().insert(
+                salvo_core::http::header::ALLOW,
+                salvo_core::http::HeaderValue::from_static("GET, HEAD"),
+            );
+            res.render(StatusError::method_not_allowed());
+            return;
+        }
         if let Some(token) = req.params().get("token") {
+            if !certon::http_handler::is_valid_challenge_token(token) {
+                res.render(StatusError::not_found().brief("invalid challenge token"));
+                return;
+            }
             // First check our local map.
             let keys = self.keys.read().await;
             if let Some(value) = keys.get(token) {
@@ -418,6 +433,35 @@ mod tests {
             .await;
 
         assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn http01_handler_enforces_method_and_token_syntax_before_lookup() {
+        let keys = Arc::new(RwLock::new(HashMap::from([(
+            "bad.token".to_owned(),
+            "should-never-be-served".to_owned(),
+        )])));
+        let handler = Http01Handler {
+            keys,
+            distributed: Default::default(),
+        };
+        let router = Router::with_path(format!("{WELL_KNOWN_PATH}/{{token}}")).goal(handler);
+        let service = Service::new(router);
+
+        let post_res = TestClient::post("http://127.0.0.1/.well-known/acme-challenge/known")
+            .send(&service)
+            .await;
+        assert_eq!(post_res.status_code, Some(StatusCode::METHOD_NOT_ALLOWED));
+        assert_eq!(post_res.headers()["allow"], "GET, HEAD");
+
+        for invalid in ["bad.token", "bad:token", &"a".repeat(129)] {
+            let res = TestClient::get(format!(
+                "http://127.0.0.1/.well-known/acme-challenge/{invalid}"
+            ))
+            .send(&service)
+            .await;
+            assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+        }
     }
 
     #[tokio::test]

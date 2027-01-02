@@ -89,7 +89,13 @@ pub(crate) fn render_template(mut template: &str, replacements: &[(&str, &str)])
 /// Neutralizes executable/inline pseudo-schemes (`javascript:`, `vbscript:`, `data:`)
 /// in OpenAPI UI script and specification URLs, even when obfuscated with ASCII
 /// whitespace or control characters.
-#[cfg(any(test, feature = "scalar", feature = "rapidoc", feature = "redoc"))]
+#[cfg(any(
+    test,
+    feature = "swagger-ui",
+    feature = "scalar",
+    feature = "rapidoc",
+    feature = "redoc"
+))]
 pub(crate) fn sanitize_ui_url(url: &str) -> &str {
     let trimmed = url.trim_matches(|ch: char| ch.is_ascii_whitespace() || ch.is_ascii_control());
     if let Some(colon_idx) = trimmed.find(':') {

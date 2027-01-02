@@ -196,6 +196,10 @@ impl Handler for Scalar {
                 ("{{sri_attrs}}", &sri),
             ],
         );
+        res.headers_mut().insert(
+            salvo_core::http::header::X_CONTENT_TYPE_OPTIONS,
+            salvo_core::http::HeaderValue::from_static("nosniff"),
+        );
         res.render(Text::Html(html));
     }
 }
