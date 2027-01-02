@@ -9,8 +9,12 @@
 //! separate, fail-closed refresh budget.
 
 use std::fmt::{self, Debug, Formatter};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -21,6 +25,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::rt::TokioExecutor;
 use jsonwebtoken::jwk::{
     AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyOperations, PublicKeyUse,
@@ -46,6 +51,302 @@ mod freshness_tests;
 pub use cache::{CachePolicy, CacheState, JwkSetStore, UpdateAction};
 
 pub(super) type HyperClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type SsrfGuardedHyperClient =
+    Client<HttpsConnector<SsrfSafeHttpConnector>, Full<Bytes>>;
+
+#[derive(Clone, Debug)]
+enum OidcHttpClient {
+    Standard(HyperClient),
+    SsrfProtected(SsrfGuardedHyperClient),
+}
+
+impl OidcHttpClient {
+    async fn get(
+        &self,
+        uri: Uri,
+    ) -> Result<
+        salvo_core::hyper::Response<salvo_core::hyper::body::Incoming>,
+        hyper_util::client::legacy::Error,
+    > {
+        match self {
+            Self::Standard(client) => client.get(uri).await,
+            Self::SsrfProtected(client) => client.get(uri).await,
+        }
+    }
+
+    async fn request(
+        &self,
+        req: HyperRequest<Full<Bytes>>,
+    ) -> Result<
+        salvo_core::hyper::Response<salvo_core::hyper::body::Incoming>,
+        hyper_util::client::legacy::Error,
+    > {
+        match self {
+            Self::Standard(client) => client.request(req).await,
+            Self::SsrfProtected(client) => client.request(req).await,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DisallowedOidcAddressError(String);
+
+impl fmt::Display for DisallowedOidcAddressError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "OIDC target resolved to non-global IP address: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for DisallowedOidcAddressError {}
+
+pub(crate) fn has_disallowed_address_cause(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = current {
+        if cause.is::<DisallowedOidcAddressError>() {
+            return true;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && (inner.is::<DisallowedOidcAddressError>() || has_disallowed_address_cause(inner))
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+pub(crate) fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_globally_routable_ipv4(v4),
+        IpAddr::V6(v6) => is_globally_routable_ipv6(v6),
+    }
+}
+
+/// Returns `true` only for unicast IPv4 destinations marked `Globally Reachable: True`
+/// under the IANA IPv4 Special-Purpose Address Registry (mirroring `Ipv4Addr::is_global`
+/// while also rejecting multicast `224.0.0.0/4`).
+fn is_globally_routable_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    if octets[0] == 0
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+    {
+        return false;
+    }
+    // RFC 6598 Shared Address Space (CGNAT): 100.64.0.0/10
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000 {
+        return false;
+    }
+    // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24, excluding globally reachable
+    // PCP Anycast (192.0.0.9/32, RFC 7723) and TURN Anycast (192.0.0.10/32, RFC 8155).
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 && octets[3] != 9 && octets[3] != 10 {
+        return false;
+    }
+    // RFC 6751 6a44-relay anycast: 192.88.99.2/32 (`Globally Reachable: False`).
+    if octets == [192, 88, 99, 2] {
+        return false;
+    }
+    // RFC 2544 Benchmarking: 198.18.0.0/15
+    if octets[0] == 198 && (octets[1] & 0b1111_1110) == 18 {
+        return false;
+    }
+    // Reserved for future use (Class E): 240.0.0.0/4
+    if (octets[0] & 0b1111_0000) == 240 {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` only for unicast IPv6 destinations marked `Globally Reachable: True`
+/// under the IANA IPv6 Special-Purpose Address Registry (mirroring `Ipv6Addr::is_global`,
+/// plus rejecting multicast `ff00::/8`, deprecated IPv4-compatible `::/96`, deprecated
+/// site-local `fec0::/10`, and `64:ff9b::/96` NAT64 addresses embedding non-global IPv4).
+fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+    {
+        return false;
+    }
+    let segs = ip.segments();
+    // IPv4-mapped (`::ffff:0:0/96`, IANA `Globally Reachable: False`) and deprecated
+    // IPv4-compatible (`::/96`, RFC 4291 §2.5.5.1) addresses.
+    if matches!(segs, [0, 0, 0, 0, 0, 0 | 0xffff, _, _]) {
+        return false;
+    }
+    // RFC 6052 Well-Known NAT64 Prefix (`64:ff9b::/96`) is globally reachable only when
+    // its embedded IPv4 destination (bits 96..127) is itself globally routable.
+    if matches!(segs, [0x0064, 0xff9b, 0, 0, 0, 0, _, _]) {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_globally_routable_ipv4(embedded);
+    }
+    // RFC 8215 Local-Use IPv4/IPv6 Translation Prefix (`64:ff9b:1::/48`).
+    if matches!(segs, [0x0064, 0xff9b, 0x0001, ..]) {
+        return false;
+    }
+    // RFC 6666 Discard-Only (`100::/64`) and RFC 9780 Dummy IPv6 Prefix (`100:0:0:1::/64`).
+    if matches!(segs, [0x0100, 0, 0, 0 | 1, ..]) {
+        return false;
+    }
+    // RFC 2928 IETF Protocol Assignments (`2001::/23`): non-globally reachable (including
+    // Teredo `2001::/32`, Benchmarking `2001:2::/48`, and deprecated ORCHID `2001:10::/28`)
+    // except for explicit IANA `Globally Reachable: True` sub-allocations.
+    if segs[0] == 0x2001 && segs[1] < 0x0200 {
+        let raw = u128::from_be_bytes(ip.octets());
+        let allowed_suballocation =
+            // PCP Anycast (`2001:1::1/128`, RFC 7723), TURN Anycast (`2001:1::2/128`, RFC 8155),
+            // and DNS-SD SRP Anycast (`2001:1::3/128`, RFC 9665).
+            matches!(
+                raw,
+                0x2001_0001_0000_0000_0000_0000_0000_0001
+                    ..=0x2001_0001_0000_0000_0000_0000_0000_0003
+            )
+            // AMT (`2001:3::/32`, RFC 7450)
+            || segs[1] == 0x0003
+            // AS112-v6 (`2001:4:112::/48`, RFC 7535)
+            || (segs[1] == 0x0004 && segs[2] == 0x0112)
+            // ORCHIDv2 (`2001:20::/28`, RFC 7343) and DETs (`2001:30::/28`, RFC 9374)
+            || matches!(segs[1], 0x0020..=0x003f);
+        return allowed_suballocation;
+    }
+    // Documentation prefixes: RFC 3849 (`2001:db8::/32`) and RFC 9637 (`3fff::/20`).
+    if matches!(segs, [0x2001, 0x0db8, ..] | [0x3fff, 0..=0x0fff, ..]) {
+        return false;
+    }
+    // RFC 3056 6to4 (`2002::/16`, IANA `Globally Reachable: N/A`).
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // RFC 9602 Segment Routing (SRv6) SIDs (`5f00::/16`).
+    if segs[0] == 0x5f00 {
+        return false;
+    }
+    // RFC 3879 deprecated Site-Local Unicast (`fec0::/10`).
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Debug, Default)]
+struct SsrfSafeResolver;
+
+impl tower::Service<Name> for SsrfSafeResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("OIDC host {host} resolved to zero addresses"),
+                ));
+            }
+            for addr in &addrs {
+                if !is_globally_routable_ip(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        DisallowedOidcAddressError(format!("{host} -> {}", addr.ip())),
+                    ));
+                }
+            }
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SsrfSafeHttpConnector {
+    inner: HttpConnector<SsrfSafeResolver>,
+}
+
+impl SsrfSafeHttpConnector {
+    fn new() -> Self {
+        let mut inner = HttpConnector::new_with_resolver(SsrfSafeResolver);
+        inner.enforce_http(false);
+        Self { inner }
+    }
+}
+
+impl tower::Service<Uri> for SsrfSafeHttpConnector {
+    type Response = <HttpConnector<SsrfSafeResolver> as tower::Service<Uri>>::Response;
+    type Error = std::io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner
+            .poll_ready(cx)
+            .map_err(std::io::Error::other)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        if let Some(host) = dst.host() {
+            let bare = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            if bare.contains('%') {
+                let rejected = host.to_owned();
+                return Box::pin(async move {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        DisallowedOidcAddressError(rejected),
+                    ))
+                });
+            }
+            if let Ok(ip) = bare.parse::<IpAddr>()
+                && !is_globally_routable_ip(ip)
+            {
+                let rejected = ip.to_string();
+                return Box::pin(async move {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        DisallowedOidcAddressError(rejected),
+                    ))
+                });
+            }
+        }
+        let fut = self.inner.call(dst);
+        Box::pin(async move {
+            fut.await.map_err(|err| {
+                if has_disallowed_address_cause(&err) {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        DisallowedOidcAddressError(err.to_string()),
+                    )
+                } else {
+                    std::io::Error::other(err)
+                }
+            })
+        })
+    }
+}
 
 const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const OIDC_CONFIG_MAX_BYTES: usize = 64 * 1024;
@@ -66,6 +367,17 @@ fn default_http_client() -> Result<HyperClient, JwtAuthError> {
         // CDN) prefer or require h2 via ALPN, and http1-only would fail the handshake.
         .enable_http2()
         .build();
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
+fn ssrf_protected_http_client() -> Result<SsrfGuardedHyperClient, JwtAuthError> {
+    let https = HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(default_rustls_crypto_provider())
+        .map_err(|error| JwtAuthError::NativeRootCerts(error.to_string()))?
+        .https_only()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(SsrfSafeHttpConnector::new());
     Ok(Client::builder(TokioExecutor::new()).build(https))
 }
 
@@ -100,7 +412,8 @@ fn resolve_or_else<T, E>(
 #[derive(Clone)]
 pub struct OidcDecoder {
     issuer: String,
-    http_client: HyperClient,
+    http_client: OidcHttpClient,
+    reject_non_global_ips: bool,
     jwks_uri: Arc<RwLock<Option<(Uri, Instant)>>>,
     cache: Arc<RwLock<JwkSetStore>>,
     cache_state: Arc<CacheState>,
@@ -113,6 +426,7 @@ impl Debug for OidcDecoder {
         f.debug_struct("OidcDecoder")
             .field("issuer", &self.issuer)
             .field("http_client", &self.http_client)
+            .field("reject_non_global_ips", &self.reject_non_global_ips)
             .field("cache_state", &self.cache_state)
             .finish()
     }
@@ -156,6 +470,12 @@ where
     /// Whether to accept symmetric (`kty: "oct"` / HS*) keys served by
     /// the JWKS endpoint. Disabled by default.
     pub allow_symmetric_jwks: bool,
+    /// Whether to enforce `https://` and reject non-global IP targets (loopback,
+    /// RFC 1918 private, RFC 4193 ULA, link-local / cloud metadata `169.254.0.0/16`
+    /// and `fe80::/10`, CGNAT, NAT64-embedded private IPs, and DNS rebinding to
+    /// non-global addresses). Disabled by default so internal enterprise IdPs remain
+    /// reachable unless opted in for untrusted/multi-tenant issuer configurations.
+    pub reject_non_global_ips: bool,
 }
 impl<T: AsRef<str>> Debug for DecoderBuilder<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -164,6 +484,7 @@ impl<T: AsRef<str>> Debug for DecoderBuilder<T> {
             .field("validation", &self.validation)
             .field("audiences", &self.audiences)
             .field("allow_symmetric_jwks", &self.allow_symmetric_jwks)
+            .field("reject_non_global_ips", &self.reject_non_global_ips)
             .finish()
     }
 }
@@ -180,6 +501,7 @@ where
             validation: None,
             audiences: None,
             allow_symmetric_jwks: false,
+            reject_non_global_ips: false,
         }
     }
     /// Set the http client for the decoder.
@@ -233,6 +555,21 @@ where
         self
     }
 
+    /// Enforce `https://` and reject non-global IP targets (including loopback,
+    /// RFC 1918 private networks, RFC 4193 unique-local IPv6, link-local / cloud
+    /// metadata `169.254.0.0/16` & `fe80::/10`, CGNAT `100.64.0.0/10`, NAT64-embedded
+    /// non-global IPv4, and DNS responses resolving to any non-global address) on
+    /// both OIDC discovery and JWKS fetches.
+    ///
+    /// Enable this in multi-tenant deployments where `issuer` URLs can be supplied
+    /// or influenced by untrusted tenants. Cannot be combined with a custom
+    /// [`Self::http_client`].
+    #[must_use]
+    pub fn reject_non_global_ips(mut self, reject: bool) -> Self {
+        self.reject_non_global_ips = reject;
+        self
+    }
+
     /// Build a `OidcDecoder`.
     pub async fn build(self) -> Result<OidcDecoder, JwtAuthError> {
         let Self {
@@ -241,9 +578,17 @@ where
             validation,
             audiences,
             allow_symmetric_jwks,
+            reject_non_global_ips,
         } = self;
+        if reject_non_global_ips && http_client.is_some() {
+            return Err(JwtAuthError::IncompatibleOidcClientConfig);
+        }
         let raw_issuer = issuer.as_ref();
-        let _ = parse_validated_oidc_uri(raw_issuer, false)?;
+        let _ = parse_validated_oidc_uri_with_policy(
+            raw_issuer,
+            reject_non_global_ips,
+            reject_non_global_ips,
+        )?;
 
         // Create an empty JWKS to initialize our Cache
         let jwks = JwkSet { keys: Vec::new() };
@@ -259,10 +604,15 @@ where
                 .with_allow_symmetric_jwks(allow_symmetric_jwks),
         ));
         let cache_state = Arc::new(CacheState::new());
-        let http_client = resolve_or_else(http_client, default_http_client)?;
+        let http_client = if reject_non_global_ips {
+            OidcHttpClient::SsrfProtected(ssrf_protected_http_client()?)
+        } else {
+            OidcHttpClient::Standard(resolve_or_else(http_client, default_http_client)?)
+        };
         let decoder = OidcDecoder {
             issuer,
             http_client,
+            reject_non_global_ips,
             jwks_uri: Arc::new(RwLock::new(None)),
             cache,
             cache_state,
@@ -310,7 +660,11 @@ impl OidcDecoder {
         )
     }
     async fn get_config(&self) -> Result<OidcConfig, JwtAuthError> {
-        let config_uri = parse_validated_oidc_uri(&self.config_url(), false)?;
+        let config_uri = parse_validated_oidc_uri_with_policy(
+            &self.config_url(),
+            self.reject_non_global_ips,
+            self.reject_non_global_ips,
+        )?;
         let res = timeout(OIDC_HTTP_TIMEOUT, self.http_client.get(config_uri))
             .await
             .map_err(|_| JwtAuthError::OidcHttpTimeout)??;
@@ -328,7 +682,11 @@ impl OidcDecoder {
     }
     async fn discover_jwks_uri(&self) -> Result<Uri, JwtAuthError> {
         let config = self.get_config().await?;
-        let uri = validate_discovered_jwks_uri(&self.issuer, &config.jwks_uri)?;
+        let uri = validate_discovered_jwks_uri_with_policy(
+            &self.issuer,
+            &config.jwks_uri,
+            self.reject_non_global_ips,
+        )?;
         *self.jwks_uri.write().await = Some((uri.clone(), Instant::now()));
         Ok(uri)
     }
@@ -731,7 +1089,11 @@ struct OidcConfig {
     jwks_uri: String,
 }
 
-fn parse_validated_oidc_uri(raw: &str, require_https: bool) -> Result<Uri, JwtAuthError> {
+fn parse_validated_oidc_uri_with_policy(
+    raw: &str,
+    require_https: bool,
+    reject_non_global_ips: bool,
+) -> Result<Uri, JwtAuthError> {
     let uri = raw.parse::<Uri>()?;
     let Some(scheme) = uri.scheme() else {
         return Err(JwtAuthError::DiscoverError);
@@ -748,13 +1110,45 @@ fn parse_validated_oidc_uri(raw: &str, require_https: bool) -> Result<Uri, JwtAu
     if authority.as_str().contains('@') {
         return Err(JwtAuthError::DiscoverError);
     }
+    if reject_non_global_ips && let Some(host) = uri.host() {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if bare.contains('%') {
+            return Err(JwtAuthError::DisallowedOidcAddress(host.to_owned()));
+        }
+        if let Ok(ip) = bare.parse::<IpAddr>()
+            && !is_globally_routable_ip(ip)
+        {
+            return Err(JwtAuthError::DisallowedOidcAddress(ip.to_string()));
+        }
+        let ascii_host = bare.trim_end_matches('.');
+        if ascii_host.eq_ignore_ascii_case("localhost")
+            || ascii_host
+                .to_ascii_lowercase()
+                .ends_with(".localhost")
+        {
+            return Err(JwtAuthError::DisallowedOidcAddress(host.to_owned()));
+        }
+    }
     Ok(uri)
 }
 
+#[cfg(test)]
 fn validate_discovered_jwks_uri(issuer: &str, jwks_uri: &str) -> Result<Uri, JwtAuthError> {
-    let issuer_uri = parse_validated_oidc_uri(issuer, false)?;
-    let require_https = issuer_uri.scheme() == Some(&Scheme::HTTPS);
-    parse_validated_oidc_uri(jwks_uri, require_https)
+    validate_discovered_jwks_uri_with_policy(issuer, jwks_uri, false)
+}
+
+fn validate_discovered_jwks_uri_with_policy(
+    issuer: &str,
+    jwks_uri: &str,
+    reject_non_global_ips: bool,
+) -> Result<Uri, JwtAuthError> {
+    let issuer_uri =
+        parse_validated_oidc_uri_with_policy(issuer, reject_non_global_ips, reject_non_global_ips)?;
+    let require_https = reject_non_global_ips || issuer_uri.scheme() == Some(&Scheme::HTTPS);
+    parse_validated_oidc_uri_with_policy(jwks_uri, require_https, reject_non_global_ips)
 }
 
 async fn collect_limited_body(
@@ -1899,5 +2293,182 @@ mod tests {
             );
             assert_eq!(jwks_fetches.load(Ordering::SeqCst), 0, "case={bad_jwks}");
         }
+    }
+
+    #[tokio::test]
+    async fn reject_non_global_ips_blocks_private_loopback_metadata_nat64_and_dns_loopback() {
+        use tower::Service as _;
+
+        let _ = crate::install_crypto_provider();
+
+        for global in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.175.48.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::5db8:d822",
+            "100:0:0:2::1",
+            "2001:1::1",
+            "2001:1::2",
+            "2001:1::3",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::1",
+            "2001:30::1",
+            "2620:4f:8000::1",
+            "3fff:1000::1",
+            "5eff:ffff::1",
+            "6000::1",
+        ] {
+            let ip: IpAddr = global.parse().unwrap();
+            assert!(is_globally_routable_ip(ip), "expected global: {global}");
+        }
+
+        for disallowed in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.0",
+            "192.0.0.1",
+            "192.0.0.8",
+            "192.0.0.170",
+            "192.0.0.171",
+            "192.0.2.1",
+            "192.88.99.2",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::93.184.216.34",
+            "::ffff:0.0.0.0",
+            "::ffff:93.184.216.34",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1:0:a:808:800:0",
+            "64:ff9b:1::5db8:d822",
+            "100::",
+            "100::1",
+            "100:0:0:1::",
+            "100:0:0:1::1",
+            "100:0:0:1:ffff:ffff:ffff:ffff",
+            "2001::1",
+            "2001:1::4",
+            "2001:2::1",
+            "2001:4:113::1",
+            "2001:10::1",
+            "2001:40::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002::1",
+            "2002:5db8:d822::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "3fff::",
+            "3fff::1",
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f00::",
+            "5f00::1",
+            "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fc00::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = disallowed.parse().unwrap();
+            assert!(
+                !is_globally_routable_ip(ip),
+                "expected non-global: {disallowed}"
+            );
+        }
+
+        // Combining `reject_non_global_ips(true)` with a custom `http_client` fails closed.
+        let incompatible = OidcDecoder::builder("https://issuer.example")
+            .audience("test-client")
+            .reject_non_global_ips(true)
+            .http_client(test_http_client())
+            .build()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            incompatible,
+            JwtAuthError::IncompatibleOidcClientConfig
+        ));
+        assert!(!incompatible.is_transient_upstream_error());
+
+        // Plain HTTP and literal private/loopback/localhost issuers are rejected before connecting.
+        let http_err = OidcDecoder::builder("http://issuer.example")
+            .audience("test-client")
+            .reject_non_global_ips(true)
+            .build()
+            .await
+            .unwrap_err();
+        assert!(matches!(http_err, JwtAuthError::DiscoverError));
+
+        for bad_issuer in [
+            "https://127.0.0.1:8443",
+            "https://169.254.169.254",
+            "https://[::1]:8443",
+            "https://[fd00:ec2::254]",
+            "https://localhost:8443",
+            "https://idp.localhost",
+        ] {
+            let err = OidcDecoder::builder(bad_issuer)
+                .audience("test-client")
+                .reject_non_global_ips(true)
+                .build()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, JwtAuthError::DisallowedOidcAddress(_)),
+                "issuer={bad_issuer} err={err:?}"
+            );
+            assert!(!err.is_transient_upstream_error());
+        }
+
+        // `SsrfSafeHttpConnector` blocks both literal IP targets and DNS names resolving to
+        // loopback before opening any TCP connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut connector = SsrfSafeHttpConnector::new();
+        for target in [
+            format!("https://127.0.0.1:{}/jwks", addr.port()),
+            format!("https://localhost:{}/jwks", addr.port()),
+        ] {
+            let uri: Uri = target.parse().unwrap();
+            let err = connector.call(uri).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(has_disallowed_address_cause(&err));
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

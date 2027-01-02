@@ -185,6 +185,68 @@ impl ConstDecoder {
         DecodingKey::from_ed_components(x)
             .map(|key| Self::with_validation(key, default_validation(Algorithm::EdDSA)))
     }
+
+    /// Require tokens decoded by this [`ConstDecoder`] to carry an `aud` claim matching
+    /// `audience`.
+    #[must_use]
+    pub fn require_audience(mut self, audience: impl AsRef<str>) -> Self {
+        self.validation.set_audience(&[audience.as_ref()]);
+        self.validation.validate_aud = true;
+        self.validation
+            .required_spec_claims
+            .insert("aud".to_owned());
+        self
+    }
+
+    /// Require tokens decoded by this [`ConstDecoder`] to carry an `aud` claim matching
+    /// at least one entry in `audiences`.
+    #[must_use]
+    pub fn require_audiences<I, S>(mut self, audiences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let values: Vec<String> = audiences
+            .into_iter()
+            .map(|item| item.as_ref().to_owned())
+            .collect();
+        self.validation.set_audience(&values);
+        self.validation.validate_aud = true;
+        self.validation
+            .required_spec_claims
+            .insert("aud".to_owned());
+        self
+    }
+
+    /// Require tokens decoded by this [`ConstDecoder`] to carry an `iss` claim matching
+    /// `issuer`.
+    #[must_use]
+    pub fn require_issuer(mut self, issuer: impl AsRef<str>) -> Self {
+        self.validation.set_issuer(&[issuer.as_ref()]);
+        self.validation
+            .required_spec_claims
+            .insert("iss".to_owned());
+        self
+    }
+
+    /// Require tokens decoded by this [`ConstDecoder`] to carry an `iss` claim matching
+    /// at least one entry in `issuers`.
+    #[must_use]
+    pub fn require_issuers<I, S>(mut self, issuers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let values: Vec<String> = issuers
+            .into_iter()
+            .map(|item| item.as_ref().to_owned())
+            .collect();
+        self.validation.set_issuer(&values);
+        self.validation
+            .required_spec_claims
+            .insert("iss".to_owned());
+        self
+    }
 }
 
 impl JwtAuthDecoder for ConstDecoder {
@@ -233,5 +295,78 @@ mod tests {
 
         let decoder = ConstDecoder::from_base64_secret("c2VjcmV0").unwrap();
         assert_eq!(decoder.validation.algorithms, [Algorithm::HS256]);
+    }
+
+    #[tokio::test]
+    async fn require_audience_and_issuer_enforce_expected_claims() {
+        let _ = crate::install_crypto_provider();
+        #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+        struct Claims {
+            sub: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            aud: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            iss: Option<String>,
+            exp: u64,
+        }
+
+        let key = jsonwebtoken::EncodingKey::from_secret(b"top-secret-key").unwrap();
+        let mut custom_validation = default_validation(Algorithm::HS256);
+        custom_validation.set_required_spec_claims(&["exp", "sub"]);
+        let decoder = ConstDecoder::with_validation(
+            DecodingKey::from_secret(b"top-secret-key").unwrap(),
+            custom_validation,
+        )
+        .require_audience("api.example.com")
+        .require_issuer("https://auth.example.com");
+        assert!(decoder.validation.required_spec_claims.contains("sub"));
+        assert!(decoder.validation.required_spec_claims.contains("aud"));
+        assert!(decoder.validation.required_spec_claims.contains("iss"));
+        let mut depot = Depot::new();
+
+        let valid = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &Claims {
+                sub: "u1".into(),
+                aud: Some("api.example.com".into()),
+                iss: Some("https://auth.example.com".into()),
+                exp: 4_102_444_800,
+            },
+            &key,
+        )
+        .unwrap();
+        assert!(decoder.decode::<Claims>(&valid, &mut depot).await.is_ok());
+
+        for bad in [
+            // Omitted `aud` claim must be rejected when `require_audience` is configured,
+            // even after chaining `require_issuer`.
+            Claims {
+                sub: "u1".into(),
+                aud: None,
+                iss: Some("https://auth.example.com".into()),
+                exp: 4_102_444_800,
+            },
+            Claims {
+                sub: "u1".into(),
+                aud: Some("other.example.com".into()),
+                iss: Some("https://auth.example.com".into()),
+                exp: 4_102_444_800,
+            },
+            Claims {
+                sub: "u1".into(),
+                aud: Some("api.example.com".into()),
+                iss: Some("https://evil.example.com".into()),
+                exp: 4_102_444_800,
+            },
+            Claims {
+                sub: "u1".into(),
+                aud: Some("api.example.com".into()),
+                iss: None,
+                exp: 4_102_444_800,
+            },
+        ] {
+            let token = jsonwebtoken::encode(&jsonwebtoken::Header::default(), &bad, &key).unwrap();
+            assert!(decoder.decode::<Claims>(&token, &mut depot).await.is_err());
+        }
     }
 }
