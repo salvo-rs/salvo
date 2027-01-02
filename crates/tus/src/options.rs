@@ -128,31 +128,27 @@ pub struct TusOptions {
     ///
     /// When `relative_location` is `false` and `canonical_origin` is `None`, the
     /// absolute `Location` is built from the request's `Host` (and, if
-    /// [`respect_forwarded_headers`](Self::respect_forwarded_headers) is set,
+    /// [`trusted_proxy_hops`](Self::trusted_proxy_hops) is set to a positive hop count,
     /// `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Proto`, and
-    /// `X-Forwarded-Ssl`) headers, all of which are client-controlled. An
-    /// attacker can then poison the returned upload URL via `Host` header
-    /// injection. In production prefer a relative `Location`, or use
+    /// `X-Forwarded-Ssl`) headers, all of which are client-controlled unless overwritten
+    /// or appended by trusted proxies. In production prefer a relative `Location`, or use
     /// [`Tus::absolute_location`](crate::Tus::absolute_location) to switch to
     /// absolute URLs and set a fixed, trusted origin in one step so the host is
     /// never taken from request headers.
     pub canonical_origin: Option<String>,
 
-    /// Allows trusted forwarded headers to override the host and protocol used for `Location`.
+    /// Number of trusted reverse-proxy hops consulted from the right of `Forwarded`,
+    /// `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Ssl` when generating
+    /// upload `Location` URLs (`None` or `Some(0)` disables forwarded-header overrides).
     ///
     /// # Security
     ///
-    /// Only enable this behind a proxy that overwrites every host/proto
-    /// forwarding header it honours — `Forwarded`, `X-Forwarded-Host`,
-    /// `X-Forwarded-Proto`, and `X-Forwarded-Ssl`. If clients can reach the
-    /// server directly, these headers are spoofable and can poison the
-    /// `Location` header; set [`canonical_origin`](Self::canonical_origin) to
-    /// avoid relying on request headers at all.
-    pub respect_forwarded_headers: bool,
-
-    /// When `true`, `respect_forwarded_headers` fails closed (ignoring `Forwarded` and
-    /// `X-Forwarded-*`) unless an explicit `trusted_proxy_hops` count is supplied.
-    pub require_trusted_proxy_hops: bool,
+    /// Configure via [`Tus::respect_forwarded_headers_with_hops`](crate::Tus::respect_forwarded_headers_with_hops)
+    /// only behind `N` trusted proxies that append or overwrite forwarding headers.
+    /// Chains shorter than the configured hop count fail closed to the direct request
+    /// authority and scheme; prefer [`canonical_origin`](Self::canonical_origin) to avoid
+    /// relying on request headers altogether.
+    pub trusted_proxy_hops: Option<usize>,
 
     /// Additional headers sent in `Access-Control-Allow-Headers`.
     pub allowed_headers: Vec<String>,
@@ -214,7 +210,7 @@ impl fmt::Debug for TusOptions {
             .field("max_size", &self.max_size)
             .field("relative_location", &self.relative_location)
             .field("canonical_origin", &self.canonical_origin)
-            .field("respect_forwarded_headers", &self.respect_forwarded_headers)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("allowed_headers", &self.allowed_headers)
             .field("exposed_headers", &self.exposed_headers)
             .field("allowed_credentials", &self.allowed_credentials)
@@ -356,11 +352,11 @@ impl TusOptions {
         req: &mut Request,
         upload_id: &str,
     ) -> Result<String, TusError> {
-        self.generate_upload_url_with_trusted_hops(req, upload_id, None)
+        self.generate_upload_url_with_trusted_hops(req, upload_id, self.trusted_proxy_hops)
     }
 
     /// Generates the upload URL returned in the `Location` header, selecting forwarded
-    /// header entries according to `trusted_proxy_hops` when provided.
+    /// header entries according to `trusted_proxy_hops` when a positive hop count is provided.
     pub fn generate_upload_url_with_trusted_hops(
         &self,
         req: &mut Request,
@@ -374,26 +370,8 @@ impl TusOptions {
             normalized_path.as_str()
         };
 
-        let effective_respect_forwarded = self.respect_forwarded_headers
-            && (!self.require_trusted_proxy_hops || trusted_proxy_hops.is_some());
-
-        if self.respect_forwarded_headers
-            && trusted_proxy_hops.is_none()
-            && ((!self.relative_location && self.canonical_origin.is_none())
-                || self.generate_url_function.is_some())
-        {
-            tracing::warn!(
-                require_trusted_proxy_hops = self.require_trusted_proxy_hops,
-                "Tus is configured with `respect_forwarded_headers(true)` without \
-                 `trusted_proxy_hops(N)` or `canonical_origin(...)`; leftmost Forwarded / \
-                 X-Forwarded-* entries can be spoofed by clients. Configure \
-                 `Tus::respect_forwarded_headers_with_hops(N)` or `Tus::absolute_location(\"https://your.host\")`."
-            );
-        }
-
         let HostProto { proto, host } = Self::extract_host_and_proto(
             req.headers(),
-            effective_respect_forwarded,
             trusted_proxy_hops,
             HostProto {
                 proto: req.scheme().as_str(),
@@ -451,19 +429,18 @@ impl TusOptions {
 
     fn extract_host_and_proto<'a>(
         headers: &'a HeaderMap,
-        respect_forwarded_headers: bool,
         trusted_proxy_hops: Option<usize>,
         defaults: HostProto<'a>,
     ) -> HostProto<'a> {
         let direct_host = defaults.host;
-        if !respect_forwarded_headers || trusted_proxy_hops == Some(0) {
+        let Some(hops) = trusted_proxy_hops.filter(|&hops| hops > 0) else {
             return HostProto {
                 host: direct_host,
                 proto: defaults.proto,
             };
-        }
-        let select_header = |name: &str| select_forwarded_item(headers, name, trusted_proxy_hops);
-        let forwarded_entry = select_forwarded_item(headers, "forwarded", trusted_proxy_hops);
+        };
+        let select_header = |name: &str| select_forwarded_item(headers, name, hops);
+        let forwarded_entry = select_forwarded_item(headers, "forwarded", hops);
         let host = forwarded_entry
             .and_then(|entry| parse_forwarded_entry_param(entry, "host"))
             .or_else(|| select_header("x-forwarded-host"))
@@ -492,8 +469,7 @@ impl Default for TusOptions {
             max_size: Some(MaxSize::Fixed(2 * 1024 * 1024 * 1024)), // Default max size 2GiB
             relative_location: true,
             canonical_origin: None,
-            respect_forwarded_headers: false,
-            require_trusted_proxy_hops: false,
+            trusted_proxy_hops: None,
             allowed_headers: vec![],
             exposed_headers: vec![],
             allowed_credentials: false,
@@ -574,34 +550,19 @@ fn split_outside_quotes(input: &str, delimiter: char) -> Vec<&str> {
     parts
 }
 
-fn select_forwarded_item<'a>(
-    headers: &'a HeaderMap,
-    name: &str,
-    trusted_proxy_hops: Option<usize>,
-) -> Option<&'a str> {
-    match trusted_proxy_hops {
-        None => headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                split_outside_quotes(v, ',')
-                    .into_iter()
-                    .map(str::trim)
-                    .find(|item| !item.is_empty())
-            }),
-        Some(0) => None,
-        Some(hops) => {
-            let items: Vec<&'a str> = headers
-                .get_all(name)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| split_outside_quotes(v, ','))
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect();
-            items.len().checked_sub(hops).map(|idx| items[idx])
-        }
+fn select_forwarded_item<'a>(headers: &'a HeaderMap, name: &str, hops: usize) -> Option<&'a str> {
+    if hops == 0 {
+        return None;
     }
+    let items: Vec<&'a str> = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| split_outside_quotes(v, ','))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    items.len().checked_sub(hops).map(|idx| items[idx])
 }
 
 fn parse_forwarded_entry_param<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
@@ -778,7 +739,7 @@ mod tests {
         assert_eq!(options.path, "/tus-files");
         assert!(options.relative_location);
         assert!(options.canonical_origin.is_none());
-        assert!(!options.respect_forwarded_headers);
+        assert!(options.trusted_proxy_hops.is_none());
         assert!(options.allowed_headers.is_empty());
         assert!(options.exposed_headers.is_empty());
         assert!(!options.allowed_credentials);
@@ -895,7 +856,6 @@ mod tests {
         let headers = HeaderMap::new();
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            false,
             None,
             HostProto {
                 proto: "http",
@@ -916,7 +876,6 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            false,
             None,
             HostProto {
                 proto: "http",
@@ -937,8 +896,7 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(1),
             HostProto {
                 proto: "http",
                 host: headers
@@ -959,8 +917,7 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(1),
             HostProto {
                 proto: "http",
                 host: headers
@@ -981,8 +938,7 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(1),
             HostProto {
                 proto: "http",
                 host: headers
@@ -1004,8 +960,7 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(3),
             HostProto {
                 proto: "http",
                 host: headers
@@ -1015,6 +970,16 @@ mod tests {
             },
         );
         assert_eq!(result.host, "first.com");
+
+        let rightmost = TusOptions::extract_host_and_proto(
+            &headers,
+            Some(1),
+            HostProto {
+                proto: "http",
+                host: "localhost",
+            },
+        );
+        assert_eq!(rightmost.host, "third.com");
     }
 
     #[test]
@@ -1024,8 +989,7 @@ mod tests {
 
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(2),
             HostProto {
                 proto: "http",
                 host: headers
@@ -1038,28 +1002,28 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_host_and_proto_respect_forwarded_false() {
+    fn test_extract_host_and_proto_without_trusted_hops_ignores_forwarded_headers() {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, "real.com".parse().unwrap());
         headers.insert("x-forwarded-host", "fake.com".parse().unwrap());
         headers.insert("x-forwarded-proto", "https".parse().unwrap());
         headers.insert("x-forwarded-ssl", "on".parse().unwrap());
 
-        // When respect_forwarded_headers is false, should use Host and ignore forwarded hints.
-        let result = TusOptions::extract_host_and_proto(
-            &headers,
-            false,
-            None,
-            HostProto {
-                proto: "http",
-                host: headers
-                    .get(header::HOST)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("localhost"),
-            },
-        );
-        assert_eq!(result.host, "real.com");
-        assert_eq!(result.proto, "http");
+        for hops in [None, Some(0)] {
+            let result = TusOptions::extract_host_and_proto(
+                &headers,
+                hops,
+                HostProto {
+                    proto: "http",
+                    host: headers
+                        .get(header::HOST)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("localhost"),
+                },
+            );
+            assert_eq!(result.host, "real.com");
+            assert_eq!(result.proto, "http");
+        }
     }
 
     #[test]
@@ -1072,8 +1036,7 @@ mod tests {
         // Forwarded header should take priority over X-Forwarded-Host
         let result = TusOptions::extract_host_and_proto(
             &headers,
-            true,
-            None,
+            Some(1),
             HostProto {
                 proto: "http",
                 host: headers
@@ -1095,7 +1058,6 @@ mod tests {
         // Fewer entries than `trusted_proxy_hops` must not clamp to index 0.
         let short = TusOptions::extract_host_and_proto(
             &headers,
-            true,
             Some(2),
             HostProto {
                 proto: "http",
@@ -1217,7 +1179,6 @@ mod tests {
         headers.insert("forwarded", forwarded.parse().unwrap());
         let selected = TusOptions::extract_host_and_proto(
             &headers,
-            true,
             Some(2),
             HostProto {
                 proto: "http",
@@ -1232,7 +1193,7 @@ mod tests {
     fn test_generate_upload_url_rejects_invalid_proto_and_host() {
         let options = TusOptions {
             relative_location: false,
-            respect_forwarded_headers: true,
+            trusted_proxy_hops: Some(1),
             ..TusOptions::default()
         };
 
@@ -1289,32 +1250,9 @@ mod tests {
     }
 
     #[test]
-    #[tracing_test::traced_test]
-    fn test_generate_upload_url_warns_when_forwarded_headers_lack_trusted_proxy_hops() {
-        let options = TusOptions {
+    fn unset_or_zero_trusted_proxy_hops_ignores_spoofed_forwarded_headers() {
+        let default_options = TusOptions {
             relative_location: false,
-            respect_forwarded_headers: true,
-            ..TusOptions::default()
-        };
-        let mut req = Request::default();
-        req.headers_mut()
-            .insert("x-forwarded-host", "uploads.example".parse().unwrap());
-        req.headers_mut()
-            .insert("x-forwarded-proto", "https".parse().unwrap());
-
-        let url = options
-            .generate_upload_url_with_trusted_hops(&mut req, "id1", None)
-            .unwrap();
-        assert_eq!(url, "https://uploads.example/tus-files/id1");
-        assert!(logs_contain("trusted_proxy_hops"));
-    }
-
-    #[test]
-    fn require_trusted_proxy_hops_ignores_spoofed_forwarded_headers_when_hops_unset() {
-        let strict_options = TusOptions {
-            relative_location: false,
-            respect_forwarded_headers: true,
-            require_trusted_proxy_hops: true,
             ..TusOptions::default()
         };
         let mut req = Request::default();
@@ -1327,26 +1265,32 @@ mod tests {
         req.headers_mut()
             .insert("x-forwarded-proto", "https, https".parse().unwrap());
 
-        // Without `trusted_proxy_hops`, `require_trusted_proxy_hops: true` fails closed to direct
-        // Host.
+        // Without `trusted_proxy_hops` (`None` or `Some(0)`), forwarded headers fail closed to
+        // direct Host.
         assert_eq!(
-            strict_options
-                .generate_upload_url_with_trusted_hops(&mut req, "id1", None)
+            default_options
+                .generate_upload_url(&mut req, "id1")
+                .unwrap(),
+            "http://origin.example/tus-files/id1"
+        );
+        assert_eq!(
+            default_options
+                .generate_upload_url_with_trusted_hops(&mut req, "id1", Some(0))
                 .unwrap(),
             "http://origin.example/tus-files/id1"
         );
         // With `trusted_proxy_hops = Some(1)`, selects the rightmost proxy hop (`proxy.example`).
         assert_eq!(
-            strict_options
+            default_options
                 .generate_upload_url_with_trusted_hops(&mut req, "id1", Some(1))
                 .unwrap(),
             "https://proxy.example/tus-files/id1"
         );
 
         let tus = crate::Tus::new().respect_forwarded_headers_with_hops(1);
-        assert!(tus.options.respect_forwarded_headers);
-        assert!(tus.options.require_trusted_proxy_hops);
-        assert_eq!(tus.trusted_proxy_hops, Some(1));
+        assert_eq!(tus.options().trusted_proxy_hops, Some(1));
+        let disabled = crate::Tus::new().respect_forwarded_headers_with_hops(0);
+        assert_eq!(disabled.options().trusted_proxy_hops, None);
 
         let store = crate::stores::DiskStore::with_limits(
             "./tmp-tus-test",

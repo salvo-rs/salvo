@@ -219,9 +219,7 @@ async fn create(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         }
     }
 
-    let Ok(url) =
-        opts.generate_upload_url_with_trusted_hops(req, &upload_id, state.trusted_proxy_hops)
-    else {
+    let Ok(url) = opts.generate_upload_url(req, &upload_id) else {
         res.status_code = Some(TusError::GenerateUploadURLError.status());
         return;
     };
