@@ -96,7 +96,8 @@ async fn embedded_separators_are_rejected_before_proxy_forwarding() {
 #[tokio::test]
 async fn dot_segments_use_the_protected_proxy_route() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let service = protected_service(calls.clone());
+    let strict_service = protected_service(calls.clone());
+    let permissive_service = protected_service(calls.clone()).reject_dot_segments(false);
     for path in [
         "/./report_note/secret.txt",
         "/%2e/report_note/secret.txt",
@@ -106,8 +107,20 @@ async fn dot_segments_use_the_protected_proxy_route() {
         "/public/%2E%2E/report_note/secret.txt",
         "/CON/../report_note/secret.txt",
     ] {
+        // Default `Service::new` rejects dot-segments at ingress before routing.
         calls.store(0, Ordering::SeqCst);
-        let response = service.handle(request(path)).await;
+        let strict_res = strict_service.handle(request(path)).await;
+        assert_eq!(
+            strict_res.status_code,
+            Some(StatusCode::BAD_REQUEST),
+            "strict {path}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "strict {path}");
+
+        // Even when dot-segment folding is opted into, normalized routes still hit the protected
+        // proxy guard rather than bypassing it.
+        calls.store(0, Ordering::SeqCst);
+        let response = permissive_service.handle(request(path)).await;
         assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN), "{path}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{path}");
     }
@@ -221,9 +234,17 @@ async fn matrix_path_data_is_reencoded_per_segment_without_mutating_the_request_
         ctrl.call_next(req, depot, res).await;
         assert_eq!(req.uri(), &uri);
     }
-    let service = Service::new(Router::with_path("{**rest}").hoop(unchanged).goal(
+    let strict_service = Service::new(Router::with_path("{**rest}").hoop(unchanged).goal(
         Proxy::new("http://upstream.invalid", EchoUpstream).strict_path_normalization(false),
     ));
+    assert_eq!(
+        forwarded_path(&strict_service, "/_matrix/profile/@a%5Cb:example.org")
+            .await
+            .0,
+        Some(StatusCode::BAD_REQUEST)
+    );
+
+    let service = strict_service.reject_encoded_backslashes(false);
     for (target, expected) in [
         (
             "/_matrix/profile/@alice:example.org",

@@ -66,6 +66,10 @@ impl Debug for Service {
 
 impl Service {
     /// Create a new Service with a [`Router`].
+    ///
+    /// Strict ingress validation is enabled by default (`reject_dot_segments(true)`,
+    /// `reject_encoded_backslashes(true)`, and `enforce_sni_host_match(true)`). Individual
+    /// checks can be relaxed explicitly or disabled together via [`Self::permissive`].
     #[inline]
     pub fn new<T>(router: T) -> Self
     where
@@ -76,9 +80,9 @@ impl Service {
             catcher: None,
             hoops: vec![],
             allowed_media_types: Arc::new(vec![]),
-            reject_dot_segments: false,
-            reject_encoded_backslashes: false,
-            enforce_sni_host_match: false,
+            reject_dot_segments: true,
+            reject_encoded_backslashes: true,
+            enforce_sni_host_match: true,
             compiled_state: OnceLock::new(),
         }
     }
@@ -202,9 +206,9 @@ impl Service {
     /// Rejects requests whose URI path contains raw or percent-encoded `.` or `..`
     /// dot-segments with `400 Bad Request` before route matching.
     ///
-    /// Disabled (`false`) by default so dot-segments continue to normalize per RFC 3986.
-    /// Enable this behind reverse proxies that evaluate path ACLs on the unnormalized
-    /// request URI to prevent `/public/%2e%2e/admin` path-confusion bypasses.
+    /// Enabled (`true`) by default to prevent `/public/%2e%2e/admin` path-confusion bypasses
+    /// behind reverse proxies that evaluate path ACLs on the unnormalized request URI. Set to
+    /// `false` if your application explicitly relies on RFC 3986 dot-segment folding.
     #[inline]
     #[must_use]
     pub fn reject_dot_segments(mut self, reject: bool) -> Self {
@@ -216,9 +220,10 @@ impl Service {
     /// Rejects requests whose URI path contains percent-encoded backslashes (`%5c` / `%5C`)
     /// with `400 Bad Request` before route matching.
     ///
-    /// Raw `\` bytes are always rejected; enable this option when downstream route handlers
-    /// pass extracted path parameters into Windows filesystem APIs where `\` acts as a path
-    /// separator.
+    /// Enabled (`true`) by default (raw `\` bytes are always rejected) so downstream route
+    /// handlers that pass extracted path parameters into Windows filesystem APIs cannot treat
+    /// decoded `\` bytes as path separators. Set to `false` only when paths legitimately encode
+    /// literal backslash characters in non-filesystem identifiers.
     #[inline]
     #[must_use]
     pub fn reject_encoded_backslashes(mut self, reject: bool) -> Self {
@@ -230,10 +235,9 @@ impl Service {
     /// Rejects TLS requests whose HTTP `Host` / `:authority` does not match the negotiated
     /// TLS SNI `server_name` with `421 Misdirected Request` (RFC 9110 §15.5.20).
     ///
-    /// Disabled (`false`) by default so origins behind TLS-re-encrypting CDNs with a
-    /// distinct origin SNI remain compatible. Enable this on public multi-domain or
-    /// wildcard-certificate listeners to prevent HTTP/2 connection coalescing and domain
-    /// fronting across hostnames.
+    /// Enabled (`true`) by default on TLS connections to prevent HTTP/2 connection coalescing
+    /// and domain fronting across hostnames. Set to `false` behind TLS-re-encrypting CDNs that
+    /// connect with a distinct origin SNI.
     #[inline]
     #[must_use]
     pub fn enforce_sni_host_match(mut self, enforce: bool) -> Self {
@@ -242,7 +246,8 @@ impl Service {
         self
     }
 
-    /// Enables strict ingress validation across path normalization and TLS SNI alignment:
+    /// Enables strict ingress validation across path normalization and TLS SNI alignment
+    /// (already active by default on [`Self::new`]):
     ///
     /// - [`Self::reject_dot_segments`]`(true)` (`400 Bad Request` on raw or encoded `.` / `..`)
     /// - [`Self::reject_encoded_backslashes`]`(true)` (`400 Bad Request` on `%5c` / `%5C`)
@@ -250,14 +255,28 @@ impl Service {
     ///   mismatch)
     ///
     /// Individual options can still be adjusted afterwards (for example
-    /// `Service::new(router).strict().enforce_sni_host_match(false)` behind a CDN that uses a
-    /// distinct origin SNI).
+    /// `Service::new(router).enforce_sni_host_match(false)` behind a CDN that uses a distinct
+    /// origin SNI).
     #[inline]
     #[must_use]
     pub fn strict(self) -> Self {
         self.reject_dot_segments(true)
             .reject_encoded_backslashes(true)
             .enforce_sni_host_match(true)
+    }
+
+    /// Opts out of the default strict ingress guards, enabling RFC 3986 dot-segment folding,
+    /// percent-encoded backslash (`%5c`) passthrough, and permissive TLS SNI-to-`Host` handling:
+    ///
+    /// - [`Self::reject_dot_segments`]`(false)`
+    /// - [`Self::reject_encoded_backslashes`]`(false)`
+    /// - [`Self::enforce_sni_host_match`]`(false)`
+    #[inline]
+    #[must_use]
+    pub fn permissive(self) -> Self {
+        self.reject_dot_segments(false)
+            .reject_encoded_backslashes(false)
+            .enforce_sni_host_match(false)
     }
 
     /// Initialize the cached routing plan if necessary and report its coverage.
@@ -2375,26 +2394,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_strict_preset_enables_dot_segment_backslash_and_sni_guards() {
+    async fn service_default_is_strict_and_permissive_opts_out() {
         #[handler]
         async fn ok_handler(res: &mut Response) {
             res.render("ok");
         }
 
-        let service = Service::new(Router::with_path("api/{item}").get(ok_handler)).strict();
+        // Default `Service::new` enforces dot-segment, `%5c`, and TLS SNI-vs-Host guards.
+        for service in [
+            Service::new(Router::with_path("api/{item}").get(ok_handler)),
+            Service::new(Router::with_path("api/{item}").get(ok_handler))
+                .permissive()
+                .strict(),
+        ] {
+            let mut dot_req = Request::new();
+            *dot_req.uri_mut() = "/public/%2e%2e/api/test".parse().unwrap();
+            assert_eq!(
+                service.handle(dot_req).await.status_code,
+                Some(StatusCode::BAD_REQUEST)
+            );
+
+            let mut backslash_req = Request::new();
+            *backslash_req.uri_mut() = "/api/foo%5cbar".parse().unwrap();
+            assert_eq!(
+                service.handle(backslash_req).await.status_code,
+                Some(StatusCode::BAD_REQUEST)
+            );
+
+            let ctrl = crate::conn::ConnCtrl::new();
+            ctrl.set_tls_info(crate::conn::TlsInfo {
+                peer_certificates: Vec::new(),
+                server_name: Some("a.example.com".into()),
+                alpn_protocol: Some(b"h2".to_vec()),
+            });
+            let mut sni_mismatch = Request::new();
+            *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
+            sni_mismatch.conn_ctrl = Some(ctrl);
+            assert_eq!(
+                service.handle(sni_mismatch).await.status_code,
+                Some(StatusCode::MISDIRECTED_REQUEST)
+            );
+        }
+
+        // Explicit `.permissive()` opts out of all three guards when needed.
+        let permissive = Service::new(Router::with_path("api/{item}").get(ok_handler)).permissive();
 
         let mut dot_req = Request::new();
         *dot_req.uri_mut() = "/public/%2e%2e/api/test".parse().unwrap();
         assert_eq!(
-            service.handle(dot_req).await.status_code,
-            Some(StatusCode::BAD_REQUEST)
+            permissive.handle(dot_req).await.status_code,
+            Some(StatusCode::OK)
         );
 
         let mut backslash_req = Request::new();
         *backslash_req.uri_mut() = "/api/foo%5cbar".parse().unwrap();
         assert_eq!(
-            service.handle(backslash_req).await.status_code,
-            Some(StatusCode::BAD_REQUEST)
+            permissive.handle(backslash_req).await.status_code,
+            Some(StatusCode::OK)
         );
 
         let ctrl = crate::conn::ConnCtrl::new();
@@ -2407,8 +2463,8 @@ mod tests {
         *sni_mismatch.uri_mut() = "https://b.example.com/api/item1".parse().unwrap();
         sni_mismatch.conn_ctrl = Some(ctrl);
         assert_eq!(
-            service.handle(sni_mismatch).await.status_code,
-            Some(StatusCode::MISDIRECTED_REQUEST)
+            permissive.handle(sni_mismatch).await.status_code,
+            Some(StatusCode::OK)
         );
     }
 }

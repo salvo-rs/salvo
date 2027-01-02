@@ -57,7 +57,14 @@ async fn invalid_paths_keep_service_middleware_and_custom_catchers() {
     .hoop(observe)
     .catcher(Catcher::default().hoop(catch));
 
-    for path in ["/%00/private", "/%FF/private", "/a\\b"] {
+    for path in [
+        "/%00/private",
+        "/%FF/private",
+        "/a\\b",
+        "/a%5cb",
+        "/public/../private",
+        "/public/%2e%2e/private",
+    ] {
         let mut res = service
             .handle(request(
                 Method::GET,
@@ -85,7 +92,8 @@ async fn normalized_routes_preserve_params_query_and_original_uri() {
         assert_eq!(req.matched_path(), "users/{id}/{**rest}");
         req.uri().path().to_owned()
     }
-    let service = Service::new(Router::with_path("users/{id}/{**rest}").get(capture));
+    let service = Service::new(Router::with_path("users/{id}/{**rest}").get(capture))
+        .reject_dot_segments(false);
     let path = "/public/%2e%2e/users/a%20b/v1%2e2/%252f.txt/";
     let mut res = service
         .handle(request(Method::GET, &format!("{path}?next=%2F%5C%00")))
@@ -100,7 +108,8 @@ async fn normalized_paths_keep_method_discovery_and_unknown_paths() {
     async fn ok() -> &'static str {
         "ok"
     }
-    let service = Service::new(Router::with_path("items/{id}").get(ok).post(ok));
+    let service =
+        Service::new(Router::with_path("items/{id}").get(ok).post(ok)).reject_dot_segments(false);
     for path in ["/items/42", "/other/../items/42", "/other/%2e%2E/items/42"] {
         let res = service.handle(request(Method::DELETE, path)).await;
         assert_eq!(
@@ -146,7 +155,8 @@ async fn normalization_keeps_root_and_single_decode_semantics() {
         Router::new()
             .get(root)
             .push(Router::with_path("{id}").get(capture)),
-    );
+    )
+    .reject_dot_segments(false);
     for path in ["/", "/.", "/%2e", "/a/..", "/a/%2e%2e/", "/../../"] {
         let mut res = service.handle(request(Method::GET, path)).await;
         assert_eq!(res.status_code, Some(StatusCode::OK), "{path}");

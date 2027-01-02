@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use salvo_cache::{Cache, MokaStore, RequestIssuer};
 use salvo_core::http::HeaderValue;
+use salvo_core::http::header::HeaderName;
 use salvo_core::prelude::*;
 use salvo_core::test::{ResponseExt, TestClient};
 
@@ -35,17 +36,22 @@ impl Handler for Origin {
 
 async fn verify_policy(policy: &[&[u8]], private: bool, should_cache: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let service = Service::new(
-        Router::new()
-            .hoop(Cache::new(MokaStore::new(100), RequestIssuer::new()).cache_private(private))
-            .get(Origin {
-                calls: calls.clone(),
-                policy: policy
-                    .iter()
-                    .map(|raw| HeaderValue::from_bytes(raw).unwrap())
-                    .collect(),
-            }),
-    );
+    let router = if private {
+        Router::new().hoop(Cache::new_private(
+            MokaStore::new(100),
+            RequestIssuer::new().with_vary_header(HeaderName::from_static("x-scope")),
+        ))
+    } else {
+        Router::new().hoop(Cache::new(MokaStore::new(100), RequestIssuer::new()))
+    }
+    .get(Origin {
+        calls: calls.clone(),
+        policy: policy
+            .iter()
+            .map(|raw| HeaderValue::from_bytes(raw).unwrap())
+            .collect(),
+    });
+    let service = Service::new(router);
     for user in ["alice", "bob"] {
         let mut response = TestClient::get("http://localhost/")
             .add_header("x-user", user, true)
