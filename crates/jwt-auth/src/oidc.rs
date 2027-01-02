@@ -178,11 +178,8 @@ fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
         );
         return is_globally_routable_ipv4(embedded);
     }
-    // RFC 6052 NAT64 well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`) prefixes
-    if segs[0] == 0x0064
-        && segs[1] == 0xff9b
-        && ((segs[2..6] == [0, 0, 0, 0]) || segs[2] == 0x0001)
-    {
+    // RFC 6052 Well-Known NAT64 Prefix (`64:ff9b::/96`) embeds IPv4 in bits 96..127.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
         let embedded = Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             segs[6] as u8,
@@ -190,6 +187,30 @@ fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
             segs[7] as u8,
         );
         return is_globally_routable_ipv4(embedded);
+    }
+    // RFC 8215 Local-Use IPv4/IPv6 Translation Prefix (`64:ff9b:1::/48`) is non-globally
+    // routable by specification and permits `/48`, `/56`, `/64`, `/72`, and `/96` layouts.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return false;
+    }
+    // RFC 3056 6to4 (`2002::/16`) embeds the relay IPv4 destination in bits 16..47.
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        return is_globally_routable_ipv4(embedded);
+    }
+    // RFC 6890 IETF Protocol Assignments (`2001::/23`, including Teredo `2001::/32` and
+    // Benchmarking `2001:2::/48`) and ORCHID/ORCHIDv2 (`2001:10::/28`, `2001:20::/28`).
+    if segs[0] == 0x2001
+        && ((segs[1] & 0xfe00) == 0x0000
+            || (segs[1] & 0xfff0) == 0x0010
+            || (segs[1] & 0xfff0) == 0x0020)
+    {
+        return false;
     }
     // RFC 3849 Documentation: 2001:db8::/32
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
@@ -2295,6 +2316,13 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::a9fe:a9fe",
             "64:ff9b:1::7f00:1",
+            "64:ff9b:1:0:a:808:800:0",
+            "64:ff9b:1::5db8:d822",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
             "fc00::1",
             "fd00:ec2::254",
             "fe80::1",
