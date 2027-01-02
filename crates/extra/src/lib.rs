@@ -30,6 +30,7 @@
 //! |---------|-------------|
 //! | [`basic-auth`](basic_auth) | HTTP Basic Authentication (RFC 7617) |
 //! | [`force-https`](force_https) | Redirect HTTP requests to HTTPS |
+//! | [`security_headers`] | Browser security response headers (HSTS, CSP, COOP, etc.) |
 //! | [`trusted_proxies`] | Trusted reverse-proxy client IP & scheme resolution |
 //!
 //! ## Request/Response Processing
@@ -94,6 +95,7 @@
 
 use salvo_core::cfg_feature;
 
+pub mod security_headers;
 pub mod trusted_proxies;
 
 cfg_feature! {

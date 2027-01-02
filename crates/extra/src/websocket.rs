@@ -156,6 +156,7 @@ pub struct WebSocketUpgrade {
     origin_check: Option<OriginCheck>,
     ping_interval: Option<Duration>,
     pong_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
 }
 
 impl Debug for WebSocketUpgrade {
@@ -167,6 +168,7 @@ impl Debug for WebSocketUpgrade {
             .field("origin_check", &self.origin_check)
             .field("ping_interval", &self.ping_interval)
             .field("pong_timeout", &self.pong_timeout)
+            .field("idle_timeout", &self.idle_timeout)
             .finish()
     }
 }
@@ -334,6 +336,7 @@ impl WebSocketUpgrade {
             origin_check: None,
             ping_interval: None,
             pong_timeout: None,
+            idle_timeout: None,
         }
     }
 
@@ -366,6 +369,7 @@ impl WebSocketUpgrade {
             origin_check: None,
             ping_interval: None,
             pong_timeout: None,
+            idle_timeout: None,
         }
     }
 
@@ -562,28 +566,33 @@ impl WebSocketUpgrade {
         self
     }
 
-    /// The maximum size of a message. `None` means no size limit. The default value is 64 MiB
-    /// which should be reasonably big for all normal use-cases but small enough to prevent
-    /// memory eating by a malicious user.
+    /// The maximum size of an incoming message. `None` means no size limit. The default
+    /// value is 64 MiB which is large enough for normal workloads while bounding memory
+    /// allocation per message.
+    ///
+    /// Accepts either `Option<usize>` (e.g. `Some(64 * 1024)` or `None`) or `usize`
+    /// while preserving Salvo's bounded `max_write_buffer_size` default (`4 MiB`).
     #[inline]
     #[must_use]
-    pub fn max_message_size(mut self, max: usize) -> Self {
+    pub fn max_message_size(mut self, max_size: impl Into<Option<usize>>) -> Self {
         self.config
             .get_or_insert_with(default_websocket_config)
-            .max_message_size = Some(max);
+            .max_message_size = max_size.into();
         self
     }
 
-    /// The maximum size of a single message frame. `None` means no size limit. The limit is for
-    /// frame payload NOT including the frame header. The default value is 16 MiB which should
-    /// be reasonably big for all normal use-cases but small enough to prevent memory eating
-    /// by a malicious user.
+    /// The maximum size of a single incoming message frame. `None` means no size limit.
+    /// The limit applies to frame payload excluding the frame header. The default value
+    /// is 16 MiB.
+    ///
+    /// Accepts either `Option<usize>` (e.g. `Some(16 * 1024)` or `None`) or `usize`
+    /// while preserving Salvo's bounded `max_write_buffer_size` default (`4 MiB`).
     #[inline]
     #[must_use]
-    pub fn max_frame_size(mut self, max: usize) -> Self {
+    pub fn max_frame_size(mut self, max_size: impl Into<Option<usize>>) -> Self {
         self.config
             .get_or_insert_with(default_websocket_config)
-            .max_frame_size = Some(max);
+            .max_frame_size = max_size.into();
         self
     }
 
@@ -630,6 +639,26 @@ impl WebSocketUpgrade {
     #[must_use]
     pub fn pong_timeout(mut self, timeout: Duration) -> Self {
         self.pong_timeout = Some(clamp_heartbeat_duration(timeout));
+        self
+    }
+
+    /// Configures an inbound idle timeout for the upgraded [`WebSocket`].
+    ///
+    /// Because [`WebSocketUpgrade::upgrade`] relaxes the HTTP transport's connection
+    /// idle timeout after switching protocols, upgraded sockets otherwise remain open
+    /// indefinitely if a peer stops sending frames. When a non-zero `timeout` is
+    /// configured, [`WebSocket::recv`] (and [`Stream::poll_next`]) enforces an idle
+    /// deadline that is reset whenever an inbound frame arrives on the socket (ignoring
+    /// heartbeat `Pong` replies when [`ping_interval`](Self::ping_interval) /
+    /// [`pong_timeout`](Self::pong_timeout) is also active). If no frame arrives within
+    /// `timeout`, the socket initiates close and yields an
+    /// [`std::io::ErrorKind::TimedOut`] error followed by `None`.
+    ///
+    /// Passing [`Duration::ZERO`] disables the idle timeout.
+    #[inline]
+    #[must_use]
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = (!timeout.is_zero()).then_some(timeout);
         self
     }
 
@@ -775,16 +804,18 @@ impl WebSocketUpgrade {
             let config = Some(self.config.unwrap_or_else(default_websocket_config));
             let ping_interval = self.ping_interval;
             let pong_timeout = self.pong_timeout;
+            let idle_timeout = self.idle_timeout;
             let task = async move {
                 let socket = on_upgrade
                     .and_then(move |upgraded| {
                         tracing::debug!("websocket upgrade complete");
-                        WebSocket::from_raw_socket_with_heartbeat(
+                        WebSocket::from_raw_socket_with_options(
                             upgraded,
                             protocol::Role::Server,
                             config,
                             ping_interval,
                             pong_timeout,
+                            idle_timeout,
                         )
                         .map(Ok)
                     })
@@ -864,9 +895,239 @@ fn heartbeat_timeout_error() -> Error {
     ))
 }
 
+struct IdleTimeoutState {
+    timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+    timed_out: bool,
+}
+
+impl IdleTimeoutState {
+    #[inline]
+    fn new(timeout: Option<Duration>) -> Option<Self> {
+        let timeout = timeout.filter(|d| !d.is_zero())?;
+        Some(Self {
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+            timed_out: false,
+        })
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.sleep.as_mut().reset(Instant::now() + self.timeout);
+    }
+}
+
+#[inline]
+fn idle_timeout_error() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "websocket idle timeout",
+    ))
+}
+
 #[inline]
 fn inbound_buffer_full_error() -> Error {
     Error::other("websocket inbound buffer full")
+}
+
+const WS_OPCODE_PONG: u8 = 0x0a;
+
+#[derive(Debug)]
+enum FrameScanPhase {
+    Header,
+    Payload { opcode: u8, remaining: u64 },
+}
+
+/// Passive RFC 6455 wire-frame boundary observer that detects completed non-`Pong`
+/// inbound frames (including non-final data fragments that `WebSocketStream::poll_next`
+/// buffers internally while returning `Poll::Pending`) without copying or buffering payload
+/// data.
+#[derive(Debug)]
+struct InboundFrameTracker {
+    header_buf: [u8; 14],
+    header_len: usize,
+    phase: FrameScanPhase,
+    saw_non_pong_frame: bool,
+}
+
+impl Default for InboundFrameTracker {
+    fn default() -> Self {
+        Self {
+            header_buf: [0; 14],
+            header_len: 0,
+            phase: FrameScanPhase::Header,
+            saw_non_pong_frame: false,
+        }
+    }
+}
+
+impl InboundFrameTracker {
+    #[inline]
+    fn take_non_pong_frame_activity(&mut self) -> bool {
+        std::mem::replace(&mut self.saw_non_pong_frame, false)
+    }
+
+    fn observe_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match self.phase {
+                FrameScanPhase::Header => {
+                    if self.header_len < 2 {
+                        let take = (2 - self.header_len).min(bytes.len());
+                        self.header_buf[self.header_len..self.header_len + take]
+                            .copy_from_slice(&bytes[..take]);
+                        self.header_len += take;
+                        bytes = &bytes[take..];
+                        if self.header_len < 2 {
+                            return;
+                        }
+                    }
+
+                    let b1 = self.header_buf[1];
+                    let masked = (b1 & 0x80) != 0;
+                    let len7 = b1 & 0x7f;
+                    let ext_len = match len7 {
+                        126 => 2,
+                        127 => 8,
+                        _ => 0,
+                    };
+                    let needed = 2 + ext_len + if masked { 4 } else { 0 };
+                    if self.header_len < needed {
+                        let take = (needed - self.header_len).min(bytes.len());
+                        self.header_buf[self.header_len..self.header_len + take]
+                            .copy_from_slice(&bytes[..take]);
+                        self.header_len += take;
+                        bytes = &bytes[take..];
+                        if self.header_len < needed {
+                            return;
+                        }
+                    }
+
+                    let opcode = self.header_buf[0] & 0x0f;
+                    let payload_len = match len7 {
+                        126 => u64::from(u16::from_be_bytes([
+                            self.header_buf[2],
+                            self.header_buf[3],
+                        ])),
+                        127 => u64::from_be_bytes([
+                            self.header_buf[2],
+                            self.header_buf[3],
+                            self.header_buf[4],
+                            self.header_buf[5],
+                            self.header_buf[6],
+                            self.header_buf[7],
+                            self.header_buf[8],
+                            self.header_buf[9],
+                        ]),
+                        n => u64::from(n),
+                    };
+                    self.header_len = 0;
+                    if payload_len == 0 {
+                        if opcode != WS_OPCODE_PONG {
+                            self.saw_non_pong_frame = true;
+                        }
+                    } else {
+                        self.phase = FrameScanPhase::Payload {
+                            opcode,
+                            remaining: payload_len,
+                        };
+                    }
+                }
+                FrameScanPhase::Payload {
+                    opcode,
+                    mut remaining,
+                } => {
+                    let take = (bytes.len() as u64).min(remaining);
+                    bytes = &bytes[take as usize..];
+                    remaining -= take;
+                    if remaining == 0 {
+                        if opcode != WS_OPCODE_PONG {
+                            self.saw_non_pong_frame = true;
+                        }
+                        self.phase = FrameScanPhase::Header;
+                    } else {
+                        self.phase = FrameScanPhase::Payload { opcode, remaining };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FrameActivityIo<S> {
+    inner: S,
+    tracker: InboundFrameTracker,
+}
+
+impl<S> FrameActivityIo<S> {
+    #[inline]
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            tracker: InboundFrameTracker::default(),
+        }
+    }
+
+    #[inline]
+    fn take_non_pong_frame_activity(&mut self) -> bool {
+        self.tracker.take_non_pong_frame_activity()
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FrameActivityIo<S> {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let this = &mut *self;
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            let filled = buf.filled();
+            if filled.len() > before {
+                this.tracker.observe_bytes(&filled[before..]);
+            }
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FrameActivityIo<S> {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 /// Maximum number of unread inbound data/close messages buffered while `Sink`
@@ -991,8 +1252,9 @@ impl InboundQueue {
 /// Close messages need to be handled explicitly: usually by closing the `Sink` end of the
 /// `WebSocket`.
 pub struct WebSocket {
-    inner: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+    inner: WebSocketStream<FrameActivityIo<TokioIo<hyper::upgrade::Upgraded>>>,
     heartbeat: Option<HeartbeatState>,
+    idle_timeout: Option<IdleTimeoutState>,
     buffered_inbound: InboundQueue,
 }
 
@@ -1004,10 +1266,11 @@ impl WebSocket {
         role: protocol::Role,
         config: Option<protocol::WebSocketConfig>,
     ) -> Self {
-        Self::from_raw_socket_with_heartbeat(upgraded, role, config, None, None).await
+        Self::from_raw_socket_with_options(upgraded, role, config, None, None, None).await
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) async fn from_raw_socket_with_heartbeat(
         upgraded: hyper::upgrade::Upgraded,
         role: protocol::Role,
@@ -1015,14 +1278,40 @@ impl WebSocket {
         ping_interval: Option<Duration>,
         pong_timeout: Option<Duration>,
     ) -> Self {
+        Self::from_raw_socket_with_options(
+            upgraded,
+            role,
+            config,
+            ping_interval,
+            pong_timeout,
+            None,
+        )
+        .await
+    }
+
+    #[inline]
+    pub(crate) async fn from_raw_socket_with_options(
+        upgraded: hyper::upgrade::Upgraded,
+        role: protocol::Role,
+        config: Option<protocol::WebSocketConfig>,
+        ping_interval: Option<Duration>,
+        pong_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
         let heartbeat = HeartbeatState::new(ping_interval, pong_timeout);
-        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), role, config)
-            .map(|inner| Self {
-                inner,
-                heartbeat,
-                buffered_inbound: InboundQueue::default(),
-            })
-            .await
+        let idle_timeout = IdleTimeoutState::new(idle_timeout);
+        WebSocketStream::from_raw_socket(
+            FrameActivityIo::new(TokioIo::new(upgraded)),
+            role,
+            config,
+        )
+        .map(|inner| Self {
+            inner,
+            heartbeat,
+            idle_timeout,
+            buffered_inbound: InboundQueue::default(),
+        })
+        .await
     }
 
     /// Receive another message.
@@ -1052,6 +1341,10 @@ impl WebSocket {
             .heartbeat
             .as_ref()
             .is_none_or(|hb| hb.closed_after_timeout)
+            || self
+                .idle_timeout
+                .as_ref()
+                .is_some_and(|idle| idle.timed_out)
             || self.buffered_inbound.closed
         {
             return;
@@ -1072,12 +1365,25 @@ impl WebSocket {
             };
             match poll_res {
                 Poll::Ready(Some(Ok(item))) => {
+                    let saw_non_pong_frame = self.inner.get_mut().take_non_pong_frame_activity();
                     if let Some(hb) = &mut self.heartbeat {
                         hb.on_inbound_activity();
                         if item.is_ping() || item.is_close() {
                             // Ensure tungstenite's auto-queued Pong/Close reply is flushed even
                             // while the application is paused between outbound sends.
                             hb.need_flush = true;
+                        }
+                    }
+                    if (!item.is_pong() || saw_non_pong_frame)
+                        && let Some(idle) = &mut self.idle_timeout
+                    {
+                        idle.reset();
+                        if item.is_ping() || item.is_pong() {
+                            // Re-register any parked receiver waker on the newly reset timer.
+                            if let Some(ref recv_waker) = self.buffered_inbound.recv_waker {
+                                let mut recv_cx = Context::from_waker(recv_waker);
+                                let _ = idle.sleep.as_mut().poll(&mut recv_cx);
+                            }
                         }
                     }
                     if item.is_pong() || item.is_ping() {
@@ -1108,16 +1414,32 @@ impl WebSocket {
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
+                    let _ = self.inner.get_mut().take_non_pong_frame_activity();
                     self.buffered_inbound.push_error(Error::other(e));
                     self.buffered_inbound.wake_recv();
                     return;
                 }
                 Poll::Ready(None) => {
+                    let _ = self.inner.get_mut().take_non_pong_frame_activity();
                     self.buffered_inbound.closed = true;
                     self.buffered_inbound.wake_recv();
                     return;
                 }
-                Poll::Pending => return,
+                Poll::Pending => {
+                    if self.inner.get_mut().take_non_pong_frame_activity() {
+                        if let Some(hb) = &mut self.heartbeat {
+                            hb.on_inbound_activity();
+                        }
+                        if let Some(idle) = &mut self.idle_timeout {
+                            idle.reset();
+                            if let Some(ref recv_waker) = self.buffered_inbound.recv_waker {
+                                let mut recv_cx = Context::from_waker(recv_waker);
+                                let _ = idle.sleep.as_mut().poll(&mut recv_cx);
+                            }
+                        }
+                    }
+                    return;
+                }
             }
         }
         cx.waker().wake_by_ref();
@@ -1217,6 +1539,38 @@ impl WebSocket {
 
         Ok(())
     }
+
+    fn check_and_trigger_idle_timeout(&mut self, cx: &mut Context<'_>) -> Option<Error> {
+        let elapsed = self
+            .idle_timeout
+            .as_mut()
+            .is_some_and(|idle| idle.sleep.as_mut().poll(cx).is_ready());
+        if !elapsed {
+            return None;
+        }
+        tracing::debug!("websocket idle timeout elapsed; closing connection");
+        if let Some(idle) = &mut self.idle_timeout {
+            idle.timed_out = true;
+        }
+        self.buffered_inbound.closed = true;
+        self.buffered_inbound.clear_recv_waker();
+        self.buffered_inbound.wake_send();
+        if let Some(hb) = &mut self.heartbeat {
+            hb.pong_deadline = None;
+            hb.pending_ping = false;
+            hb.need_flush = false;
+        }
+        if Pin::new(&mut self.inner).poll_ready(cx).is_ready() {
+            let _ = Pin::new(&mut self.inner).start_send(protocol::Message::Close(Some(
+                CloseFrame {
+                    code: CloseCode::Away,
+                    reason: Utf8Bytes::from_static("idle timeout"),
+                },
+            )));
+        }
+        let _ = Pin::new(&mut self.inner).poll_close(cx);
+        Some(idle_timeout_error())
+    }
 }
 
 impl Stream for WebSocket {
@@ -1236,6 +1590,10 @@ impl Stream for WebSocket {
                 .heartbeat
                 .as_ref()
                 .is_some_and(|hb| hb.closed_after_timeout)
+            || this
+                .idle_timeout
+                .as_ref()
+                .is_some_and(|idle| idle.timed_out)
         {
             this.buffered_inbound.clear_recv_waker();
             return Poll::Ready(None);
@@ -1244,25 +1602,47 @@ impl Stream for WebSocket {
         match Pin::new(&mut this.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(item))) => {
                 this.buffered_inbound.clear_recv_waker();
+                let saw_non_pong_frame = this.inner.get_mut().take_non_pong_frame_activity();
+                let is_heartbeat_pong = this.heartbeat.is_some() && item.is_pong();
                 if let Some(hb) = &mut this.heartbeat {
                     hb.on_inbound_activity();
                     if item.is_ping() {
                         hb.need_flush = true;
                     }
                 }
+                if is_heartbeat_pong && !saw_non_pong_frame {
+                    if let Some(err) = this.check_and_trigger_idle_timeout(cx) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                } else if let Some(idle) = &mut this.idle_timeout {
+                    idle.reset();
+                }
                 Poll::Ready(Some(Ok(Message { inner: item })))
             }
             Poll::Ready(Some(Err(e))) => {
+                let _ = this.inner.get_mut().take_non_pong_frame_activity();
                 this.buffered_inbound.clear_recv_waker();
                 tracing::debug!("websocket poll error: {}", e);
                 Poll::Ready(Some(Err(Error::other(e))))
             }
             Poll::Ready(None) => {
+                let _ = this.inner.get_mut().take_non_pong_frame_activity();
                 this.buffered_inbound.clear_recv_waker();
                 tracing::debug!("websocket closed");
                 Poll::Ready(None)
             }
             Poll::Pending => {
+                if this.inner.get_mut().take_non_pong_frame_activity() {
+                    if let Some(hb) = &mut this.heartbeat {
+                        hb.on_inbound_activity();
+                    }
+                    if let Some(idle) = &mut this.idle_timeout {
+                        idle.reset();
+                    }
+                }
+                if let Some(err) = this.check_and_trigger_idle_timeout(cx) {
+                    return Poll::Ready(Some(Err(err)));
+                }
                 let peer_send_waker = this.buffered_inbound.send_waker.clone();
                 if let Err(err) = this.drive_heartbeat(cx, peer_send_waker) {
                     this.buffered_inbound.clear_recv_waker();
@@ -1281,6 +1661,14 @@ impl Sink<Message> for WebSocket {
     #[inline]
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = &mut *self;
+        if this
+            .idle_timeout
+            .as_ref()
+            .is_some_and(|idle| idle.timed_out)
+        {
+            this.buffered_inbound.clear_send_waker();
+            return Poll::Ready(Err(idle_timeout_error()));
+        }
         this.poll_inbound_for_sink(cx);
         if this.buffered_inbound.overflowed {
             this.buffered_inbound.clear_send_waker();
@@ -1308,6 +1696,13 @@ impl Sink<Message> for WebSocket {
             return Err(inbound_buffer_full_error());
         }
         if self
+            .idle_timeout
+            .as_ref()
+            .is_some_and(|idle| idle.timed_out)
+        {
+            return Err(idle_timeout_error());
+        }
+        if self
             .heartbeat
             .as_ref()
             .is_some_and(|hb| hb.closed_after_timeout)
@@ -1322,6 +1717,14 @@ impl Sink<Message> for WebSocket {
     #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
         let this = &mut *self;
+        if this
+            .idle_timeout
+            .as_ref()
+            .is_some_and(|idle| idle.timed_out)
+        {
+            this.buffered_inbound.clear_send_waker();
+            return Poll::Ready(Err(idle_timeout_error()));
+        }
         this.poll_inbound_for_sink(cx);
         if this.buffered_inbound.overflowed {
             this.buffered_inbound.clear_send_waker();
@@ -3122,5 +3525,489 @@ mod tests {
                 "expected 403 Forbidden for origin={bad_origin:?}"
             );
         }
+    }
+
+    #[test]
+    fn max_message_and_frame_size_builders_preserve_write_buffer_clamp() {
+        // Accepts `Option<usize>` (`Some(...)` and `None`) as well as bare `usize` while
+        // keeping `max_write_buffer_size` clamped to `DEFAULT_MAX_WRITE_BUFFER_SIZE`.
+        let ws_some = WebSocketUpgrade::new()
+            .max_message_size(Some(64 * 1024))
+            .max_frame_size(Some(16 * 1024));
+        let cfg_some = ws_some.config.unwrap();
+        assert_eq!(cfg_some.max_message_size, Some(64 * 1024));
+        assert_eq!(cfg_some.max_frame_size, Some(16 * 1024));
+        assert_eq!(cfg_some.max_write_buffer_size, DEFAULT_MAX_WRITE_BUFFER_SIZE);
+
+        let ws_none = WebSocketUpgrade::new()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let cfg_none = ws_none.config.unwrap();
+        assert_eq!(cfg_none.max_message_size, None);
+        assert_eq!(cfg_none.max_frame_size, None);
+        assert_eq!(cfg_none.max_write_buffer_size, DEFAULT_MAX_WRITE_BUFFER_SIZE);
+
+        let ws_usize = WebSocketUpgrade::new()
+            .max_message_size(1024usize)
+            .max_frame_size(512usize)
+            .idle_timeout(Duration::ZERO);
+        assert_eq!(ws_usize.idle_timeout, None);
+        let cfg_usize = ws_usize.config.unwrap();
+        assert_eq!(cfg_usize.max_message_size, Some(1024));
+        assert_eq!(cfg_usize.max_frame_size, Some(512));
+        assert_eq!(cfg_usize.max_write_buffer_size, DEFAULT_MAX_WRITE_BUFFER_SIZE);
+    }
+
+    #[tokio::test]
+    async fn max_message_size_and_max_frame_size_reject_oversized_inbound_payloads() {
+        for (limit_frame, max_msg, max_frame) in
+            [(false, Some(128usize), Some(256usize)), (true, Some(512usize), Some(64usize))]
+        {
+            let (result_tx, result_rx) =
+                tokio::sync::oneshot::channel::<(Option<String>, bool)>();
+            let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+            struct SizeLimitHandler {
+                max_msg: Option<usize>,
+                max_frame: Option<usize>,
+                result_tx:
+                    std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(Option<String>, bool)>>>,
+            }
+
+            #[async_trait]
+            impl Handler for SizeLimitHandler {
+                async fn handle(
+                    &self,
+                    req: &mut Request,
+                    _depot: &mut Depot,
+                    res: &mut Response,
+                    _ctrl: &mut FlowCtrl,
+                ) {
+                    let tx = self.result_tx.lock().unwrap().take().unwrap();
+                    WebSocketUpgrade::new()
+                        .max_message_size(self.max_msg)
+                        .max_frame_size(self.max_frame)
+                        .upgrade(req, res, move |mut ws| async move {
+                            let first = ws
+                                .recv()
+                                .await
+                                .and_then(Result::ok)
+                                .and_then(|m| m.as_str().ok().map(str::to_owned));
+                            let second_is_err = matches!(ws.recv().await, Some(Err(_)));
+                            let _ = tx.send((first, second_is_err));
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+            let addr = acceptor.holdings()[0]
+                .local_addr
+                .clone()
+                .into_std()
+                .unwrap();
+            let server_task = tokio::spawn(async move {
+                Server::new(acceptor)
+                    .serve(Router::new().goal(SizeLimitHandler {
+                        max_msg,
+                        max_frame,
+                        result_tx,
+                    }))
+                    .await;
+            });
+
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let req = hyper::Request::builder()
+                .uri(format!("http://{addr}/"))
+                .header(UPGRADE, "websocket")
+                .header(CONNECTION, "Upgrade")
+                .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+                .unwrap();
+            let res = sender.send_request(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let upgraded = hyper::upgrade::on(res).await.unwrap();
+            let mut client = WebSocketStream::from_raw_socket(
+                TokioIo::new(upgraded),
+                protocol::Role::Client,
+                None,
+            )
+            .await;
+
+            // Within limit succeeds.
+            client
+                .send(protocol::Message::text("small-ok"))
+                .await
+                .unwrap();
+            // Oversized payload triggers frame/message size violation on server.
+            let oversized_len = if limit_frame { 96 } else { 192 };
+            client
+                .send(protocol::Message::binary(vec![b'x'; oversized_len]))
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+
+            let (first, second_is_err) = tokio::time::timeout(Duration::from_secs(3), result_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.as_deref(), Some("small-ok"));
+            assert!(
+                second_is_err,
+                "expected oversized payload to be rejected (limit_frame={limit_frame})"
+            );
+
+            drop(client);
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_resets_on_inbound_messages_and_terminates_when_idle() {
+        let (result_tx, result_rx) =
+            tokio::sync::oneshot::channel::<(Vec<String>, Option<io::ErrorKind>, bool)>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct IdleHandler(
+            std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<(Vec<String>, Option<io::ErrorKind>, bool)>>,
+            >,
+        );
+
+        #[async_trait]
+        impl Handler for IdleHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .idle_timeout(Duration::from_millis(80))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let mut received = Vec::new();
+                        let mut timeout_kind = None;
+                        while let Some(item) = ws.recv().await {
+                            match item {
+                                Ok(msg) => {
+                                    if let Ok(text) = msg.as_str() {
+                                        received.push(text.to_owned());
+                                        let _ = ws.send(Message::text(text.to_owned())).await;
+                                    }
+                                }
+                                Err(Error::Io(io_err)) => {
+                                    timeout_kind = Some(io_err.kind());
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // Subsequent recv() after idle timeout must yield None cleanly.
+                        let ended_with_none = ws.recv().await.is_none();
+                        let _ = tx.send((received, timeout_kind, ended_with_none));
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(IdleHandler(result_tx)))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        // Send 4 messages spaced 35ms apart (total 140ms > 80ms idle_timeout), proving active
+        // inbound frames reset the idle deadline without timing out.
+        for i in 0..4 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let text = format!("msg-{i}");
+            client
+                .send(protocol::Message::text(text.clone()))
+                .await
+                .unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(2), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed.into_text().unwrap().as_str(), text);
+        }
+
+        // Now go idle for > 80ms; server must terminate the idle WebSocket automatically.
+        let (received, timeout_kind, ended_with_none) =
+            tokio::time::timeout(Duration::from_secs(3), result_rx)
+                .await
+                .expect("idle websocket should terminate after idle_timeout")
+                .unwrap();
+        assert_eq!(received, vec!["msg-0", "msg-1", "msg-2", "msg-3"]);
+        assert_eq!(timeout_kind, Some(io::ErrorKind::TimedOut));
+        assert!(ended_with_none);
+
+        drop(client);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn continuous_pong_flood_with_heartbeat_cannot_bypass_idle_timeout() {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Option<io::ErrorKind>>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct PongFloodHandler(
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<io::ErrorKind>>>>,
+        );
+
+        #[async_trait]
+        impl Handler for PongFloodHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .ping_interval(Duration::from_millis(200))
+                    .pong_timeout(Duration::from_millis(500))
+                    .idle_timeout(Duration::from_millis(75))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let mut timeout_kind = None;
+                        while let Some(item) = ws.recv().await {
+                            match item {
+                                Ok(_pong) => {
+                                    // Simulate slow consumer so ready Pongs stay queued in socket.
+                                    tokio::time::sleep(Duration::from_millis(12)).await;
+                                }
+                                Err(Error::Io(io_err)) => {
+                                    timeout_kind = Some(io_err.kind());
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = tx.send(timeout_kind);
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(PongFloodHandler(result_tx)))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), protocol::Role::Client, None)
+                .await;
+
+        let flood_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if client
+                    .send(protocol::Message::Pong(Bytes::new()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        });
+
+        let timeout_kind = tokio::time::timeout(Duration::from_secs(2), result_rx)
+            .await
+            .expect("pong flood must still trigger idle_timeout")
+            .unwrap();
+        assert_eq!(timeout_kind, Some(io::ErrorKind::TimedOut));
+
+        flood_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn non_final_fragmented_frames_reset_idle_timeout_during_message_assembly() {
+        use tokio::io::AsyncWriteExt as _;
+
+        fn encode_masked_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() <= 125);
+            let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+            let mut frame = Vec::with_capacity(6 + payload.len());
+            frame.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+            frame.push(0x80 | (payload.len() as u8));
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            frame
+        }
+
+        let (result_tx, result_rx) =
+            tokio::sync::oneshot::channel::<(Vec<String>, Option<io::ErrorKind>)>();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+
+        struct FragmentHandler(
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(Vec<String>, Option<io::ErrorKind>)>>>,
+        );
+
+        #[async_trait]
+        impl Handler for FragmentHandler {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                let tx = self.0.lock().unwrap().take().unwrap();
+                WebSocketUpgrade::new()
+                    .idle_timeout(Duration::from_millis(80))
+                    .upgrade(req, res, move |mut ws| async move {
+                        let mut messages = Vec::new();
+                        let mut timeout_kind = None;
+                        while let Some(item) = ws.recv().await {
+                            match item {
+                                Ok(msg) => {
+                                    if let Ok(s) = msg.as_str() {
+                                        messages.push(s.to_owned());
+                                    }
+                                }
+                                Err(Error::Io(io_err)) => {
+                                    timeout_kind = Some(io_err.kind());
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = tx.send((messages, timeout_kind));
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            Server::new(acceptor)
+                .serve(Router::new().goal(FragmentHandler(result_tx)))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}/"))
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "Upgrade")
+            .header(SEC_WEBSOCKET_KEY, "6D69KGBOr4Re+Nj6zx9aQA==")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(res).await.unwrap();
+        let mut raw = TokioIo::new(upgraded);
+
+        // Total assembly spans ~160ms (2x the 80ms `idle_timeout`), with each fragment
+        // arriving every 40ms (< 80ms). Non-final fragments must keep resetting the deadline.
+        let fragments = [
+            (false, 0x01u8, b"frag-1|".as_slice()),
+            (false, 0x00u8, b"frag-2|".as_slice()),
+            (false, 0x00u8, b"frag-3|".as_slice()),
+            (true, 0x00u8, b"frag-4".as_slice()),
+        ];
+        for (idx, (fin, opcode, bytes)) in fragments.into_iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let wire = encode_masked_frame(fin, opcode, bytes);
+            raw.write_all(&wire).await.unwrap();
+            raw.flush().await.unwrap();
+        }
+
+        // After the final fragment, stop sending so `idle_timeout` closes the socket cleanly.
+        let (messages, timeout_kind) =
+            tokio::time::timeout(Duration::from_secs(2), result_rx)
+                .await
+                .expect("fragmented message should complete and then idle out")
+                .unwrap();
+        assert_eq!(messages, vec!["frag-1|frag-2|frag-3|frag-4"]);
+        assert_eq!(timeout_kind, Some(io::ErrorKind::TimedOut));
+
+        drop(raw);
+        server_task.abort();
     }
 }
