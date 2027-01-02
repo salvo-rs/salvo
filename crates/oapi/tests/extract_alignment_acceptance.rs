@@ -1459,23 +1459,39 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
     }
 
     #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
+    struct FieldIsolatedCtx {
+        #[salvo(extract(source(from = "header"), rename = "x-tenant"))]
+        tenant: String,
+        #[serde(default)]
+        elevated_role: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize, Extractible, EndpointArgRegister)]
     #[salvo(extract(default_source(from = "body", parse = "json")))]
     struct CreateWidgetReq {
         widget_name: String,
         #[salvo(extract(flatten))]
         audit: IsolatedAuditCtx,
+        #[salvo(extract(flatten(no_inherit)))]
+        field_ctx: FieldIsolatedCtx,
     }
 
     #[salvo_oapi::endpoint]
     async fn create_widget(payload: CreateWidgetReq) -> String {
         format!(
-            "{}:{}:{}",
-            payload.widget_name, payload.audit.request_id, payload.audit.internal_admin.0
+            "{}:{}:{}:{}:{:?}",
+            payload.widget_name,
+            payload.audit.request_id,
+            payload.audit.internal_admin.0,
+            payload.field_ctx.tenant,
+            payload.field_ctx.elevated_role,
         )
     }
 
     let router = Router::with_path("/widgets").post(create_widget);
-    let doc = OpenApi::new("test", "1.0.0").merge_router(&router);
+    let doc = OpenApi::new("test", "1.0.0")
+        .try_merge_router(&router)
+        .expect("strict try_merge_router must succeed without UnrepresentableExtraction on isolated fields");
     let spec = serde_json::to_value(&doc).unwrap();
     let op = &spec["paths"]["/widgets"]["post"];
     let params = op["parameters"].as_array().unwrap();
@@ -1485,6 +1501,12 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
             .any(|p| p["name"] == "x-request-id" && p["in"] == "header"),
         "explicit header field in no_inherit child must still register: {op}"
     );
+    assert!(
+        params
+            .iter()
+            .any(|p| p["name"] == "x-tenant" && p["in"] == "header"),
+        "explicit header field in flatten(no_inherit) child must still register: {op}"
+    );
     let props = &op["requestBody"]["content"]["application/json"]["schema"]["properties"];
     assert!(
         props.get("widget_name").is_some(),
@@ -1493,5 +1515,9 @@ fn flatten_no_inherit_keeps_unannotated_child_fields_out_of_openapi_request_body
     assert!(
         props.get("internal_admin").is_none(),
         "uninherited child field leaked into OpenAPI requestBody: {props}"
+    );
+    assert!(
+        props.get("elevated_role").is_none(),
+        "field-isolated child field leaked into OpenAPI requestBody: {props}"
     );
 }
