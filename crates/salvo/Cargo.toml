@@ -83,6 +83,8 @@ preset = [
     "timeout",
     "websocket",
     "request-id",
+    "security-headers",
+    "trusted-proxies",
     "caching-headers",
     "cache",
     "cors",
@@ -154,6 +156,8 @@ trailing-slash = ["salvo_extra/trailing-slash"]
 timeout = ["salvo_extra/timeout"]
 websocket = ["salvo_extra/websocket"]
 request-id = ["salvo_extra/request-id"]
+security-headers = ["salvo_extra/security-headers"]
+trusted-proxies = ["salvo_extra/trusted-proxies"]
 caching-headers = ["salvo_extra/caching-headers"]
 tower-compat = ["salvo_extra/tower-compat"]
 cache = ["dep:salvo-cache", "salvo-cache/moka-store"]

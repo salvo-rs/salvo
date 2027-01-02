@@ -11,3 +11,6 @@ tokio = { workspace = true, features = ["macros"] }
 jiff = { workspace = true, features = ["std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+salvo = { workspace = true, features = ["cache", "test"] }

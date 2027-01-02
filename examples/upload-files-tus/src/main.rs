@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use nanoid::nanoid;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
-use salvo::tus::Tus;
 use salvo::tus::options::MaxSize;
+use salvo::tus::{DiskStore, Tus};
 use tracing::info;
 
 #[endpoint(
@@ -31,9 +33,19 @@ async fn hello_world() -> Result<&'static str, salvo::Error> {
 async fn main() {
     tracing_subscriber::fmt().init();
 
-    let tus = Tus::new().path("/files")
+    // Bound active uploads on disk (1,000 uploads, 1-hour expiration) and sweep
+    // expired partial uploads periodically in the background. Behind a reverse
+    // proxy without a fixed `canonical_origin`, configure
+    // `.respect_forwarded_headers_with_hops(1)`.
+    let tus = Tus::new()
+        .path("/files")
         .relative_location(true)
-        .max_size(MaxSize::Fixed(2 * 1024 * 1024 * 1024)) // 2GBi
+        .store(DiskStore::with_limits(
+            "./tus-upload-files",
+            1_000,
+            Duration::from_secs(3600),
+        ))
+        .max_size(MaxSize::Fixed(2 * 1024 * 1024 * 1024)) // 2 GiB
         .on_incoming_request(|_req, id| async move {
             info!("On Incoming Request: {}", id);
         })
@@ -45,6 +57,7 @@ async fn main() {
         .on_incoming_request_sync(|_req, id| {
             info!("Current File ID: {}", id);
         });
+    let _cleanup_task = tus.spawn_cleanup_task(Duration::from_secs(300));
 
     let router = Router::new()
         .get(hello_world)

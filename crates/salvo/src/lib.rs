@@ -45,10 +45,12 @@
 //! | `force-https` | Middleware for forcing HTTPS | ❌ |
 //! | `logging` | Middleware for logging requests and responses | ❌ |
 //! | `request-id` | Middleware for setting a request ID | ❌ |
+//! | `security-headers` | Middleware for browser security response headers | ❌ |
 //! | `size-limiter` | Middleware for limiting request size | ❌ |
 //! | `sse` | Server-Sent Events (SSE) middleware | ❌ |
 //! | `timeout` | Middleware for setting a timeout | ❌ |
 //! | `trailing-slash` | Middleware for handling trailing slashes | ❌ |
+//! | `trusted-proxies` | Middleware for trusted reverse-proxy client IP and scheme resolution | ❌ |
 //! | `websocket` | WebSocket implementation | ❌ |
 //! | `cache` | Response caching middleware | ❌ |
 //! | `compression` | Response compression middleware | ❌ |
@@ -169,6 +171,16 @@ cfg_feature! {
     #![feature = "request-id"]
     // #[doc(no_inline)]
     pub use salvo_extra::request_id;
+}
+cfg_feature! {
+    #![feature = "security-headers"]
+    // #[doc(no_inline)]
+    pub use salvo_extra::security_headers;
+}
+cfg_feature! {
+    #![feature = "trusted-proxies"]
+    // #[doc(no_inline)]
+    pub use salvo_extra::trusted_proxies;
 }
 cfg_feature! {
     #![feature = "cache"]
@@ -333,6 +345,14 @@ pub mod prelude {
         pub use salvo_extra::request_id::RequestId;
     }
     cfg_feature! {
+        #![feature = "security-headers"]
+        pub use salvo_extra::security_headers::SecurityHeaders;
+    }
+    cfg_feature! {
+        #![feature = "trusted-proxies"]
+        pub use salvo_extra::trusted_proxies::TrustedProxies;
+    }
+    cfg_feature! {
         #![feature = "serve-static"]
         pub use salvo_serve_static::{StaticFile, StaticDir, StaticResource, StaticResourceAuthorizer, SymlinkPolicy};
     }
@@ -364,5 +384,15 @@ mod tests {
 
         assert_same_type::<crate::HyperHandler, crate::conn::HyperHandler>();
         assert_same_type::<crate::HyperHandler, salvo_core::HyperHandler>();
+        assert_same_type::<crate::PathSkipper, crate::prelude::PathSkipper>();
+        assert_same_type::<crate::PathSkipper, salvo_core::handler::PathSkipper>();
+
+        #[cfg(feature = "security-headers")]
+        assert_same_type::<crate::security_headers::SecurityHeaders, crate::prelude::SecurityHeaders>(
+        );
+
+        #[cfg(feature = "trusted-proxies")]
+        assert_same_type::<crate::trusted_proxies::TrustedProxies, crate::prelude::TrustedProxies>(
+        );
     }
 }
