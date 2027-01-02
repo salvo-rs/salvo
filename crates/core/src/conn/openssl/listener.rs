@@ -221,7 +221,7 @@ where
                 .accept()
                 .await
                 .map_err(IoError::other)?;
-            tls_conn_ctrl.set_tls_protocol(tls_stream.ssl().selected_alpn_protocol());
+            tls_conn_ctrl.set_tls_info(crate::conn::TlsInfo::from_openssl(tls_stream.ssl()));
             Ok(tls_stream)
         };
 

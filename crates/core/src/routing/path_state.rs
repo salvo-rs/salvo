@@ -166,21 +166,37 @@ impl<'a> PathState<'a> {
     #[inline]
     #[must_use]
     pub fn from_cow_path(path: Cow<'a, str>) -> Self {
-        Self::parse::<true>(path, false)
+        Self::parse::<true>(path, false, false)
     }
 
-    pub(crate) fn for_service(path: &'a str, reject_dot_segments: bool) -> Option<Self> {
-        let state = Self::parse::<true>(Cow::Borrowed(path), reject_dot_segments);
+    pub(crate) fn for_service_with_options(
+        path: &'a str,
+        reject_dot_segments: bool,
+        reject_encoded_backslashes: bool,
+    ) -> Option<Self> {
+        let state = Self::parse::<true>(
+            Cow::Borrowed(path),
+            reject_dot_segments,
+            reject_encoded_backslashes,
+        );
         state.is_valid_path().then_some(state)
     }
 
     pub(crate) fn from_decoded_path(path: &'a str) -> Self {
-        Self::parse::<false>(Cow::Borrowed(path), false)
+        Self::parse::<false>(Cow::Borrowed(path), false, false)
     }
 
-    fn parse<const DECODE: bool>(path: Cow<'a, str>, reject_dot_segments: bool) -> Self {
+    fn parse<const DECODE: bool>(
+        path: Cow<'a, str>,
+        reject_dot_segments: bool,
+        reject_encoded_backslashes: bool,
+    ) -> Self {
         let end_slash = path.ends_with('/');
-        let (parts, valid_path) = parse_path_parts::<DECODE>(&path, reject_dot_segments);
+        let (parts, valid_path) = parse_path_parts_with_options::<DECODE>(
+            &path,
+            reject_dot_segments,
+            reject_encoded_backslashes,
+        );
         Self {
             path,
             parts,
@@ -381,6 +397,14 @@ fn parse_path_parts<const DECODE: bool>(
     path: &str,
     reject_dot_segments: bool,
 ) -> (PathParts, bool) {
+    parse_path_parts_with_options::<DECODE>(path, reject_dot_segments, false)
+}
+
+fn parse_path_parts_with_options<const DECODE: bool>(
+    path: &str,
+    reject_dot_segments: bool,
+    reject_encoded_backslashes: bool,
+) -> (PathParts, bool) {
     let mut parts = PathParts::new();
     let mut valid_path = true;
     let end = path.trim_end_matches('/').len();
@@ -405,7 +429,10 @@ fn parse_path_parts<const DECODE: bool>(
         } else {
             Cow::Borrowed(raw)
         };
-        if raw.contains('\\') || decoded.contains('\0') {
+        if raw.contains('\\')
+            || decoded.contains('\0')
+            || (reject_encoded_backslashes && decoded.contains('\\'))
+        {
             valid_path = false;
         }
         match decoded.as_ref() {

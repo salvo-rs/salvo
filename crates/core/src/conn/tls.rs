@@ -2,8 +2,9 @@
 ///
 /// Retrieved with [`Request::tls_info`](crate::Request::tls_info). Certificate
 /// bytes are captured once after the handshake; reading them does not copy or
-/// parse certificates. Salvo's Rustls listener and Rustls-backed Quinn listener
-/// populate this metadata. Other TLS backends currently do not.
+/// parse certificates. Salvo's Rustls, Quinn, OpenSSL, and `native-tls` listeners
+/// populate the fields exposed by their respective TLS backends (`native-tls` 0.2
+/// does not expose the negotiated SNI server name).
 #[derive(Debug)]
 pub struct TlsInfo {
     pub(crate) peer_certificates: Vec<Vec<u8>>,
@@ -72,5 +73,43 @@ impl TlsInfo {
             server_name: handshake.server_name,
             alpn_protocol: handshake.protocol,
         })
+    }
+
+    #[cfg(feature = "openssl")]
+    pub(crate) fn from_openssl(ssl: &openssl::ssl::SslRef) -> Self {
+        let mut peer_certificates = Vec::new();
+        if let Some(leaf) = ssl.peer_certificate()
+            && let Ok(der) = leaf.to_der()
+        {
+            peer_certificates.push(der);
+        }
+        if let Some(chain) = ssl.peer_cert_chain() {
+            for cert in chain {
+                if let Ok(der) = cert.to_der()
+                    && peer_certificates.first() != Some(&der)
+                {
+                    peer_certificates.push(der);
+                }
+            }
+        }
+        Self {
+            peer_certificates,
+            server_name: ssl
+                .servername(openssl::ssl::NameType::HOST_NAME)
+                .map(str::to_owned),
+            alpn_protocol: ssl.selected_alpn_protocol().map(<[u8]>::to_vec),
+        }
+    }
+
+    #[cfg(feature = "native-tls")]
+    pub(crate) fn from_native_tls_parts(
+        peer_certificates: Vec<Vec<u8>>,
+        alpn_protocol: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            peer_certificates,
+            server_name: None,
+            alpn_protocol,
+        }
     }
 }

@@ -246,7 +246,18 @@ where
         let conn = async move {
             let stream = tls_acceptor.accept(stream).await.map_err(IoError::other)?;
             let protocol = stream.get_ref().negotiated_alpn().map_err(IoError::other)?;
-            tls_conn_ctrl.set_tls_protocol(protocol.as_deref());
+            let peer_certificates = stream
+                .get_ref()
+                .peer_certificate()
+                .ok()
+                .flatten()
+                .and_then(|cert| cert.to_der().ok())
+                .into_iter()
+                .collect();
+            tls_conn_ctrl.set_tls_info(crate::conn::TlsInfo::from_native_tls_parts(
+                peer_certificates,
+                protocol,
+            ));
             Ok(stream)
         };
         Ok(Accepted {
