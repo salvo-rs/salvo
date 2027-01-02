@@ -886,6 +886,7 @@ where
     protected_headers: Vec<HeaderName>,
     url_path_prefix: Option<String>,
     response_timeout: Option<std::time::Duration>,
+    upgrade_idle_timeout: Option<std::time::Duration>,
 }
 
 impl<U, C> Debug for Proxy<U, C>
@@ -904,6 +905,7 @@ where
                 &self.strict_path_normalization_enabled,
             )
             .field("response_timeout", &self.response_timeout)
+            .field("upgrade_idle_timeout", &self.upgrade_idle_timeout)
             .field("path_parameters_allowed", &self.path_parameters_allowed)
             .field(
                 "strip_authorization_header_enabled",
@@ -943,6 +945,7 @@ where
             protected_headers: Vec::new(),
             url_path_prefix: None,
             response_timeout: None,
+            upgrade_idle_timeout: None,
         }
     }
 
@@ -965,6 +968,7 @@ where
             protected_headers: Vec::new(),
             url_path_prefix: None,
             response_timeout: None,
+            upgrade_idle_timeout: None,
         }
     }
 
@@ -977,6 +981,20 @@ where
     #[must_use]
     pub fn response_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.response_timeout = timeout;
+        self
+    }
+
+    /// Configure an optional bidirectional inactivity timeout for upgraded connections
+    /// (such as proxied WebSockets).
+    ///
+    /// When `Some(timeout)` is configured, upgraded tunnels managed by [`HyperClient`],
+    /// [`ReqwestClient`], or [`UnixSockClient`] are terminated cleanly if neither side
+    /// reads or writes any bytes for `timeout`, reclaiming abandoned post-upgrade sockets
+    /// after HTTP connection-level timeouts are relaxed.
+    #[inline]
+    #[must_use]
+    pub fn upgrade_idle_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.upgrade_idle_timeout = timeout;
         self
     }
 
@@ -1323,6 +1341,9 @@ where
             if let Some(conn_ctrl) = req.conn_ctrl() {
                 request_builder = request_builder.extension(conn_ctrl.clone());
             }
+            if let Some(idle_timeout) = self.upgrade_idle_timeout {
+                request_builder = request_builder.extension(UpgradeIdleTimeout(idle_timeout));
+            }
             let conn_val = if forward_te_trailers {
                 HeaderValue::from_static("upgrade, TE")
             } else {
@@ -1627,6 +1648,129 @@ fn upstream_error_status(err: &(dyn StdError + 'static)) -> StatusCode {
         current = cause.source();
     }
     StatusCode::BAD_GATEWAY
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UpgradeIdleTimeout(pub(crate) std::time::Duration);
+
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
+struct ActivityTrackedIo<'a, IO: ?Sized> {
+    inner: &'a mut IO,
+    last_activity: &'a Mutex<tokio::time::Instant>,
+}
+
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
+impl<IO: ?Sized> ActivityTrackedIo<'_, IO> {
+    #[inline]
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+    }
+}
+
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
+impl<IO: tokio::io::AsyncRead + Unpin + ?Sized> tokio::io::AsyncRead for ActivityTrackedIo<'_, IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        poll
+    }
+}
+
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
+impl<IO: tokio::io::AsyncWrite + Unpin + ?Sized> tokio::io::AsyncWrite
+    for ActivityTrackedIo<'_, IO>
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            self.touch();
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(any(
+    feature = "hyper-client",
+    feature = "reqwest-client",
+    all(feature = "unix-sock-client", any(unix, test))
+))]
+pub(crate) async fn copy_upgraded_tunnel<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Option<std::time::Duration>,
+) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let Some(idle_timeout) = idle_timeout else {
+        return tokio::io::copy_bidirectional(a, b).await;
+    };
+    let last_activity = Mutex::new(tokio::time::Instant::now());
+    let mut tracked_a = ActivityTrackedIo {
+        inner: a,
+        last_activity: &last_activity,
+    };
+    let mut tracked_b = ActivityTrackedIo {
+        inner: b,
+        last_activity: &last_activity,
+    };
+    let watchdog = async {
+        loop {
+            let deadline = *last_activity.lock().unwrap_or_else(|e| e.into_inner()) + idle_timeout;
+            tokio::time::sleep_until(deadline).await;
+            let now = tokio::time::Instant::now();
+            let current_deadline =
+                *last_activity.lock().unwrap_or_else(|e| e.into_inner()) + idle_timeout;
+            if now >= current_deadline {
+                return Err::<(u64, u64), std::io::Error>(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upgraded proxy tunnel idle timeout elapsed",
+                ));
+            }
+        }
+    };
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b) => res,
+        err = watchdog => err,
+    }
 }
 
 #[cfg(any(
@@ -4652,5 +4796,52 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             trailers.get("x-checksum"),
             Some(&HeaderValue::from_static("sha256=ok"))
         );
+    }
+
+    #[cfg(any(
+        feature = "hyper-client",
+        feature = "reqwest-client",
+        all(feature = "unix-sock-client", any(unix, test))
+    ))]
+    #[tokio::test]
+    async fn copy_upgraded_tunnel_enforces_idle_timeout_while_allowing_active_traffic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Stalled tunnel times out cleanly once `idle_timeout` elapses.
+        let (mut a1, _a2) = tokio::io::duplex(64);
+        let (mut b1, _b2) = tokio::io::duplex(64);
+        let err = super::copy_upgraded_tunnel(
+            &mut a1,
+            &mut b1,
+            Some(std::time::Duration::from_millis(40)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // 2. Active traffic resets the idle deadline and completes normally on EOF.
+        let (mut client_side, mut proxy_a) = tokio::io::duplex(64);
+        let (mut proxy_b, mut upstream_side) = tokio::io::duplex(64);
+        let driver = tokio::spawn(async move {
+            for msg in [b"ping1", b"ping2", b"ping3"] {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                client_side.write_all(msg).await.unwrap();
+                let mut buf = [0u8; 5];
+                upstream_side.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, msg);
+            }
+            drop(client_side);
+            drop(upstream_side);
+        });
+        let (a_to_b, b_to_a) = super::copy_upgraded_tunnel(
+            &mut proxy_a,
+            &mut proxy_b,
+            Some(std::time::Duration::from_millis(80)),
+        )
+        .await
+        .unwrap();
+        driver.await.unwrap();
+        assert_eq!(a_to_b, 15);
+        assert_eq!(b_to_a, 0);
     }
 }

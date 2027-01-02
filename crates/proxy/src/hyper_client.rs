@@ -20,7 +20,6 @@ use rustls::crypto::CryptoProvider;
 use salvo_core::Error;
 use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
-use tokio::io::copy_bidirectional;
 
 use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, UpstreamProtocol, Upstreams};
 
@@ -560,6 +559,10 @@ where
             .extensions()
             .get::<salvo_core::conn::ConnCtrl>()
             .cloned();
+        let upgrade_idle_timeout = proxied_request
+            .extensions()
+            .get::<crate::UpgradeIdleTimeout>()
+            .map(|cfg| cfg.0);
 
         let mut response = if request_upgrade_type.is_some() {
             match (&self.upgrades, &self.backend) {
@@ -649,9 +652,10 @@ where
                             Ok(request_upgraded) => {
                                 let mut request_upgraded = TokioIo::new(request_upgraded);
                                 let mut response_upgraded = TokioIo::new(response_upgraded);
-                                if let Err(e) = copy_bidirectional(
+                                if let Err(e) = crate::copy_upgraded_tunnel(
                                     &mut response_upgraded,
                                     &mut request_upgraded,
+                                    upgrade_idle_timeout,
                                 )
                                 .await
                                 {

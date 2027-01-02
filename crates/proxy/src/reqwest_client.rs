@@ -8,7 +8,6 @@ use reqwest::Client as InnerClient;
 use salvo_core::Error;
 use salvo_core::http::{ReqBody, ResBody, StatusCode, Version};
 use salvo_core::rt::tokio::TokioIo;
-use tokio::io::copy_bidirectional;
 
 use crate::{BoxedError, Client, HyperRequest, HyperResponse, Proxy, UpstreamProtocol, Upstreams};
 
@@ -138,7 +137,40 @@ impl Default for ReqwestClient {
 }
 
 impl ReqwestClient {
+    /// Returns a [`reqwest::ClientBuilder`] pre-configured with Salvo's platform TLS
+    /// verifier and `redirect(Policy::none())` so upstream `3xx` responses are returned
+    /// to the downstream client instead of inducing SSRF redirects inside the proxy.
+    #[inline]
+    #[must_use]
+    pub fn builder() -> reqwest::ClientBuilder {
+        default_builder(false).redirect(reqwest::redirect::Policy::none())
+    }
+
+    /// Builds a [`ReqwestClient`] from a custom [`reqwest::ClientBuilder`], forcibly
+    /// disabling automatic redirects (`redirect(Policy::none())`) and attaching a
+    /// dedicated HTTP/1.1 upgrade client so custom timeouts, headers, or TLS settings
+    /// cannot accidentally re-enable `reqwest`'s default 10-hop redirect following.
+    pub fn from_builder(builder: reqwest::ClientBuilder) -> Result<Self, reqwest::Error> {
+        let inner = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            inner,
+            upgrades: Some(Arc::new(LazyLock::new(|| default_client(true)))),
+            cleartext_is_http1: false,
+            protocol: UpstreamProtocol::Auto,
+        })
+    }
+
     /// Create a new `ReqwestClient` with the given [`reqwest::Client`].
+    ///
+    /// # Security Warning
+    ///
+    /// `reqwest::Client::new()` follows up to 10 redirects across hosts by default,
+    /// which can expose reverse proxies to upstream-induced SSRF. Prefer
+    /// [`Self::default`] or [`Self::from_builder`] (with [`Self::builder`]), or ensure
+    /// `inner` was built with `.redirect(reqwest::redirect::Policy::none())`.
+    ///
     /// Configure HTTP/1.1 only for custom clients that forward Upgrade requests.
     /// Its default headers must not supply NTLM or Negotiate credentials, which
     /// Reqwest would add after the proxy has checked the request.
@@ -183,6 +215,10 @@ impl Client for ReqwestClient {
             .extensions()
             .get::<salvo_core::conn::ConnCtrl>()
             .cloned();
+        let upgrade_idle_timeout = proxied_request
+            .extensions()
+            .get::<crate::UpgradeIdleTimeout>()
+            .map(|cfg| cfg.0);
 
         let map_to_reqwest = |req: HyperRequest| -> Result<reqwest::Request, Error> {
             req.map(|body| match body {
@@ -299,9 +335,10 @@ impl Client for ReqwestClient {
                         match request_upgraded.await {
                             Ok(request_upgraded) => {
                                 let mut request_upgraded = TokioIo::new(request_upgraded);
-                                if let Err(e) = copy_bidirectional(
+                                if let Err(e) = crate::copy_upgraded_tunnel(
                                     &mut response_upgraded,
                                     &mut request_upgraded,
+                                    upgrade_idle_timeout,
                                 )
                                 .await
                                 {
@@ -427,5 +464,48 @@ mod tests {
         let mut handler = Proxy::new(["https://www.bing.com"], ReqwestClient::default());
         assert_eq!(handler.upstreams().len(), 1);
         assert_eq!(handler.upstreams_mut().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn from_builder_disables_automatic_upstream_redirects() {
+        let client = ReqwestClient::from_builder(
+            ReqwestClient::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::limited(5)),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(
+                |_req: hyper::Request<hyper::body::Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header("location", "http://169.254.169.254/latest/meta-data/")
+                            .body(ResBody::None)
+                            .unwrap(),
+                    )
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let router = Router::with_path("{**rest}")
+            .goal(Proxy::new(vec![format!("http://{address}")], client));
+        let res = TestClient::get("http://local.example/login")
+            .send(router)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::FOUND));
+        assert_eq!(
+            res.headers()["location"],
+            "http://169.254.169.254/latest/meta-data/"
+        );
+        upstream.await.unwrap();
     }
 }

@@ -388,9 +388,16 @@ impl NamedFileBuilder {
         });
 
         // Determine what charset detection is needed before the blocking call.
-        let inferred_mime = content_type
-            .clone()
-            .or_else(|| mime_infer::from_last_extension(&path).first());
+        // Restrict extension-based MIME inference to ASCII extensions (matching
+        // `extension_content_encoding`) so Unicode case-folding lookalikes such as
+        // `.ſhtml` (`\u{017f}html` -> `shtml`) or `.ſvgz` do not alias active or
+        // self-coded media types without matching `extension_content_encoding`.
+        let inferred_mime = content_type.clone().or_else(|| {
+            path.extension()
+                .and_then(OsStr::to_str)
+                .filter(|ext| ext.is_ascii())
+                .and_then(|ext| mime_infer::from_ext(ext).first())
+        });
         // When a content encoding is set, the on-disk bytes are the *encoded*
         // (e.g. gzip) payload of a precompressed sidecar file. Sniffing a charset
         // or text mime from those compressed bytes yields a bogus result (the
