@@ -32,10 +32,14 @@ full = [
     "timeout",
     "websocket",
     "request-id",
+    "security-headers",
+    "trusted-proxies",
     "tower-compat",
 ]
 affix-state = []
 basic-auth = ["dep:base64"]
+security-headers = []
+trusted-proxies = []
 caching-headers = ["dep:etag", "dep:tracing"]
 catch-panic = ["dep:futures-util", "dep:tracing"]
 force-https = ["dep:tracing"]

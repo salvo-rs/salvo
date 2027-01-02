@@ -30,7 +30,7 @@ async fn main() {
 
 #[handler]
 async fn user_connected(req: &mut Request, res: &mut Response) -> Result<(), StatusError> {
-    WebSocketUpgrade::new()
+    WebSocketUpgrade::browser_safe()
         .upgrade(req, res, handle_socket)
         .await
 }

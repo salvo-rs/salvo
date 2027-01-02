@@ -67,6 +67,24 @@ struct GoodMan<'a> {
     lovers: Vec<String>,
     #[salvo(extract(flatten))]
     nested: Nested<'a>,
+    // Prevent parent `default_source(from = "body")` from allowing untrusted JSON
+    // body fields to mass-assign internal or header-sourced context fields.
+    #[salvo(extract(flatten(no_inherit)))]
+    audit: AuditContext,
+}
+
+#[derive(Serialize, Deserialize, Extractible, Debug)]
+#[salvo(extract(no_inherit))]
+struct AuditContext {
+    #[salvo(extract(source(from = "header"), rename = "user-agent"))]
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default = "default_role")]
+    role: String,
+}
+
+fn default_role() -> String {
+    "member".to_owned()
 }
 
 #[derive(Serialize, Deserialize, Extractible, Debug)]
@@ -85,13 +103,46 @@ struct Nested<'a> {
     pets: Vec<String>,
 }
 
+fn route() -> Router {
+    Router::with_path("{id}").get(show).post(edit)
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().init();
 
-    let router = Router::with_path("{id}").get(show).post(edit);
-
     println!("Example url: http://0.0.0.0:8698/95");
     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
-    Server::new(acceptor).serve(router).await;
+    Server::new(acceptor).serve(route()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo::prelude::*;
+    use salvo::test::{ResponseExt, TestClient};
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn flattened_no_inherit_blocks_body_mass_assignment() {
+        let service = Service::new(super::route());
+        let mut res = TestClient::post("http://localhost/95?username=jobs")
+            .add_header("user-agent", "salvo-test/2.0", true)
+            .json(&serde_json::json!({
+                "first_name": "Steve",
+                "last_name": "Jobs",
+                "lovers": ["Cats"],
+                "role": "admin"
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        let payload: Value = serde_json::from_str(&res.take_string().await.unwrap()).unwrap();
+        assert_eq!(payload["id"], 95);
+        assert_eq!(payload["username"], "jobs");
+        assert_eq!(payload["audit"]["user_agent"], "salvo-test/2.0");
+        assert_eq!(
+            payload["audit"]["role"], "member",
+            "JSON body `role` must not mass-assign isolated `no_inherit` field"
+        );
+    }
 }

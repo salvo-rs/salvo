@@ -17,5 +17,9 @@ async fn main() {
             .key(include_bytes!("../certs/key.pem").as_ref()),
     );
     let acceptor = TcpListener::new("0.0.0.0:8698").rustls(config).bind().await;
-    Server::new(acceptor).serve(router).await;
+    // `Service::strict()` enforces TLS SNI / Host agreement (421 Misdirected Request)
+    // and rejects ambiguous dot-segments and `%5c` encoded backslashes at ingress.
+    Server::new(acceptor)
+        .serve(Service::new(router).strict())
+        .await;
 }

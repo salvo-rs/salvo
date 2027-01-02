@@ -10,7 +10,7 @@ struct User {
 #[handler]
 async fn connect(req: &mut Request, res: &mut Response) -> Result<(), StatusError> {
     let user = req.parse_queries::<User>();
-    WebSocketUpgrade::new()
+    WebSocketUpgrade::browser_safe()
         .protocols(&["echo.v1"])
         .upgrade(req, res, |mut ws| async move {
             println!("{user:#?} ");
@@ -36,15 +36,41 @@ async fn index(res: &mut Response) {
     res.render(Text::Html(INDEX_HTML));
 }
 
+fn route() -> Router {
+    Router::new()
+        .get(index)
+        .push(Router::with_path("ws").goal(connect))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().init();
-    let router = Router::new()
-        .get(index)
-        .push(Router::with_path("ws").goal(connect));
 
     let acceptor = TcpListener::new("0.0.0.0:8698").bind().await;
-    Server::new(acceptor).serve(router).await;
+    Server::new(acceptor).serve(route()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo::prelude::*;
+    use salvo::test::TestClient;
+
+    #[tokio::test]
+    async fn browser_safe_websocket_rejects_cross_origin_handshake() {
+        let service = Service::new(super::route());
+
+        let cross_origin = TestClient::get("http://localhost:8698/ws?id=1&name=alice")
+            .add_header("host", "localhost:8698", true)
+            .add_header("origin", "https://attacker.example", true)
+            .add_header("connection", "Upgrade", true)
+            .add_header("upgrade", "websocket", true)
+            .add_header("sec-websocket-version", "13", true)
+            .add_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==", true)
+            .add_header("sec-websocket-protocol", "echo.v1", true)
+            .send(&service)
+            .await;
+        assert_eq!(cross_origin.status_code, Some(StatusCode::FORBIDDEN));
+    }
 }
 
 static INDEX_HTML: &str = r#"<!DOCTYPE html>
