@@ -74,13 +74,36 @@
 //! 1. **Service account ownership & restricted root permissions**:
 //!    - Unix: create `cache_path` owned by the dedicated service account with mode `0700` beneath
 //!      root- or service-owned non-world-writable ancestors.
-//!    - Windows: strip inherited broad principals (`BUILTIN\Users`, `Authenticated Users`,
-//!      `Everyone`) and grant inheritable full control only to the service account, `SYSTEM`, and
-//!      `Administrators`:
+//!    - Windows: atomically replace `<root>`'s DACL **first** — disabling inheritance and granting
+//!      `(OI)(CI)` full control **only** to the dedicated service account, `NT AUTHORITY\SYSTEM`
+//!      (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), stripping all inherited and
+//!      pre-existing explicit ACEs (`BUILTIN\Users`, `Authenticated Users`, `Everyone`, etc.) — and
+//!      **then** reset any pre-existing descendants (`"$root\*"`) so they inherit from the
+//!      already-hardened `<root>` (never run `icacls "$root" /reset /t` on `<root>` itself before
+//!      locking `<root>`, because resetting `<root>` temporarily restores parent `BUILTIN\Users`
+//!      inheritance, and prefer well-known SIDs so localized Windows installations do not fail
+//!      account-name lookup):
 //!
-//!      ```text
-//!      icacls <dir> /inheritance:r /grant:r ^
-//!        "<ServiceAccount>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+//!      ```powershell
+//!      & {
+//!          $ErrorActionPreference = 'Stop'
+//!          $root = "C:\ProgramData\salvo-acme"
+//!          New-Item -ItemType Directory -Force -Path $root | Out-Null
+//!          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+//!          $acl.SetAccessRuleProtection($true, $false)
+//!          foreach ($id in @(
+//!              [System.Security.Principal.NTAccount]"<ServiceAccount>",
+//!              [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+//!              [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+//!          )) {
+//!              $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+//!                  $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+//!              )))
+//!          }
+//!          ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+//!          icacls "$root\*" /reset /t
+//!          if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
+//!      }
 //!      ```
 //!
 //! 2. **Directory inheritance for `certificates/`, `acme/`, and `locks/`**: Verify newly created

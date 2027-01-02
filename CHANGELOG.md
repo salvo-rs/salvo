@@ -6,6 +6,85 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Migration from rc.5
+
+- `FormLimits` now caps non-file in-memory multipart text fields to `1 MiB` per
+  field (`max_field_size`) and `2 MiB` combined across a request
+  (`max_fields_size`), measured against both raw wire bytes and decoded UTF-8
+  bytes. Disk-streamed file parts (`filename="..."`) remain governed by the
+  request body size limit. Routes accepting larger text fields can raise these
+  limits via `FormLimits::new().max_field_size(...).max_fields_size(...)` or
+  `Request::set_form_limits`. (#2204)
+- `WebSocketUpgrade` now defaults to `8 MiB` `max_message_size` (down from
+  `64 MiB`), `2 MiB` `max_frame_size` (down from `16 MiB`), and `4 MiB`
+  `max_write_buffer_size`. Applications exchanging larger WebSocket messages or
+  frames can raise `max_message_size` and `max_frame_size` explicitly on
+  `WebSocketUpgrade`. Browser-facing endpoints that authenticate via cookies
+  should prefer `WebSocketUpgrade::browser_safe()`. (#2208, #2217)
+- `RemoteIpIssuer` in `salvo-rate-limiter` now buckets global/unicast IPv6
+  peers by their `/64` subnet prefix by default (and canonicalizes IPv4-mapped
+  IPv6 addresses) so SLAAC address rotation within a `/64` cannot bypass quotas.
+  Call `RemoteIpIssuer::per_host()` when `/128` per-address bucketing is
+  required. (#2207, #2218)
+- `salvo-oapi` documentation UIs (`Scalar`, `RapiDoc`, and `ReDoc`) now pin
+  exact default CDN asset versions with SHA-384 `integrity` attributes and
+  `crossorigin="anonymous"`, and `SwaggerUi` disables external online spec
+  validation (`validatorUrl: null`) by default. Custom `lib_url` overrides omit
+  the default SRI hash unless `integrity` is configured explicitly. (#2210)
+- `Cache::new_private` in `salvo-cache` completely bypasses cache lookup,
+  singleflight miss coalescing, and storage when paired with an unscoped
+  `RequestIssuer`, and isolates stored entries in a private-scoped namespace
+  (`CachedEntry::is_private_scoped`). Custom persistent `CacheStore`
+  implementations supporting private caching should persist
+  `CachedEntry::has_private_data()` and `CachedEntry::is_private_scoped()`
+  alongside `outer_header_context()`. (#2214, #2218)
+
+### Added
+
+- Add `Service::strict()` preset (`reject_dot_segments(true)`,
+  `reject_encoded_backslashes(true)`, and `enforce_sni_host_match(true)`),
+  segment-boundary `PathSkipper`, and `#[salvo(extract(no_inherit))]` /
+  `#[salvo(extract(flatten(no_inherit)))]` to isolate flattened `Extractible`
+  sub-structs from parent `default_source(from = "body")` mass assignment.
+  (#2215, #2216)
+- Add `SecurityHeaders` middleware, `WebSocketUpgrade::browser_safe()`,
+  `WebSocketUpgrade::require_same_origin()`, `WebSocketUpgrade::idle_timeout()`,
+  and inbound/outbound WebSocket frame and message limit builders in
+  `salvo_extra`. (#2208, #2212, #2217)
+- Add `Cache::new_private`, `Cache::require_private_scope`, `Cache::max_body_bytes`,
+  `MokaStore::with_max_byte_capacity`, `RequestIssuer::normalize_path`, and
+  `RequestIssuer::with_vary_header` in `salvo-cache`, plus `SubnetIpIssuer` and
+  `TrustedProxyIssuer::ipv6_prefix` in `salvo-rate-limiter`. (#2207, #2214, #2218)
+- Add `OidcDecoderBuilder::reject_non_global_ips` (backed by an IANA
+  special-purpose IPv4/IPv6 DNS-rebinding-safe connector) and `ConstDecoder`
+  `with_audience` / `with_audiences` / `with_issuer` / `with_issuers` builders
+  in `salvo-jwt-auth`. (#2213)
+- Add `Tus::respect_forwarded_headers_with_hops`, `Tus::require_trusted_proxy_hops`,
+  `Tus::download_idle_timeout`, `Tus::spawn_cleanup_task`, and
+  `DiskStore::with_limits` in `salvo-tus`, `StaticDir::untrusted_files` in
+  `salvo-serve-static`, and `CookieStore::with_key` / `CookieStore::host_prefixed`
+  in `salvo-flash`. (#2208, #2211, #2214, #2219)
+
+### Fixed
+
+- Protect end-to-end and forwarding/auth headers from `Connection`-nominated
+  removal while preserving original hop-by-hop nominations for trailer
+  filtering in `salvo-proxy`. (#2203)
+- Reject duplicate `Host` headers, invalid ports, and `Host` / `:authority`
+  mismatches at ingress, fail closed (`400 Bad Request`) in `ForceHttps` when no
+  unambiguous host is available, and populate `TlsInfo` across rustls, OpenSSL,
+  native-tls, and Quinn listeners for `421 Misdirected Request` SNI checks.
+  (#2205, #2215)
+- Separate initial HTTP/1 request-header deadlines from idle keep-alive timeouts,
+  wire HTTP/2 `TokioTimer` and stream bounds, enforce HTTP/3 initial header
+  timeouts, and redact private key bytes in `Keycert` `Debug` output. (#2206)
+- Synchronize `salvo-tus` `DiskStore` capacity-triggered expiration sweeps under
+  per-upload locks, escape OpenAPI UI configuration strings against HTML/script
+  breakout, enforce signed server-side expiry and final encoded byte-size checks
+  on `salvo-flash` cookies, reclaim expired `salvo-rate-limiter` `MokaStore`
+  buckets before evicting live entries, and bound default on-demand ACME
+  in-memory certificate caches. (#2208, #2209, #2214)
+
 ## [2.0.0-rc.5] - 2026-12-31
 
 - Update certon to 0.9.0, saysion to 0.8.1, multra to 3.2.0 and mime-infer to 6.0.2.
