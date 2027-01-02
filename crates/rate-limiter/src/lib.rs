@@ -191,10 +191,13 @@ pub fn mask_ip_prefix(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
 
 /// Identify user by the direct connection IP address.
 ///
-/// Dual-stack IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to
-/// IPv4 so IPv4 clients share the same bucket across IPv4 and dual-stack listeners.
-/// To also group IPv6 clients by subnet prefix (e.g. `/64`), use
-/// [`RemoteIpIssuer::with_ipv6_prefix`] / [`SubnetIpIssuer`].
+/// By default, global/unicast IPv6 addresses are masked to `/64` subnet prefixes
+/// ([`DEFAULT_IPV6_SUBNET_PREFIX`]) so clients rotating SLAAC privacy addresses within a
+/// single `/64` allocation share one rate-limit bucket and cannot exhaust store capacity,
+/// while IPv4 addresses (`/32`), dual-stack IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`
+/// canonicalized to IPv4), IPv6 loopback (`::1`), and unspecified (`::`) addresses retain
+/// exact identity. Use [`RemoteIpIssuer::per_host`] (or `RemoteIpIssuer::with_ipv6_prefix(128)`)
+/// when per-`/128` IPv6 host tracking is explicitly required.
 ///
 /// # Security Note
 ///
@@ -211,19 +214,29 @@ pub struct RemoteIpIssuer;
 
 impl RemoteIpIssuer {
     /// Creates a [`SubnetIpIssuer`] that masks IPv6 client addresses to
-    /// `ipv6_prefix` bits (for example `64` for `/64` allocations) while
-    /// canonicalizing IPv4-mapped IPv6 addresses.
+    /// `ipv6_prefix` bits (for example `64` for `/64` allocations or `128` for
+    /// individual hosts) while canonicalizing IPv4-mapped IPv6 addresses.
     #[inline]
     #[must_use]
     pub const fn with_ipv6_prefix(ipv6_prefix: u8) -> SubnetIpIssuer {
         SubnetIpIssuer::new(ipv6_prefix)
+    }
+
+    /// Creates a [`SubnetIpIssuer`] that tracks individual IPv6 hosts at full `/128`
+    /// precision rather than `/64` subnet granularity.
+    #[inline]
+    #[must_use]
+    pub const fn per_host() -> SubnetIpIssuer {
+        SubnetIpIssuer::new(128)
     }
 }
 
 impl RateIssuer for RemoteIpIssuer {
     type Key = IpAddr;
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
-        req.remote_addr().ip().map(|ip| ip.to_canonical())
+        req.remote_addr()
+            .ip()
+            .map(|ip| mask_ip_prefix(ip, DEFAULT_IPV6_SUBNET_PREFIX))
     }
 }
 
@@ -1163,6 +1176,21 @@ mod tests {
         assert_eq!(bucket_a, "2001:db8:1111:2222::".parse::<IpAddr>().unwrap());
         assert_eq!(bucket_a, bucket_b);
         assert_ne!(bucket_a, bucket_other);
+
+        // `RemoteIpIssuer` also groups `/64` IPv6 peers by default, while
+        // `RemoteIpIssuer::per_host()` opts into exact `/128` host keys.
+        assert_eq!(
+            RemoteIpIssuer.issue(&mut req_a, &depot).await,
+            Some("2001:db8:1111:2222::".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            RemoteIpIssuer.issue(&mut req_a, &depot).await,
+            RemoteIpIssuer.issue(&mut req_b, &depot).await
+        );
+        assert_ne!(
+            RemoteIpIssuer::per_host().issue(&mut req_a, &depot).await,
+            RemoteIpIssuer::per_host().issue(&mut req_b, &depot).await
+        );
 
         // TrustedProxyIssuer with `.ipv6_prefix(64)` masks forwarded IPv6 clients to `/64`.
         let proxy_issuer =

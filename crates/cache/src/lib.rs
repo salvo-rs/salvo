@@ -808,20 +808,30 @@ pub struct CachedEntry {
     // Preconditions for headers whose ownership cannot be inferred from a value diff.
     // None denotes a manually constructed entry without provenance.
     outer_headers: Option<Arc<HeaderMap>>,
+    // True when admitted under `cache_private(true)` or derived from private request/response
+    // signals (`Authorization`, `Cookie`, `Set-Cookie`, or `Cache-Control: private`).
+    private_data: bool,
+    // True when admitted by a `Cache` enforcing `require_private_scope(true)`
+    // (`Cache::new_private`), forming a logical namespace disjoint from `Cache::new`.
+    private_scoped: bool,
 }
 impl CachedEntry {
     /// Create a new `CachedEntry` without outer-header provenance.
     ///
     /// Such entries conservatively bypass cache reuse until their saved context is
     /// restored with [`Self::with_outer_header_context`]. Stores should preserve entries
-    /// they receive (for example by cloning), or persist [`Self::outer_header_context`]
-    /// alongside status, headers, and body.
+    /// they receive (for example by cloning), or persist [`Self::outer_header_context`],
+    /// [`Self::has_private_data`], and [`Self::is_private_scoped`] alongside status,
+    /// headers, and body.
     pub fn new(status: Option<StatusCode>, headers: HeaderMap, body: CachedBody) -> Self {
+        let private_data = response_has_private_cache_headers(&headers);
         Self {
             status,
             headers,
             body,
             outer_headers: None,
+            private_data,
+            private_scoped: false,
         }
     }
 
@@ -855,12 +865,68 @@ impl CachedEntry {
     /// Discard older persisted entries that omitted modified names from this context.
     #[must_use]
     pub fn with_outer_header_context(mut self, context: HeaderMap) -> Self {
+        self.private_data |= response_has_private_cache_headers(&context);
         self.outer_headers = Some(Arc::new(context));
+        self
+    }
+
+    /// Returns `true` if this entry was admitted under private caching or derived from
+    /// private request/response signals (`Authorization`, `Cookie`, `Set-Cookie`, or
+    /// `Cache-Control: private`).
+    #[must_use]
+    pub fn has_private_data(&self) -> bool {
+        self.private_data
+            || response_has_private_cache_headers(&self.headers)
+            || self
+                .outer_headers
+                .as_deref()
+                .is_some_and(response_has_private_cache_headers)
+    }
+
+    /// Marks whether this entry contains private or authenticated response data.
+    ///
+    /// Entries whose [`Self::headers`] or [`Self::outer_header_context`] contain
+    /// `Set-Cookie` or `Cache-Control: private` remain marked private even if `false` is
+    /// passed.
+    #[must_use]
+    pub fn with_private_data(mut self, private_data: bool) -> Self {
+        self.private_data = private_data
+            || response_has_private_cache_headers(&self.headers)
+            || self
+                .outer_headers
+                .as_deref()
+                .is_some_and(response_has_private_cache_headers);
+        self
+    }
+
+    /// Returns `true` if this entry belongs to the isolated [`Cache::new_private`] /
+    /// [`Cache::require_private_scope`] namespace.
+    #[must_use]
+    pub fn is_private_scoped(&self) -> bool {
+        self.private_scoped
+    }
+
+    /// Marks whether this entry belongs to the isolated [`Cache::new_private`] /
+    /// [`Cache::require_private_scope`] namespace.
+    #[must_use]
+    pub fn with_private_scope(mut self, private_scoped: bool) -> Self {
+        self.private_scoped = private_scoped;
         self
     }
 
     fn matches_outer_headers(&self, current: &HeaderMap) -> bool {
         self.outer_headers.as_deref() == Some(current)
+    }
+
+    fn is_replayable(
+        &self,
+        current_outer: &HeaderMap,
+        allow_private: bool,
+        require_private_scope: bool,
+    ) -> bool {
+        self.matches_outer_headers(current_outer)
+            && self.private_scoped == require_private_scope
+            && (allow_private || !self.has_private_data())
     }
 }
 
@@ -898,6 +964,7 @@ where
     /// Skipper.
     pub skipper: Box<dyn Skipper>,
     cache_private: bool,
+    require_private_scope: bool,
     warned_unscoped_private: AtomicBool,
     max_body_bytes: Option<usize>,
     in_flight: Arc<InFlight<S::Key>>,
@@ -912,6 +979,7 @@ where
             .field("store", &self.store)
             .field("issuer", &self.issuer)
             .field("cache_private", &self.cache_private)
+            .field("require_private_scope", &self.require_private_scope)
             .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
@@ -931,10 +999,31 @@ where
             issuer,
             skipper: Box::new(skipper),
             cache_private: false,
+            require_private_scope: false,
             warned_unscoped_private: AtomicBool::new(false),
             max_body_bytes: None,
             in_flight: Arc::new(InFlight::default()),
         }
+    }
+
+    /// Creates a `Cache` configured for user- or credential-scoped private caching
+    /// (`cache_private(true)` + [`Self::require_private_scope`]`(true)`).
+    ///
+    /// Unlike calling `.cache_private(true)` on [`Self::new`]:
+    /// - If paired with an unscoped [`RequestIssuer`] (where [`CacheIssuer::is_private_scoped`] is
+    ///   `false`), `new_private` fails closed by completely bypassing cache lookup, concurrent miss
+    ///   coalescing, and storage for all requests (including anonymous requests).
+    /// - Entries stored by `new_private` live in a dedicated private-scoped namespace
+    ///   ([`CachedEntry::is_private_scoped`]), so migrating a shared or persistent [`CacheStore`]
+    ///   from a legacy unscoped `.cache_private(true)` configuration will never replay pre-existing
+    ///   entries (even authenticated responses that omitted `Set-Cookie` and `Cache-Control:
+    ///   private`) to anonymous or other users.
+    #[inline]
+    #[must_use]
+    pub fn new_private(store: S, issuer: I) -> Self {
+        Self::new(store, issuer)
+            .cache_private(true)
+            .require_private_scope(true)
     }
     /// Sets skipper and returns a new `Cache`.
     #[inline]
@@ -964,6 +1053,21 @@ where
     #[must_use]
     pub fn cache_private(mut self, cache_private: bool) -> Self {
         self.cache_private = cache_private;
+        self
+    }
+
+    /// Requires [`CacheIssuer::is_private_scoped`] to return `true` before reading from,
+    /// coalescing, or writing to the cache store, and isolates entries in a private-scoped
+    /// namespace ([`CachedEntry::is_private_scoped`]).
+    ///
+    /// When enabled (`true`), pairing the cache with an unscoped [`RequestIssuer`] fails
+    /// closed by completely bypassing cache lookup, miss coalescing, and storage for all
+    /// requests (and logging a warning once) instead of risking cross-user or legacy-entry
+    /// replay. Prefer [`Self::new_private`], which enables this guard automatically.
+    #[inline]
+    #[must_use]
+    pub fn require_private_scope(mut self, require: bool) -> Self {
+        self.require_private_scope = require;
         self
     }
 
@@ -1005,6 +1109,7 @@ fn response_is_server_error(res: &Response) -> bool {
 #[derive(Clone, Copy)]
 struct CacheAdmissionPolicy {
     cache_private: bool,
+    require_private_scope: bool,
     max_body_bytes: Option<usize>,
 }
 
@@ -1023,6 +1128,11 @@ where
     // A changed header can still contain outer values if the handler appended
     // to it. Keep the entire snapshot as a precondition for replay.
     let headers_before = res.headers().clone();
+    let request_is_private = request_has_private_cache_headers(req);
+    if !policy.cache_private && request_is_private {
+        ctrl.call_next(req, depot, res).await;
+        return (FlightOutcome::Finished, None);
+    }
     ctrl.call_next(req, depot, res).await;
     if ctrl.is_ceased() {
         // Finish the flight without publishing a response to its waiters.
@@ -1036,7 +1146,12 @@ where
         headers_before,
         policy.cache_private,
         policy.max_body_bytes,
-    ) else {
+    )
+    .map(|entry| {
+        entry
+            .with_private_data(policy.cache_private || request_is_private)
+            .with_private_scope(policy.require_private_scope)
+    }) else {
         return (FlightOutcome::Finished, None);
     };
     if let Err(e) = store.save_entry(key, cached_data.clone()).await {
@@ -1237,6 +1352,32 @@ where
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
+        let issuer_scoped = self.issuer.is_private_scoped();
+        if (self.cache_private || self.require_private_scope)
+            && !issuer_scoped
+            && !self.warned_unscoped_private.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                require_private_scope = self.require_private_scope,
+                "Cache::cache_private(true) or require_private_scope(true) is active with an \
+                 unscoped RequestIssuer; configure RequestIssuer::with_vary_header or a custom \
+                 user-scoped CacheIssuer (use Cache::new_private with a scoped issuer to enforce \
+                 fail-closed private isolation)"
+            );
+        }
+        if self.require_private_scope && !issuer_scoped {
+            // Completely bypass cache lookup, singleflight miss coalescing, and storage when
+            // private-scope isolation is required (`Cache::new_private` or
+            // `.require_private_scope(true)`) without a user-scoped issuer. Downgrading to a
+            // public lookup would still allow anonymous requests to read entries previously
+            // saved in a shared store by a legacy `.cache_private(true)` configuration (even
+            // when those responses omitted `Set-Cookie` and `Cache-Control: private`) and
+            // would risk sharing responses derived from custom auth headers across users.
+            ctrl.call_next(req, depot, res).await;
+            return;
+        }
+        let effective_cache_private = self.cache_private;
+
         if self.skipper.skipped(req, depot)
             || response_has_prepopulated_state(res)
             || request_disallows_reuse(req)
@@ -1247,20 +1388,10 @@ where
             || [IF_MATCH, IF_UNMODIFIED_SINCE, IF_NONE_MATCH, IF_MODIFIED_SINCE, IF_RANGE]
                 .iter()
                 .any(|header| req.headers().contains_key(header))
-            || (!self.cache_private && request_has_private_cache_headers(req))
+            || (!effective_cache_private && request_has_private_cache_headers(req))
         {
             ctrl.call_next(req, depot, res).await;
             return;
-        }
-        if self.cache_private
-            && !self.issuer.is_private_scoped()
-            && !self.warned_unscoped_private.swap(true, Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "Cache::cache_private(true) is active with an unscoped RequestIssuer; private or \
-                 authenticated responses may be shared across users unless RequestIssuer::with_vary_header \
-                 or a custom user-scoped CacheIssuer is configured"
-            );
         }
         let Some(key) = self.issuer.issue(req, depot).await else {
             // No cache key means "do not cache this request"; still run the rest
@@ -1270,12 +1401,13 @@ where
             return;
         };
         loop {
-            if let Some(cache) = self
-                .store
-                .load_entry(&key)
-                .await
-                .filter(|entry| entry.matches_outer_headers(res.headers()))
-            {
+            if let Some(cache) = self.store.load_entry(&key).await.filter(|entry| {
+                entry.is_replayable(
+                    res.headers(),
+                    effective_cache_private,
+                    self.require_private_scope,
+                )
+            }) {
                 respond_from_cache(res, cache);
                 ctrl.skip_rest();
                 return;
@@ -1294,10 +1426,13 @@ where
                     ) {
                         continue;
                     }
-                    if let Some(cache) = flight
-                        .entry()
-                        .filter(|entry| entry.matches_outer_headers(res.headers()))
-                    {
+                    if let Some(cache) = flight.entry().filter(|entry| {
+                        entry.is_replayable(
+                            res.headers(),
+                            effective_cache_private,
+                            self.require_private_scope,
+                        )
+                    }) {
                         respond_from_cache(res, cache);
                         ctrl.skip_rest();
                         return;
@@ -1310,7 +1445,8 @@ where
                 &self.store,
                 key,
                 CacheAdmissionPolicy {
-                    cache_private: self.cache_private,
+                    cache_private: effective_cache_private,
+                    require_private_scope: self.require_private_scope,
                     max_body_bytes: self.max_body_bytes,
                 },
                 req,
@@ -3320,5 +3456,115 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(bob.take_string().await.unwrap(), "hello:Bearer bob-token");
+
+        // `Cache::new_private` with an unscoped `RequestIssuer` fails closed and refuses to
+        // cache or leak authenticated or `Cache-Control: private` responses across users.
+        #[handler]
+        async fn private_header_only(req: &mut Request, res: &mut Response) {
+            let user = req
+                .headers()
+                .get("x-account")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("anon");
+            res.headers_mut().insert(
+                salvo_core::http::header::CACHE_CONTROL,
+                salvo_core::http::HeaderValue::from_static("private, max-age=60"),
+            );
+            res.render(format!("private:{user}"));
+        }
+
+        let unscoped_private_service = Service::new(
+            Router::new()
+                .hoop(Cache::new_private(
+                    RecordingStore::default(),
+                    RequestIssuer::new(),
+                ))
+                .push(Router::with_path("me").get(whoami))
+                .push(Router::with_path("acct").get(private_header_only)),
+        );
+        let mut r1 = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer alice", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(r1.take_string().await.unwrap(), "hello:Bearer alice");
+        let mut r2 = TestClient::get("http://localhost/me")
+            .add_header("authorization", "Bearer bob", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(r2.take_string().await.unwrap(), "hello:Bearer bob");
+
+        let mut p1 = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "alice", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(p1.take_string().await.unwrap(), "private:alice");
+        let mut p2 = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "bob", true)
+            .send(&unscoped_private_service)
+            .await;
+        assert_eq!(p2.take_string().await.unwrap(), "private:bob");
+
+        // Pre-populated entries in a shared/persistent store must NEVER be replayed when
+        // migrating from legacy `Cache::new(...).cache_private(true)` to `Cache::new_private`
+        // — including authenticated responses (`whoami`) that carry NO `Set-Cookie` and NO
+        // `Cache-Control: private` header when subsequently queried by an anonymous user!
+        let shared_store = RecordingStore::default();
+        let legacy_populate_service = Service::new(
+            Router::new()
+                .hoop(Cache::new(shared_store.clone(), RequestIssuer::new()).cache_private(true))
+                .push(Router::with_path("me").get(whoami))
+                .push(Router::with_path("acct").get(private_header_only)),
+        );
+        let mut seeded_auth = TestClient::get("http://localhost/me")
+            .add_header("authorization", "fixture-user", true)
+            .send(&legacy_populate_service)
+            .await;
+        assert_eq!(
+            seeded_auth.take_string().await.unwrap(),
+            "hello:fixture-user"
+        );
+        let mut seeded_priv = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "seeded-secret", true)
+            .send(&legacy_populate_service)
+            .await;
+        assert_eq!(
+            seeded_priv.take_string().await.unwrap(),
+            "private:seeded-secret"
+        );
+        assert_eq!(shared_store.saves(), 2);
+
+        let fail_closed_replay_service = Service::new(
+            Router::new()
+                .hoop(Cache::new_private(
+                    shared_store.clone(),
+                    RequestIssuer::new(),
+                ))
+                .push(Router::with_path("me").get(whoami))
+                .push(Router::with_path("acct").get(private_header_only)),
+        );
+        let mut anon_lookup = TestClient::get("http://localhost/me")
+            .send(&fail_closed_replay_service)
+            .await;
+        assert_eq!(
+            anon_lookup.take_string().await.unwrap(),
+            "hello:anon",
+            "anonymous request under unscoped Cache::new_private must never read legacy authenticated entry lacking Cache-Control: private"
+        );
+        assert_eq!(
+            shared_store.saves(),
+            2,
+            "unscoped Cache::new_private must completely bypass store reads and writes"
+        );
+
+        let mut unauthenticated_lookup = TestClient::get("http://localhost/acct")
+            .add_header("x-account", "fresh-viewer", true)
+            .send(&fail_closed_replay_service)
+            .await;
+        assert_eq!(
+            unauthenticated_lookup.take_string().await.unwrap(),
+            "private:fresh-viewer",
+            "pre-existing private store entry must not be replayed under unscoped Cache::new_private"
+        );
+        assert_eq!(shared_store.saves(), 2);
     }
 }

@@ -159,6 +159,14 @@ pub struct MokaStore<K> {
     inner: MokaCache<K, CachedEntry>,
 }
 
+impl<K> Clone for MokaStore<K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
 impl<K> Debug for MokaStore<K> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MokaStore").finish()
@@ -168,11 +176,22 @@ impl<K> MokaStore<K>
 where
     K: Hash + Eq + Send + Sync + Clone + 'static,
 {
-    /// Create a new `MokaStore`.
-    #[must_use] pub fn new(max_capacity: u64) -> Self {
+    /// Create a new `MokaStore` bounded by `max_capacity` cached entries.
+    ///
+    /// To bound aggregate memory by cached body + header bytes instead of entry count, use
+    /// [`Self::with_max_byte_capacity`] or [`Builder::max_byte_capacity`].
+    #[must_use]
+    pub fn new(max_capacity: u64) -> Self {
         Self {
             inner: MokaCache::new(max_capacity),
         }
+    }
+
+    /// Creates a `MokaStore` bounded by approximate total cached payload and header bytes
+    /// (`max_bytes`) rather than entry count.
+    #[must_use]
+    pub fn with_max_byte_capacity(max_bytes: u64) -> Self {
+        Self::builder().max_byte_capacity(max_bytes).build()
     }
 
     /// Returns a [`Builder`], which can build a `MokaStore`.
@@ -219,12 +238,11 @@ mod tests {
     async fn test_moka_store() {
         let store = MokaStore::new(100);
         let key = "test_key".to_owned();
-        let entry = CachedEntry {
-            status: Some(StatusCode::OK),
-            headers: HeaderMap::new(),
-            body: CachedBody::Once("test_body".into()),
-            outer_headers: None,
-        };
+        let entry = CachedEntry::new(
+            Some(StatusCode::OK),
+            HeaderMap::new(),
+            CachedBody::Once("test_body".into()),
+        );
         store.save_entry(key.clone(), entry.clone()).await.unwrap();
         let loaded_entry = store.load_entry(&key).await.unwrap();
         assert_eq!(loaded_entry.status, entry.status);
@@ -240,12 +258,11 @@ mod tests {
             .time_to_idle(Duration::from_secs(1))
             .build();
         let key = "test_key".to_owned();
-        let entry = CachedEntry {
-            status: Some(StatusCode::OK),
-            headers: HeaderMap::new(),
-            body: CachedBody::Once("test_body".into()),
-            outer_headers: None,
-        };
+        let entry = CachedEntry::new(
+            Some(StatusCode::OK),
+            HeaderMap::new(),
+            CachedBody::Once("test_body".into()),
+        );
         store.save_entry(key.clone(), entry.clone()).await.unwrap();
         let loaded_entry = store.load_entry(&key).await.unwrap();
         assert_eq!(loaded_entry.status, entry.status);
@@ -281,12 +298,11 @@ mod tests {
                 evicted_clone.store(true, Ordering::SeqCst);
             })
             .build();
-        let entry = CachedEntry {
-            status: None,
-            headers: HeaderMap::new(),
-            body: CachedBody::Once("test_body".into()),
-            outer_headers: None,
-        };
+        let entry = CachedEntry::new(
+            None,
+            HeaderMap::new(),
+            CachedBody::Once("test_body".into()),
+        );
         store.save_entry("key1".to_owned(), entry.clone()).await.unwrap();
         store.save_entry("key2".to_owned(), entry.clone()).await.unwrap();
         
@@ -327,12 +343,11 @@ mod tests {
                 evicted_clone.store(true, Ordering::SeqCst);
             })
             .build();
-        let entry = CachedEntry {
-            status: None,
-            headers: HeaderMap::new(),
-            body: CachedBody::Once("test_body".into()),
-            outer_headers: None, // 9 bytes
-        };
+        let entry = CachedEntry::new(
+            None,
+            HeaderMap::new(),
+            CachedBody::Once("test_body".into()), // 9 bytes
+        );
         store.save_entry("key1".to_owned(), entry.clone()).await.unwrap();
         store.save_entry("key2".to_owned(), entry.clone()).await.unwrap();
 
@@ -360,12 +375,11 @@ mod tests {
                 evicted_clone.store(true, Ordering::SeqCst);
             })
             .build();
-        let entry = CachedEntry {
-            status: Some(StatusCode::OK),
-            headers: HeaderMap::new(),
-            body: CachedBody::Once("0123456789".into()),
-            outer_headers: None,
-        };
+        let entry = CachedEntry::new(
+            Some(StatusCode::OK),
+            HeaderMap::new(),
+            CachedBody::Once("0123456789".into()),
+        );
         store
             .save_entry("k1".to_owned(), entry.clone())
             .await
@@ -434,5 +448,15 @@ mod tests {
             evicted.load(Ordering::SeqCst),
             "outer_headers must be counted toward max_byte_capacity"
         );
+
+        let byte_store = MokaStore::<String>::with_max_byte_capacity(4096);
+        let key = "k".to_owned();
+        let entry = CachedEntry::new(
+            Some(StatusCode::OK),
+            HeaderMap::new(),
+            CachedBody::Once("ok".into()),
+        );
+        byte_store.save_entry(key.clone(), entry).await.unwrap();
+        assert!(byte_store.load_entry(&key).await.is_some());
     }
 }
