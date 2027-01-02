@@ -150,6 +150,10 @@ pub struct TusOptions {
     /// avoid relying on request headers at all.
     pub respect_forwarded_headers: bool,
 
+    /// When `true`, `respect_forwarded_headers` fails closed (ignoring `Forwarded` and
+    /// `X-Forwarded-*`) unless an explicit `trusted_proxy_hops` count is supplied.
+    pub require_trusted_proxy_hops: bool,
+
     /// Additional headers sent in `Access-Control-Allow-Headers`.
     pub allowed_headers: Vec<String>,
 
@@ -370,22 +374,26 @@ impl TusOptions {
             normalized_path.as_str()
         };
 
+        let effective_respect_forwarded = self.respect_forwarded_headers
+            && (!self.require_trusted_proxy_hops || trusted_proxy_hops.is_some());
+
         if self.respect_forwarded_headers
             && trusted_proxy_hops.is_none()
             && ((!self.relative_location && self.canonical_origin.is_none())
                 || self.generate_url_function.is_some())
         {
             tracing::warn!(
+                require_trusted_proxy_hops = self.require_trusted_proxy_hops,
                 "Tus is configured with `respect_forwarded_headers(true)` without \
                  `trusted_proxy_hops(N)` or `canonical_origin(...)`; leftmost Forwarded / \
                  X-Forwarded-* entries can be spoofed by clients. Configure \
-                 `Tus::trusted_proxy_hops(N)` or `Tus::absolute_location(\"https://your.host\")`."
+                 `Tus::respect_forwarded_headers_with_hops(N)` or `Tus::absolute_location(\"https://your.host\")`."
             );
         }
 
         let HostProto { proto, host } = Self::extract_host_and_proto(
             req.headers(),
-            self.respect_forwarded_headers,
+            effective_respect_forwarded,
             trusted_proxy_hops,
             HostProto {
                 proto: req.scheme().as_str(),
@@ -485,6 +493,7 @@ impl Default for TusOptions {
             relative_location: true,
             canonical_origin: None,
             respect_forwarded_headers: false,
+            require_trusted_proxy_hops: false,
             allowed_headers: vec![],
             exposed_headers: vec![],
             allowed_credentials: false,
@@ -1298,5 +1307,55 @@ mod tests {
             .unwrap();
         assert_eq!(url, "https://uploads.example/tus-files/id1");
         assert!(logs_contain("trusted_proxy_hops"));
+    }
+
+    #[test]
+    fn require_trusted_proxy_hops_ignores_spoofed_forwarded_headers_when_hops_unset() {
+        let strict_options = TusOptions {
+            relative_location: false,
+            respect_forwarded_headers: true,
+            require_trusted_proxy_hops: true,
+            ..TusOptions::default()
+        };
+        let mut req = Request::default();
+        req.headers_mut()
+            .insert("host", "origin.example".parse().unwrap());
+        req.headers_mut().insert(
+            "x-forwarded-host",
+            "evil.example, proxy.example".parse().unwrap(),
+        );
+        req.headers_mut()
+            .insert("x-forwarded-proto", "https, https".parse().unwrap());
+
+        // Without `trusted_proxy_hops`, `require_trusted_proxy_hops: true` fails closed to direct
+        // Host.
+        assert_eq!(
+            strict_options
+                .generate_upload_url_with_trusted_hops(&mut req, "id1", None)
+                .unwrap(),
+            "http://origin.example/tus-files/id1"
+        );
+        // With `trusted_proxy_hops = Some(1)`, selects the rightmost proxy hop (`proxy.example`).
+        assert_eq!(
+            strict_options
+                .generate_upload_url_with_trusted_hops(&mut req, "id1", Some(1))
+                .unwrap(),
+            "https://proxy.example/tus-files/id1"
+        );
+
+        let tus = crate::Tus::new().respect_forwarded_headers_with_hops(1);
+        assert!(tus.options.respect_forwarded_headers);
+        assert!(tus.options.require_trusted_proxy_hops);
+        assert_eq!(tus.trusted_proxy_hops, Some(1));
+
+        let store = crate::stores::DiskStore::with_limits(
+            "./tmp-tus-test",
+            256,
+            std::time::Duration::from_secs(3600),
+        );
+        assert!(crate::stores::DataStore::has_extension(
+            &store,
+            crate::Extension::Expiration
+        ));
     }
 }

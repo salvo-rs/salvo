@@ -178,6 +178,24 @@ impl DiskStore {
         }
     }
 
+    /// Creates a bounded [`DiskStore`] rooted at `root` with an active-upload quota
+    /// (`max_uploads`) and unfinished-upload `expiration` window configured up front.
+    ///
+    /// Pair with [`Tus::spawn_cleanup_task`](crate::Tus::spawn_cleanup_task) or
+    /// [`Self::spawn_cleanup_task`] to reclaim expired partial uploads periodically in the
+    /// background.
+    #[must_use]
+    pub fn with_limits(
+        root: impl Into<PathBuf>,
+        max_uploads: usize,
+        expiration: std::time::Duration,
+    ) -> Self {
+        Self::new()
+            .disk_root(root)
+            .max_uploads(max_uploads)
+            .expiration(expiration)
+    }
+
     /// Sets the local disk root directory where uploaded files are written.
     ///
     /// Defaults to `./tus-upload-files`.

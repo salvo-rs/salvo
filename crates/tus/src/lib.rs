@@ -359,9 +359,34 @@ impl Tus {
 
     /// Controls whether `Forwarded` and `X-Forwarded-*` headers are consulted when
     /// generating absolute `Location` URLs without a `canonical_origin`.
+    ///
+    /// Prefer [`Self::respect_forwarded_headers_with_hops`] so trusted proxy hop selection
+    /// is always configured atomically alongside forwarded-header parsing.
     #[must_use]
     pub fn respect_forwarded_headers(mut self, yes: bool) -> Self {
         self.options.respect_forwarded_headers = yes;
+        self
+    }
+
+    /// Atomically enables [`Self::respect_forwarded_headers`] (`hops > 0`), sets
+    /// [`Self::trusted_proxy_hops`]`(hops)`, and enforces fail-closed hop checking via
+    /// [`Self::require_trusted_proxy_hops`]`(true)`.
+    ///
+    /// Passing `0` disables forwarded-header overrides.
+    #[must_use]
+    pub fn respect_forwarded_headers_with_hops(mut self, hops: usize) -> Self {
+        self.options.respect_forwarded_headers = hops > 0;
+        self.options.require_trusted_proxy_hops = true;
+        self.trusted_proxy_hops = Some(hops);
+        self
+    }
+
+    /// When enabled (`true`), [`Self::respect_forwarded_headers`] fails closed and ignores
+    /// `Forwarded` / `X-Forwarded-*` headers unless an explicit positive
+    /// [`Self::trusted_proxy_hops`] count was also configured.
+    #[must_use]
+    pub fn require_trusted_proxy_hops(mut self, require: bool) -> Self {
+        self.options.require_trusted_proxy_hops = require;
         self
     }
 
