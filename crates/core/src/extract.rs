@@ -132,6 +132,9 @@ pub trait Extractible<'ex> {
 fn classify_fatal_parse_error(parse_err: &ParseError) -> Option<ParseError> {
     match parse_err {
         ParseError::PayloadTooLarge => Some(ParseError::PayloadTooLarge),
+        ParseError::QueryFieldsExceeded { limit } => {
+            Some(ParseError::QueryFieldsExceeded { limit: *limit })
+        }
         ParseError::Io(e) => Some(ParseError::other(e.to_string())),
         ParseError::Hyper(e) => Some(ParseError::other(e.to_string())),
         #[cfg(feature = "multipart")]

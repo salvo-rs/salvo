@@ -45,6 +45,7 @@ pub struct Service {
     reject_encoded_backslashes: bool,
     enforce_sni_host_match: bool,
     require_tls_sni: bool,
+    max_query_fields: usize,
     compiled_state: OnceLock<Arc<HyperHandlerState>>,
 }
 
@@ -62,6 +63,7 @@ impl Debug for Service {
             )
             .field("enforce_sni_host_match", &self.enforce_sni_host_match)
             .field("require_tls_sni", &self.require_tls_sni)
+            .field("max_query_fields", &self.max_query_fields)
             .finish()
     }
 }
@@ -86,6 +88,7 @@ impl Service {
             reject_encoded_backslashes: true,
             enforce_sni_host_match: true,
             require_tls_sni: false,
+            max_query_fields: crate::http::request::DEFAULT_MAX_QUERY_FIELDS,
             compiled_state: OnceLock::new(),
         }
     }
@@ -264,6 +267,23 @@ impl Service {
         self
     }
 
+    /// Sets the maximum number of query key-value pairs accepted per request at service
+    /// ingress (defaults to [`DEFAULT_MAX_QUERY_FIELDS`](crate::http::DEFAULT_MAX_QUERY_FIELDS),
+    /// `2_048`).
+    ///
+    /// Requests whose query string contains more than `max_query_fields` pairs are rejected
+    /// upfront with `400 Bad Request` instead of truncating trailing parameters, ensuring
+    /// middleware, handlers, and downstream proxies never observe divergent views of the
+    /// query string. Pass `usize::MAX` to disable this service-wide limit (individual routes
+    /// can still enforce tighter bounds via [`MaxQueryFields`](crate::http::MaxQueryFields)).
+    #[inline]
+    #[must_use]
+    pub fn max_query_fields(mut self, max_query_fields: usize) -> Self {
+        self.compiled_state = OnceLock::new();
+        self.max_query_fields = max_query_fields;
+        self
+    }
+
     /// Enables strict ingress validation across path normalization and TLS SNI alignment
     /// (already active by default on [`Self::new`]):
     ///
@@ -319,6 +339,7 @@ impl Service {
                     reject_encoded_backslashes: self.reject_encoded_backslashes,
                     enforce_sni_host_match: self.enforce_sni_host_match,
                     require_tls_sni: self.require_tls_sni,
+                    max_query_fields: self.max_query_fields,
                 })
             })
             .clone()
@@ -385,12 +406,14 @@ pub(crate) struct HyperHandlerState {
     pub(crate) reject_encoded_backslashes: bool,
     pub(crate) enforce_sni_host_match: bool,
     pub(crate) require_tls_sni: bool,
+    pub(crate) max_query_fields: usize,
 }
 
 enum RouteMiss {
     InvalidAuthority,
     MisdirectedRequest,
     InvalidPath,
+    TooManyQueryFields,
     NotFound,
     MethodNotAllowed(Vec<Method>),
 }
@@ -511,6 +534,10 @@ impl HyperHandlerState {
             && has_sni_host_mismatch(req, conn, self.require_tls_sni)
         {
             return Err(RouteMiss::MisdirectedRequest);
+        }
+        if crate::http::request::query_fields_exceed(req.raw_uri().query(), req.max_query_fields())
+        {
+            return Err(RouteMiss::TooManyQueryFields);
         }
         let (result, mut params) = match &self.compiled_router {
             RoutingPlan::Full(compiled) => {
@@ -703,6 +730,9 @@ impl HyperHandler {
         let conn_ctrl = self.conn_ctrl.clone();
         req.local_addr = self.local_addr.clone();
         req.remote_addr = self.remote_addr.clone();
+        if req.max_query_fields.is_none() {
+            req.max_query_fields = Some(state.max_query_fields);
+        }
         // Expose the connection control inline on the request so protocol-upgrade handlers
         // (e.g. WebSocket) and `Request::tls_info` can inspect it without allocating an
         // `http::Extensions` map on every request.
@@ -741,6 +771,9 @@ impl HyperHandler {
                             "request host does not match TLS SNI",
                         ),
                         RouteMiss::InvalidPath => (StatusCode::BAD_REQUEST, "invalid request path"),
+                        RouteMiss::TooManyQueryFields => {
+                            (StatusCode::BAD_REQUEST, "too many query parameters")
+                        }
                         RouteMiss::NotFound => (StatusCode::NOT_FOUND, ""),
                         RouteMiss::MethodNotAllowed(methods) => {
                             allowed = methods;
@@ -2552,5 +2585,168 @@ mod tests {
             permissive.handle(sni_mismatch).await.status_code,
             Some(StatusCode::OK)
         );
+    }
+
+    #[tokio::test]
+    async fn query_field_limits_reject_excess_and_honor_service_and_route_overrides() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use serde::Deserialize;
+
+        use crate::extract::{Extractible as _, QueryParam};
+        use crate::http::{DEFAULT_MAX_QUERY_FIELDS, MaxQueryFields, ParseError};
+        use crate::prelude::Extractible;
+        use crate::test::{ResponseExt, TestClient};
+
+        fn build_query(count: usize) -> String {
+            (0..count)
+                .map(|idx| format!("k{idx}=v{idx}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        }
+
+        let handler_executed = Arc::new(AtomicBool::new(false));
+        let flag = handler_executed.clone();
+        struct TailProbe(Arc<AtomicBool>);
+        #[crate::async_trait]
+        impl Handler for TailProbe {
+            async fn handle(
+                &self,
+                req: &mut Request,
+                _depot: &mut Depot,
+                res: &mut Response,
+                _ctrl: &mut FlowCtrl,
+            ) {
+                self.0.store(true, Ordering::SeqCst);
+                let total = req.queries().len();
+                let last_key = format!("k{}", total.saturating_sub(1));
+                let last = req.query::<String>(&last_key).unwrap_or_default();
+                res.render(format!("{total}:{last}"));
+            }
+        }
+
+        // 1. Default Service limit (2_048): exact boundary succeeds without truncating the last
+        //    parameter; 2_049 is rejected upfront with 400 Bad Request before handlers execute.
+        let default_service = Service::new(Router::with_path("search").get(TailProbe(flag)));
+        let exact_query = build_query(DEFAULT_MAX_QUERY_FIELDS);
+        let mut exact_res = TestClient::get(format!("http://localhost/search?{exact_query}"))
+            .send(&default_service)
+            .await;
+        assert_eq!(exact_res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            exact_res.take_string().await.unwrap(),
+            format!(
+                "{DEFAULT_MAX_QUERY_FIELDS}:v{}",
+                DEFAULT_MAX_QUERY_FIELDS - 1
+            )
+        );
+
+        handler_executed.store(false, Ordering::SeqCst);
+        let over_query = build_query(DEFAULT_MAX_QUERY_FIELDS + 1);
+        let over_res = TestClient::get(format!("http://localhost/search?{over_query}"))
+            .send(&default_service)
+            .await;
+        assert_eq!(over_res.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(
+            !handler_executed.load(Ordering::SeqCst),
+            "over-limit query must be rejected before route/proxy handlers execute"
+        );
+
+        // 2. Custom `Service::max_query_fields`: 0 rejects non-empty queries, custom raised limit
+        //    accepts > 2_048, and `MaxQueryFields` middleware can tighten a specific route.
+        #[handler]
+        async fn echo_count(req: &mut Request) -> String {
+            req.queries().len().to_string()
+        }
+
+        let zero_service = Service::new(Router::new().get(echo_count)).max_query_fields(0);
+        for empty_url in ["http://localhost/", "http://localhost/?"] {
+            let mut ok = TestClient::get(empty_url).send(&zero_service).await;
+            assert_eq!(ok.status_code, Some(StatusCode::OK));
+            assert_eq!(ok.take_string().await.unwrap(), "0");
+        }
+        let non_empty = TestClient::get("http://localhost/?a=1")
+            .send(&zero_service)
+            .await;
+        assert_eq!(non_empty.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let raised_service = Service::new(
+            Router::new()
+                .push(Router::with_path("wide").get(echo_count))
+                .push(
+                    Router::with_path("strict")
+                        .hoop(MaxQueryFields::new(2))
+                        .get(echo_count),
+                ),
+        )
+        .max_query_fields(2_500);
+
+        let wide_ok = TestClient::get(format!("http://localhost/wide?{}", build_query(2_500)))
+            .send(&raised_service)
+            .await;
+        assert_eq!(wide_ok.status_code, Some(StatusCode::OK));
+        let wide_over = TestClient::get(format!("http://localhost/wide?{}", build_query(2_501)))
+            .send(&raised_service)
+            .await;
+        assert_eq!(wide_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        let strict_ok = TestClient::get("http://localhost/strict?a=1&b=2")
+            .send(&raised_service)
+            .await;
+        assert_eq!(strict_ok.status_code, Some(StatusCode::OK));
+        let strict_over = TestClient::get("http://localhost/strict?a=1&b=2&c=3")
+            .send(&raised_service)
+            .await;
+        assert_eq!(strict_over.status_code, Some(StatusCode::BAD_REQUEST));
+
+        // 3. Direct Request extraction APIs (`try_queries`, `try_query`, `QueryParam`,
+        //    `Option<QueryParam>`, `Extractible`, `Option<Extractible>`) fail explicitly instead of
+        //    silently truncating or collapsing to `None`.
+        #[derive(Debug, Deserialize, Extractible)]
+        #[salvo(extract(default_source(from = "query")))]
+        struct FilterQuery {
+            k0: String,
+        }
+
+        let mut req = TestClient::get("http://localhost/items?k0=v0&k1=v1&k2=v2").build();
+        req.set_max_query_fields(2);
+        assert!(matches!(
+            req.try_queries(),
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            req.try_query::<String>("k0"),
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(req.queries().is_empty());
+
+        let mut depot = Depot::new();
+        assert!(matches!(
+            QueryParam::<String, true>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            QueryParam::<String, false>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            Option::<QueryParam<String>>::extract_with_arg(&mut req, &mut depot, "k0").await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            req.extract::<FilterQuery>(&mut depot).await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+        assert!(matches!(
+            Option::<FilterQuery>::extract(&mut req, &mut depot).await,
+            Err(ParseError::QueryFieldsExceeded { limit: 2 })
+        ));
+
+        // Raising the per-request limit clears the earlier limit failure cleanly.
+        req.set_max_query_fields(3);
+        let parsed: FilterQuery = req.extract(&mut depot).await.unwrap();
+        assert_eq!(parsed.k0, "v0");
+        assert_eq!(req.try_query::<String>("k2").unwrap(), "v2");
     }
 }

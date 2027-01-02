@@ -282,6 +282,87 @@ impl Handler for SecureMaxSize {
     }
 }
 
+/// Default maximum number of query key-value pairs accepted per request (`2_048`).
+pub const DEFAULT_MAX_QUERY_FIELDS: usize = 2_048;
+
+/// Middleware for configuring the maximum number of query key-value pairs
+/// permitted on a [`Request`].
+///
+/// Requests exceeding this limit are rejected with `400 Bad Request` rather than
+/// silently truncating trailing query parameters.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct MaxQueryFields(
+    /// Maximum number of query key-value pairs allowed on the request.
+    pub usize,
+);
+
+impl MaxQueryFields {
+    /// Creates middleware enforcing `max_fields` query key-value pairs.
+    ///
+    /// Pass `usize::MAX` to disable the query parameter count bound.
+    #[must_use]
+    pub const fn new(max_fields: usize) -> Self {
+        Self(max_fields)
+    }
+}
+
+#[async_trait]
+impl Handler for MaxQueryFields {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        _depot: &mut Depot,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        req.set_max_query_fields(self.0);
+        if let Err(err) = req.try_queries() {
+            res.render(err.into_status_error());
+            ctrl.skip_rest();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedQueries {
+    pub(crate) fields: MultiMap<String, String>,
+    pub(crate) count: usize,
+    pub(crate) mutated: bool,
+}
+
+pub(crate) fn query_fields_exceed(raw_query: Option<&str>, max_fields: usize) -> bool {
+    let Some(query) = raw_query else {
+        return false;
+    };
+    if max_fields == usize::MAX {
+        return false;
+    }
+    query
+        .as_bytes()
+        .split(|&b| b == b'&')
+        .filter(|part| !part.is_empty())
+        .take(max_fields.saturating_add(1))
+        .count()
+        > max_fields
+}
+
+fn parse_bounded_queries(raw_query: Option<&str>, limit: usize) -> Result<CachedQueries, usize> {
+    let mut fields = MultiMap::new();
+    let mut count = 0usize;
+    for (k, v) in form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
+        count = count.saturating_add(1);
+        if count > limit {
+            return Err(limit);
+        }
+        fields.insert(k.into_owned(), v.into_owned());
+    }
+    Ok(CachedQueries {
+        fields,
+        count,
+        mutated: false,
+    })
+}
+
 /// Represents an HTTP request.
 ///
 /// Stores all the properties of the client's request including URI, headers, body,
@@ -357,7 +438,7 @@ pub struct Request {
 
     pub(crate) params: PathParams,
 
-    pub(crate) queries: OnceLock<MultiMap<String, String>>,
+    pub(crate) queries: OnceLock<Result<CachedQueries, usize>>,
     pub(crate) form_data: tokio::sync::OnceCell<FormData>,
     pub(crate) payload: tokio::sync::OnceCell<Bytes>,
     // Set before a parsing helper takes the stream, including across cancellation.
@@ -372,6 +453,7 @@ pub struct Request {
     pub(crate) remote_addr: SocketAddr,
 
     pub(crate) secure_max_size: Option<usize>,
+    pub(crate) max_query_fields: Option<usize>,
     pub(crate) form_limits: FormLimits,
     #[cfg(feature = "matched-path")]
     pub(crate) matched_path: MatchedPath,
@@ -501,6 +583,7 @@ impl Request {
             local_addr: SocketAddr::Unknown,
             remote_addr: SocketAddr::Unknown,
             secure_max_size: None,
+            max_query_fields: None,
             form_limits: FormLimits::default(),
             #[cfg(feature = "matched-path")]
             matched_path: Default::default(),
@@ -561,6 +644,7 @@ impl Request {
             scheme,
             has_explicit_scheme: true,
             secure_max_size: None,
+            max_query_fields: None,
             form_limits: FormLimits::default(),
             #[cfg(feature = "matched-path")]
             matched_path: Default::default(),
@@ -1605,21 +1689,94 @@ impl Request {
     }
 
     /// Get queries reference.
+    ///
+    /// Prefer [`try_queries()`](Self::try_queries) when validating uninspected
+    /// requests directly so exceeding [`max_query_fields()`](Self::max_query_fields)
+    /// is surfaced as [`ParseError::QueryFieldsExceeded`]. Requests dispatched
+    /// through [`Service`](crate::Service) or [`MaxQueryFields`] are rejected
+    /// with `400 Bad Request` before handlers execute whenever the query
+    /// parameter count exceeds the configured limit.
     pub fn queries(&self) -> &MultiMap<String, String> {
-        const DEFAULT_MAX_QUERY_FIELDS: usize = 2_048;
-        self.queries.get_or_init(|| {
-            form_urlencoded::parse(self.uri.query().unwrap_or_default().as_bytes())
-                .into_owned()
-                .take(DEFAULT_MAX_QUERY_FIELDS)
-                .collect()
-        })
+        static EMPTY_QUERIES: OnceLock<MultiMap<String, String>> = OnceLock::new();
+        self.try_queries()
+            .unwrap_or_else(|_| EMPTY_QUERIES.get_or_init(MultiMap::new))
     }
+
+    /// Fallibly parse and return the query parameter map, returning
+    /// [`ParseError::QueryFieldsExceeded`] if the query string contains more
+    /// key-value pairs than [`max_query_fields()`](Self::max_query_fields).
+    pub fn try_queries(&self) -> ParseResult<&MultiMap<String, String>> {
+        let limit = self.max_query_fields();
+        match self
+            .queries
+            .get_or_init(|| parse_bounded_queries(self.uri.query(), limit))
+        {
+            Ok(cached) if !cached.mutated && cached.count > limit => {
+                Err(ParseError::QueryFieldsExceeded { limit })
+            }
+            Ok(cached) => Ok(&cached.fields),
+            Err(_) => Err(ParseError::QueryFieldsExceeded { limit }),
+        }
+    }
+
+    /// Returns the maximum number of query key-value pairs permitted on this request.
+    ///
+    /// Defaults to [`DEFAULT_MAX_QUERY_FIELDS`] (`2_048`).
+    #[inline]
+    #[must_use]
+    pub fn max_query_fields(&self) -> usize {
+        self.max_query_fields.unwrap_or(DEFAULT_MAX_QUERY_FIELDS)
+    }
+
+    /// Sets the maximum number of query key-value pairs permitted on this request.
+    ///
+    /// Pass `usize::MAX` to disable the query parameter count limit for this request.
+    #[inline]
+    pub fn set_max_query_fields(&mut self, max_fields: usize) {
+        self.max_query_fields = Some(max_fields);
+        if matches!(self.queries.get(), Some(Err(failed_limit)) if max_fields > *failed_limit) {
+            self.queries = OnceLock::new();
+        }
+    }
+
+    pub(crate) fn query_limit_error(&self) -> Option<ParseError> {
+        let limit = self.max_query_fields();
+        match self.queries.get()? {
+            Ok(cached) if !cached.mutated && cached.count > limit => {
+                Some(ParseError::QueryFieldsExceeded { limit })
+            }
+            Err(_) => Some(ParseError::QueryFieldsExceeded { limit }),
+            Ok(_) => None,
+        }
+    }
+
     /// Get mutable queries reference.
     pub fn queries_mut(&mut self) -> &mut MultiMap<String, String> {
-        let _ = self.queries();
-        self.queries
+        let limit = self.max_query_fields();
+        if self.queries.get().is_none() {
+            let init =
+                parse_bounded_queries(self.uri.query(), limit).unwrap_or_else(|_| CachedQueries {
+                    fields: MultiMap::new(),
+                    count: 0,
+                    mutated: true,
+                });
+            let _ = self.queries.set(Ok(init));
+        }
+        if matches!(self.queries.get(), Some(Err(_))) {
+            self.queries = OnceLock::new();
+            let _ = self.queries.set(Ok(CachedQueries {
+                fields: MultiMap::new(),
+                count: 0,
+                mutated: true,
+            }));
+        }
+        let cached = self
+            .queries
             .get_mut()
-            .expect("queries should be initialized")
+            .and_then(|res| res.as_mut().ok())
+            .expect("queries should be initialized");
+        cached.mutated = true;
+        &mut cached.fields
     }
 
     /// Gets a query parameter value by key, deserializing it to type `T`.
@@ -1656,7 +1813,7 @@ impl Request {
     where
         T: Deserialize<'de>,
     {
-        self.queries()
+        self.try_queries()?
             .get_vec(key)
             .ok_or(ParseError::NotExist)
             .and_then(|vs| from_str_multi_val_with_key(key, vs).map_err(Into::into))
@@ -1755,7 +1912,7 @@ impl Request {
     where
         T: Deserialize<'de>,
     {
-        if self.queries().contains_key(key) {
+        if self.try_queries()?.contains_key(key) {
             self.try_query(key)
         } else {
             self.try_form(key).await
@@ -2136,7 +2293,7 @@ impl Request {
     where
         T: Deserialize<'de>,
     {
-        let queries = self.queries().iter_all();
+        let queries = self.try_queries()?.iter_all();
         from_str_multi_map(queries).map_err(ParseError::Deserialize)
     }
 

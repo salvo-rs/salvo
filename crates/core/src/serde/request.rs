@@ -94,7 +94,15 @@ where
     if metadata.has_deny_unknown_fields() {
         deserializer.check_unknown_fields()?;
     }
-    Ok(deserialize_with_path(deserializer)?)
+    match deserialize_with_path(deserializer) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if let Some(limit_err) = req.query_limit_error() {
+                return Err(limit_err);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 // JSON member names can borrow the input when unescaped, but need owned storage
@@ -366,7 +374,7 @@ impl<'de> RequestDeserializer<'de> {
         }
 
         if deny_query {
-            for key in self.request.queries().keys() {
+            for key in self.request.try_queries()?.keys() {
                 if !allowed_query.iter().any(|allowed| allowed == key.as_str()) {
                     return Err(unknown_field_parse_error(key, &allowed_query));
                 }
@@ -507,7 +515,7 @@ impl<'de> RequestDeserializer<'de> {
                     }
                 }
                 SourceFrom::Query => {
-                    let queries = self.request.queries();
+                    let queries = self.request.try_queries().map_err(ValError::custom)?;
                     let mut query_name = field_name;
                     let mut value = queries.get_vec(field_name);
                     if value.is_none() {

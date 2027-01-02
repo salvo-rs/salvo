@@ -99,12 +99,13 @@ where
         _depot: &'ex mut Depot,
         arg: &str,
     ) -> Result<Self, ParseError> {
-        let value = req.query::<T>(arg).ok_or_else(|| {
-            ParseError::other(format!(
+        match req.try_query::<T>(arg) {
+            Ok(value) => Ok(Self(Some(value))),
+            Err(err @ ParseError::QueryFieldsExceeded { .. }) => Err(err),
+            Err(_) => Err(ParseError::other(format!(
                 "query parameter {arg} not found or convert to type failed"
-            ))
-        })?;
-        Ok(Self(Some(value)))
+            ))),
+        }
     }
 }
 impl<'ex, T> Extractible<'ex> for QueryParam<T, false>
@@ -127,6 +128,7 @@ where
         _depot: &'ex mut Depot,
         arg: &str,
     ) -> Result<Self, ParseError> {
+        let _ = req.try_queries()?;
         Ok(Self(req.query(arg)))
     }
 }

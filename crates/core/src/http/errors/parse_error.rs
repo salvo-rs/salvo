@@ -22,6 +22,12 @@ pub enum ParseError {
     /// Request payload exceeds the configured maximum size.
     #[error("payload too large")]
     PayloadTooLarge,
+    /// Request URI query string contains more parameters than the configured limit.
+    #[error("query parameter count exceeds limit of {limit}")]
+    QueryFieldsExceeded {
+        /// Maximum number of query key-value pairs permitted.
+        limit: usize,
+    },
     /// The Hyper request did not have a valid Content-Type header.
     #[error("the request did not have a valid Content-Type header")]
     InvalidContentType,
@@ -145,6 +151,9 @@ impl ParseError {
     pub(crate) fn into_status_error(self) -> StatusError {
         let status = match &self {
             Self::PayloadTooLarge => StatusError::payload_too_large(),
+            Self::QueryFieldsExceeded { .. } => StatusError::bad_request()
+                .brief("too many query parameters")
+                .detail(self.to_string()),
             _ => StatusError::bad_request()
                 .brief("parse http data failed")
                 .detail(self.to_string()),
