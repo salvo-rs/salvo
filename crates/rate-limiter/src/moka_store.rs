@@ -1,9 +1,8 @@
-use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::hash::Hash;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use moka::Expiry;
@@ -35,7 +34,7 @@ where
     time_to_idle: Option<Duration>,
     max_capacity: Option<u64>,
     next_seq: AtomicU64,
-    expirations: Mutex<BinaryHeap<Reverse<ExpEntry<K>>>>,
+    expirations: Arc<Mutex<BTreeMap<(Instant, u64), K>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,35 +43,6 @@ struct StoredGuard<G> {
     retain_for: Duration,
     expires_at: Option<Instant>,
     seq: u64,
-}
-
-#[derive(Debug)]
-struct ExpEntry<K> {
-    expires_at: Instant,
-    seq: u64,
-    key: K,
-}
-
-impl<K> PartialEq for ExpEntry<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.expires_at == other.expires_at && self.seq == other.seq
-    }
-}
-
-impl<K> Eq for ExpEntry<K> {}
-
-impl<K> PartialOrd for ExpEntry<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<K> Ord for ExpEntry<K> {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.expires_at
-            .cmp(&other.expires_at)
-            .then_with(|| self.seq.cmp(&other.seq))
-    }
 }
 
 #[derive(Debug)]
@@ -143,15 +113,26 @@ where
     /// retention deadline. The capacity limit can still evict guards earlier.
     #[must_use]
     pub fn with_capacity_and_time_to_idle(max_capacity: u64, time_to_idle: Duration) -> Self {
+        let expirations: Arc<Mutex<BTreeMap<(Instant, u64), K>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let listener_expirations = Arc::clone(&expirations);
         Self {
             inner: MokaCache::builder()
                 .max_capacity(max_capacity)
                 .expire_after(GuardExpiry { time_to_idle })
+                .eviction_listener(move |_key, value: StoredGuard<G>, _cause| {
+                    if let Some(expires_at) = value.expires_at {
+                        listener_expirations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&(expires_at, value.seq));
+                    }
+                })
                 .build(),
             time_to_idle: Some(time_to_idle),
             max_capacity: Some(max_capacity),
             next_seq: AtomicU64::new(1),
-            expirations: Mutex::new(BinaryHeap::new()),
+            expirations,
         }
     }
 
@@ -169,8 +150,15 @@ where
             time_to_idle: None,
             max_capacity: None,
             next_seq: AtomicU64::new(1),
-            expirations: Mutex::new(BinaryHeap::new()),
+            expirations: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn hard_expiration_index_cap(max_capacity: u64) -> usize {
+        usize::try_from(max_capacity)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2)
+            .max(OPPORTUNISTIC_EXPIRED_SWEEP_BATCH)
     }
 
     async fn reclaim_expired(&self, now: Instant) {
@@ -185,16 +173,16 @@ where
         };
         let mut due = Vec::new();
         {
-            let mut heap = self.expirations.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.expirations.lock().unwrap_or_else(|e| e.into_inner());
             while due.len() < max_pops {
-                let Some(Reverse(top)) = heap.peek() else {
+                let Some((&(expires_at, _), _)) = index.first_key_value() else {
                     break;
                 };
-                if top.expires_at > now {
+                if expires_at > now {
                     break;
                 }
-                if let Some(Reverse(entry)) = heap.pop() {
-                    due.push(entry);
+                if let Some((( _exp, seq), key)) = index.pop_first() {
+                    due.push((seq, key));
                 }
             }
         }
@@ -204,52 +192,34 @@ where
             }
             return;
         }
-        let mut requeue = Vec::new();
-        for item in due {
-            let key_for_requeue = item.key.clone();
-            let key_for_invalidate = item.key.clone();
-            let mut refreshed_target: Option<(Instant, u64)> = None;
-            let refreshed_out = &mut refreshed_target;
-            let mut saw_none = false;
-            let saw_none_out = &mut saw_none;
+        for (item_seq, key) in due {
+            // Perform all removals strictly inside Moka's per-key serialized computation
+            // (`ValueInitializer` waiter lock). When `GuardExpiry` has already hidden an
+            // expired entry, Moka passes `current = None` while the expired node still
+            // occupies a table/policy slot until invalidated; returning `Op::Remove` on
+            // `None` runs `invalidate_with_hash` under the same per-key lock without
+            // risking a post-lock clobber of a concurrently inserted fresh guard (which
+            // would instead appear as `Some(existing)` with a newer `seq` and future
+            // `expires_at`, returning `Op::Nop`).
             let _ = self
                 .inner
-                .entry(item.key)
+                .entry(key)
                 .and_compute_with(|current| async move {
                     let Some(existing) = current else {
-                        *saw_none_out = true;
-                        return compute::Op::Nop;
+                        return compute::Op::Remove;
                     };
                     let val = existing.value();
-                    if val.seq == item.seq || val.expires_at.is_some_and(|exp| exp <= now) {
+                    if val.seq == item_seq || val.expires_at.is_some_and(|exp| exp <= now) {
                         compute::Op::Remove
                     } else {
-                        if let Some(later) = val.expires_at {
-                            *refreshed_out = Some((later, val.seq));
-                        }
                         compute::Op::Nop
                     }
                 })
                 .await;
-            if saw_none {
-                self.inner.invalidate(&key_for_invalidate).await;
-            } else if let Some((later, seq)) = refreshed_target {
-                requeue.push(ExpEntry {
-                    expires_at: later,
-                    seq,
-                    key: key_for_requeue,
-                });
-            }
         }
-        if !requeue.is_empty() {
-            let mut heap = self.expirations.lock().unwrap_or_else(|e| e.into_inner());
-            for entry in requeue {
-                heap.push(Reverse(entry));
-            }
-        }
-        // Always flush Moka's pending maintenance tasks whenever expired entries were popped,
-        // even if `GuardExpiry` already hid them as `None` during `and_compute_with`, so their
-        // physical capacity slots are reclaimed before inserting new keys.
+        // Flush Moka's pending maintenance tasks (including entries already hidden by
+        // `GuardExpiry` and queued eviction-listener callbacks) so physical capacity slots
+        // are freed before inserting new keys.
         self.inner.run_pending_tasks().await;
     }
 }
@@ -277,19 +247,25 @@ where
         // slot instead of allocating an Arc<AtomicBool> for every verification.
         let mut allowed = false;
         let allowed_out = &mut allowed;
-        let mut new_expiration: Option<(Instant, u64)> = None;
-        let new_exp_out = &mut new_expiration;
+        let mut need_flush_evictions = false;
+        let flush_out = &mut need_flush_evictions;
         let tti = self.time_to_idle;
+        let max_capacity = self.max_capacity;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let key_for_heap = key.clone();
+        let key_for_index = key.clone();
+        let expirations = &self.expirations;
 
         let result = self
             .inner
             .entry(key)
             .and_compute_with(|entry| async move {
-                let was_absent = entry.is_none();
-                let mut guard =
-                    entry.map_or_else(|| refer.clone(), |entry| entry.into_value().guard);
+                let (mut guard, prev_exp) = match entry {
+                    Some(existing) => {
+                        let old = existing.into_value();
+                        (old.guard, old.expires_at.map(|exp| (exp, old.seq)))
+                    }
+                    None => (refer.clone(), None),
+                };
                 let verified = guard.verify(quota).await;
                 let (retain_for, expires_at) = if let Some(time_to_idle) = tti {
                     // retain_until() is expressed in whole Unix seconds. Retain through
@@ -304,8 +280,23 @@ where
                     let retain_for = Duration::from_secs(seconds as u64);
                     let ttl = retain_for.max(time_to_idle);
                     let expires_at = Instant::now().checked_add(ttl);
-                    if was_absent && let Some(exp) = expires_at {
-                        *new_exp_out = Some((exp, seq));
+                    {
+                        let mut index = expirations.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev_key) = prev_exp {
+                            index.remove(&prev_key);
+                        }
+                        if let Some(exp) = expires_at {
+                            index.insert((exp, seq), key_for_index);
+                        }
+                        if let Some(cap) = max_capacity {
+                            let hard_cap = Self::hard_expiration_index_cap(cap);
+                            if index.len() > hard_cap {
+                                *flush_out = true;
+                                while index.len() > hard_cap {
+                                    let _ = index.pop_last();
+                                }
+                            }
+                        }
                     }
                     (retain_for, expires_at)
                 } else {
@@ -323,13 +314,8 @@ where
             })
             .await;
 
-        if let Some((expires_at, seq)) = new_expiration {
-            let mut heap = self.expirations.lock().unwrap_or_else(|e| e.into_inner());
-            heap.push(Reverse(ExpEntry {
-                expires_at,
-                seq,
-                key: key_for_heap,
-            }));
+        if need_flush_evictions {
+            self.inner.run_pending_tasks().await;
         }
 
         let Some(entry) = result.into_entry() else {
@@ -555,6 +541,27 @@ mod tests {
                 .unwrap()
                 .allowed,
             "live blocked bucket must not be evicted by expired ephemeral keys"
+        );
+
+        // High-cardinality capacity-eviction flood with 1-hour TTL: auxiliary expiration
+        // metadata must stay strictly bounded even when 2,000 live keys exceed `max_capacity = 64`.
+        let bounded_store = MokaStore::<String, FixedGuard>::with_capacity_and_time_to_idle(
+            64,
+            Duration::from_secs(3600),
+        );
+        let fixed_refer = FixedGuard::new();
+        let fixed_quota = BasicQuota::per_hour(10);
+        for i in 0..2_000 {
+            let _ = bounded_store
+                .verify_guard(format!("flood-{i}"), &fixed_refer, &fixed_quota)
+                .await
+                .unwrap();
+        }
+        bounded_store.inner.run_pending_tasks().await;
+        let index_len = bounded_store.expirations.lock().unwrap().len();
+        assert!(
+            index_len <= MokaStore::<String, FixedGuard>::hard_expiration_index_cap(64),
+            "auxiliary expiration index leaked: len={index_len}"
         );
     }
 }
