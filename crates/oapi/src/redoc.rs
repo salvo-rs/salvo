@@ -44,6 +44,10 @@ const INDEX_TMPL: &str = r#"
 </html>
 "#;
 
+const DEFAULT_LIB_URL: &str = "https://cdn.redoc.ly/redoc/v2.1.5/bundles/redoc.standalone.js";
+const DEFAULT_LIB_INTEGRITY: &str =
+    "sha384-0GrsyTQc9Oqd8h+b2dbc4XdR2T/DYpy0tLNNstyx+LBMUyiBbcWPbEs9aRmUcaxD";
+
 /// Implements [`Handler`] for serving ReDoc.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -58,6 +62,7 @@ pub struct ReDoc {
     pub lib_url: Cow<'static, str>,
     /// Optional Subresource Integrity hash (e.g. `"sha384-..."`) for `lib_url`.
     pub integrity: Option<Cow<'static, str>>,
+    custom_integrity: bool,
     /// The spec url path.
     pub spec_url: Cow<'static, str>,
 }
@@ -80,8 +85,9 @@ impl ReDoc {
             title: "ReDoc".into(),
             keywords: None,
             description: None,
-            lib_url: "https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js".into(),
-            integrity: None,
+            lib_url: DEFAULT_LIB_URL.into(),
+            integrity: Some(DEFAULT_LIB_INTEGRITY.into()),
+            custom_integrity: false,
             spec_url: spec_url.into(),
         }
     }
@@ -108,9 +114,22 @@ impl ReDoc {
     }
 
     /// Set the lib url path.
+    ///
+    /// Setting a custom `lib_url` clears the built-in default Subresource Integrity hash unless
+    /// a custom hash was explicitly configured via [`Self::integrity`].
     #[must_use]
     pub fn lib_url(mut self, lib_url: impl Into<Cow<'static, str>>) -> Self {
-        self.lib_url = lib_url.into();
+        let lib_url = lib_url.into();
+        if !self.custom_integrity {
+            if lib_url == DEFAULT_LIB_URL && self.integrity.is_none() {
+                self.integrity = Some(Cow::Borrowed(DEFAULT_LIB_INTEGRITY));
+            } else if lib_url != DEFAULT_LIB_URL
+                && self.integrity.as_deref() == Some(DEFAULT_LIB_INTEGRITY)
+            {
+                self.integrity = None;
+            }
+        }
+        self.lib_url = lib_url;
         self
     }
 
@@ -121,6 +140,15 @@ impl ReDoc {
     #[must_use]
     pub fn integrity(mut self, integrity: impl Into<Cow<'static, str>>) -> Self {
         self.integrity = Some(integrity.into());
+        self.custom_integrity = true;
+        self
+    }
+
+    /// Disable Subresource Integrity (`integrity`) verification on the external `lib_url` script.
+    #[must_use]
+    pub fn without_integrity(mut self) -> Self {
+        self.integrity = None;
+        self.custom_integrity = true;
         self
     }
 
@@ -143,10 +171,17 @@ impl Handler for ReDoc {
             .as_ref()
             .map(|s| description_meta(s))
             .unwrap_or_default();
-        let sri = sri_attrs(self.integrity.as_deref());
+        let sanitized_lib_url = sanitize_ui_url(&self.lib_url);
+        let effective_integrity = self.integrity.as_deref().filter(|&hash| {
+            sanitized_lib_url != "about:blank"
+                && (self.custom_integrity
+                    || hash != DEFAULT_LIB_INTEGRITY
+                    || self.lib_url == DEFAULT_LIB_URL)
+        });
+        let sri = sri_attrs(effective_integrity);
         let title = escape_html(&self.title);
         let spec_url = json_string(sanitize_ui_url(&self.spec_url));
-        let lib_url = escape_html(sanitize_ui_url(&self.lib_url));
+        let lib_url = escape_html(sanitized_lib_url);
         let html = render_template(
             INDEX_TMPL,
             &[
@@ -167,6 +202,40 @@ mod tests {
     use salvo_core::test::{ResponseExt, TestClient};
 
     use super::*;
+
+    #[tokio::test]
+    async fn redoc_pins_default_cdn_with_sri_and_clears_on_custom_url() {
+        let default_html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(ReDoc::new("/openapi.json")))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(default_html.contains(DEFAULT_LIB_URL));
+        assert!(default_html.contains(DEFAULT_LIB_INTEGRITY));
+
+        let custom_html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(ReDoc::new("/openapi.json").lib_url("/local/redoc.js")))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(custom_html.contains(r#"<script src="/local/redoc.js"></script>"#));
+        assert!(!custom_html.contains("integrity="));
+
+        let mut field_sri = ReDoc::new("/openapi.json");
+        field_sri.integrity = Some("sha384-field-redoc".into());
+        let field_sri = field_sri.lib_url("/local/redoc.js");
+        let field_html = TestClient::get("http://127.0.0.1:5801/")
+            .send(Router::new().get(field_sri))
+            .await
+            .take_string()
+            .await
+            .unwrap();
+        assert!(field_html.contains(
+            r#"<script src="/local/redoc.js" integrity="sha384-field-redoc" crossorigin="anonymous"></script>"#
+        ));
+    }
 
     #[tokio::test]
     async fn redoc_renders_subresource_integrity_when_configured() {
